@@ -30,3 +30,23 @@ Frontend publica pelo espelho `site/` (+ `site/app/`) já regenerado neste branc
 - Ferramentas do agente para anônimos passam a dar 401; terminal para free logado dá 403.
 - Default de imagem flux2 ignora aspecto/steps (sai quadrado); usar fluxdev/fluxschnell ou Pollinations para aspecto.
 - `server/agent.mjs` lia `imagem_base64` (removido) e passará a reportar tamanho 0 até usar `tamanho_base64`/`data_url`.
+
+## Sincronização pré-deploy (2026-12-28)
+- Supabase CLI 3.8.0 e Deno 2.9.10 instalados em `~/workspace/tools/`.
+- `deno check`: models, status, api, mcp, imagem, diag, agent, email, memorias e
+  agent-exec OK. `chat` mantém 26 erros de tipagem pré-existentes (iguais na base
+  019ab74, sem tipos do banco); o bundle de deploy não faz typecheck.
+- Bug real corrigido: `mcp` chamava `db()` inexistente (renomeado para o cliente
+  em cache `banco()`); `_shared/identidade.ts` aceita `PromiseLike` no timeout.
+- Drift reconciliado pelo comportamento em produção: `status` voltou a expor
+  `ms/falhas/em_espera/visto` por modelo, `cache`/`ms_painel` no corpo e
+  integração NVIDIA 405 como viva — igual ao publicado, mantendo o cache novo.
+- `supabase/config.toml`: `verify_jwt` por função espelhando produção (medido
+  sem apikey): false em chat/models/status/api/mcp/imagem/diag/agent/memorias;
+  true em email/agent-exec.
+- Script pronto: `scripts/deploy-funcoes.sh` (baixa produção para comparação,
+  lista nomes de secrets, publica as 11 funções com `--use-api`).
+- **Bloqueio**: não há `SUPABASE_ACCESS_TOKEN` neste ambiente nem conector
+  Supabase. Falta um token pessoal (painel → Account → Access Tokens) guardado
+  no cofre seguro e injetado como variável de ambiente; com ele, rodar
+  `./scripts/deploy-funcoes.sh` e conferir models/status/diag/imagem/chat.

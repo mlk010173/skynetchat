@@ -2,6 +2,8 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib.js";
+import { useAuth } from "../auth.jsx";
+import PainelSaude from "../components/PainelSaude.jsx";
 
 const FERRAMENTAS = [
   { id: "json", nome: "JSON", dica: "formata, minifica e valida", campo: "JSON", extra: ["formatar", "minificar"] },
@@ -25,11 +27,15 @@ export default function Devtool() {
   const [saida, setSaida] = useState(null);
   const [erro, setErro] = useState("");
   const [busy, setBusy] = useState(false);
+  const [copiado, setCopiado] = useState("");
+  const { autenticado, carregando } = useAuth();
 
   const trocar = (f) => { setFerramenta(f); setExtra(""); setSaida(null); setErro(""); };
 
   const rodar = async (e) => {
     e?.preventDefault();
+    const semTextoOk = ferramenta.id === "uuid" || (ferramenta.id === "epoch" && extra === "agora");
+    if (!texto.trim() && !semTextoOk) { setErro(`Preencha o campo "${ferramenta.campo}" antes de executar.`); return; }
     setBusy(true); setErro(""); setSaida(null);
     const r = await api(`devtool?acao=${ferramenta.id}`, {
       method: "POST",
@@ -63,9 +69,18 @@ export default function Devtool() {
         <Link className="dev-voltar" to="/">Voltar ao chat</Link>
       </header>
 
+      {!carregando && !autenticado ? (
+        <p className="dev-login-aviso" role="note">
+          Você está sem login: o painel de saúde abaixo é público, mas executar as ferramentas exige conta.{" "}
+          <Link to="/login">Fazer login</Link>
+        </p>
+      ) : null}
+
+      <PainelSaude />
+
       <nav className="dev-abas" aria-label="Ferramentas">
         {FERRAMENTAS.map((f) => (
-          <button key={f.id} type="button" className={ferramenta.id === f.id ? "on" : ""} onClick={() => trocar(f)} title={f.dica}>
+          <button key={f.id} type="button" aria-pressed={ferramenta.id === f.id} className={ferramenta.id === f.id ? "on" : ""} onClick={() => trocar(f)} title={f.dica}>
             {f.nome}
           </button>
         ))}
@@ -92,13 +107,17 @@ export default function Devtool() {
         <button type="submit" className="dev-rodar" disabled={busy}>{busy ? "Executando…" : "Executar"}</button>
       </form>
 
-      {erro ? <p className="dev-erro">{erro}</p> : null}
+      {erro ? <p className="dev-erro" role="alert">{erro}</p> : null}
 
       {saida ? (
         <section className="dev-saida">
           <div className="dev-saida-topo">
             <b>{ferramenta.nome}</b>
-            <button type="button" onClick={() => navigator.clipboard?.writeText(bonito())}>copiar</button>
+            <button type="button" onClick={async () => {
+              try { await navigator.clipboard.writeText(bonito()); setCopiado("copiado ✓"); }
+              catch { setCopiado("não consegui copiar — selecione o texto"); }
+              setTimeout(() => setCopiado(""), 2500);
+            }}>{copiado || "copiar"}</button>
           </div>
           <pre>{bonito()}</pre>
         </section>

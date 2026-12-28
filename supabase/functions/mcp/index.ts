@@ -106,7 +106,7 @@ const resultado = (texto: string, dados?: unknown) => ({
 const falha = (texto: string) => ({ content: [{ type: "text", text: texto }], isError: true });
 
 async function chamarFerramenta(nome: string, args: any, accountId: string) {
-  const banco = db();
+  const db = banco();
   if (nome === "skynet_perguntar") {
     const mensagem = String(args?.mensagem ?? args?.pergunta ?? args?.prompt ?? args?.message ?? "").trim();
     if (!mensagem) return falha("Faltou o campo 'mensagem' (também aceito como 'pergunta' ou 'prompt').");
@@ -133,7 +133,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
       const chave = String(args?.chave ?? "").trim() ||
         "nota-" + valor.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 42);
       if (valor.length < 3) return falha("Faltou 'valor' com o fato a guardar.");
-      const { error } = await banco.from("acc_memory").upsert({
+      const { error } = await db.from("acc_memory").upsert({
         account_id: accountId,
         chave,
         valor: valor.slice(0, 1000),
@@ -144,7 +144,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
       return resultado(`Memória "${chave}" salva.`, { ok: true, chave });
     }
     const consulta = String(args?.consulta ?? "").replace(/[%*,()]/g, " ").trim().slice(0, 60);
-    let consultaQuery = banco
+    let consultaQuery = db
       .from("acc_memory")
       .select("chave, valor, tipo, updated_at")
       .eq("account_id", accountId);
@@ -201,7 +201,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
     if (!cacheModelos || Date.now() - cacheModelos.em >= 30_000) {
       // colunas reais: model_id/avg_ms/updated_at (model/latency_ms/checked_at
       // não existem; a consulta antiga sempre voltava vazia)
-      const { data } = await banco
+      const { data } = await db
         .from("model_health")
         .select("model_id, ok, fail, avg_ms, cooldown_until, updated_at")
         .order("updated_at", { ascending: false })
@@ -230,7 +230,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
   }
   if (nome === "skynet_historico") {
     const limite = Math.min(Number(args?.limite ?? 20) || 20, 100);
-    const { data } = await banco
+    const { data } = await db
       .from("conversations").select("id, title, updated_at")
       .eq("account_id", accountId).order("updated_at", { ascending: false }).limit(limite);
     return resultado(

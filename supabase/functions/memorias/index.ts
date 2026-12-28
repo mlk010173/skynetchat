@@ -80,7 +80,7 @@ Deno.serve(async (req: Request) => {
         return jsonRes(500, { ok: false, error: error.message });
       }
 
-      const memorias = (data || []).map((m: any) => ({
+      const memorias = ((data || []) as any[]).map((m: any) => ({
         id: m.id,
         texto: m.texto,
         criado_em: m.criado_em,
@@ -115,7 +115,7 @@ Deno.serve(async (req: Request) => {
         id: data.id,
         texto: data.texto,
         criado_em: data.criado_em,
-        score: data.score ?? null,
+        score: (data as any).score ?? null,
       };
 
       return jsonRes(200, { ok: true, memoria, texto: data.texto, id: data.id, criado_em: data.criado_em });

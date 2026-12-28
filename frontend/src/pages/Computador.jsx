@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { api } from "../lib.js";
+import { useAuth } from "../auth.jsx";
 import "../computador.css";
 
 const ALVOS = [
@@ -29,6 +30,8 @@ export default function Computador() {
   const [saida, setSaida] = useState(null);
   const [vivo, setVivo] = useState(true);
   const imgRef = useRef(null);
+  const { autenticado, carregando } = useAuth();
+  const [falhasTela, setFalhasTela] = useState(0);
 
   const aplicar = useCallback((r) => {
     if (!r) return false;
@@ -91,7 +94,9 @@ export default function Computador() {
     const t = setInterval(async () => {
       if (document.hidden || busy || parar) return;
       const r = await chamar("tela");
-      if (!parar && r?.ok !== false) aplicar(r);
+      if (parar) return;
+      if (r?.ok === false) setFalhasTela((n) => n + 1);
+      else { setFalhasTela(0); aplicar(r); }
     }, 2000);
     return () => { parar = true; clearInterval(t); };
   }, [sessao, vivo, aba, busy, aplicar]);
@@ -135,6 +140,10 @@ export default function Computador() {
       </form>
 
       {erro ? <p className="pc-erro" role="alert">{erro}</p> : null}
+      {!carregando && !autenticado ? (
+        <p className="pc-erro" role="note">O navegador do servidor é por conta: <Link to="/login">faça login</Link> para ligar.</p>
+      ) : null}
+      {sessao && falhasTela >= 2 ? <p className="pc-erro" role="status">A tela ao vivo falhou {falhasTela}x seguidas — a imagem pode estar desatualizada.</p> : null}
 
       {aba === "tela" ? (
         <section className="pc-tela-area">
@@ -151,7 +160,12 @@ export default function Computador() {
           </div>
           <div className="pc-moldura">
             {tela ? (
-              <img ref={imgRef} src={tela} alt={titulo ? `Tela: ${titulo}` : "Tela do navegador"} onClick={clicarNaTela} draggable={false} />
+              <img ref={imgRef} src={tela} alt={titulo ? `Tela: ${titulo}` : "Tela do navegador"} onClick={clicarNaTela} draggable={false}
+                tabIndex={0} role="button" aria-label="Tela do navegador: clique para clicar na página; setas rolam"
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown") { e.preventDefault(); rodar("rolar", { dy: 400 }); }
+                  if (e.key === "ArrowUp") { e.preventDefault(); rodar("rolar", { dy: -400 }); }
+                }} />
             ) : (
               <p className="pc-vazio">{busy ? "Abrindo o navegador…" : "Ligue o navegador para ver a tela real aqui."}</p>
             )}
@@ -180,7 +194,7 @@ export default function Computador() {
             <input className="pc-seletor" value={seletor} onChange={(e) => setSeletor(e.target.value)} placeholder="Seletor CSS opcional (ex: h1, #menu)" aria-label="Seletor CSS" />
           ) : null}
           {!sessao ? <p className="pc-vazio">Ligue o navegador na aba Tela para inspecionar a página aberta.</p> : null}
-          {sessao && !saida ? <p className="pc-vazio">Escolha o que inspecionar acima.</p> : null}
+          {sessao && !saida ? <p className="pc-vazio" aria-live="polite">{busy ? "Inspecionando…" : "Escolha o que inspecionar acima."}</p> : null}
           {saida ? <pre className="pc-saida">{JSON.stringify(saida, null, 2).slice(0, 20000)}</pre> : null}
         </section>
       )}

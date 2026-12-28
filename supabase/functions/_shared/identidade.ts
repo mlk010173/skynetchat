@@ -55,11 +55,11 @@ const montar = (p: Partial<Identidade> & { id: string }): Identidade => {
 };
 
 /** Não deixa uma consulta de identidade pendurar a função inteira. */
-async function comTimeout<T>(p: Promise<T>, ms = 8_000): Promise<T | null> {
+async function comTimeout<T>(p: PromiseLike<T>, ms = 8_000): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      p,
+      Promise.resolve(p),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); }),
     ]);
   } catch {

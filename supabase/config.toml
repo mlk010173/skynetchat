@@ -1,1 +1,38 @@
 project_id = "rkgwhhtenfozdwzpvxjj"
+
+# verify_jwt espelhando produção (medido em 2026-12-28: chamada sem apikey;
+# 401 do gateway com code UNAUTHORIZED_NO_AUTH_HEADER = verify_jwt ligado).
+# As funções com verify_jwt=false fazem a própria autenticação
+# (x-session, chave de API, token ops ou sessão do Supabase Auth).
+[functions.chat]
+verify_jwt = false
+
+[functions.models]
+verify_jwt = false
+
+[functions.status]
+verify_jwt = false
+
+[functions.api]
+verify_jwt = false
+
+[functions.mcp]
+verify_jwt = false
+
+[functions.imagem]
+verify_jwt = false
+
+[functions.diag]
+verify_jwt = false
+
+[functions.agent]
+verify_jwt = false
+
+[functions.memorias]
+verify_jwt = false
+
+[functions.email]
+verify_jwt = true
+
+[functions.agent-exec]
+verify_jwt = true

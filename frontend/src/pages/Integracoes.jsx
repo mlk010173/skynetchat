@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import AuthShell from "../components/AuthShell.jsx";
 import {
@@ -11,6 +11,10 @@ import {
   IconServer,
 } from "../components/Icons.jsx";
 import { api } from "../lib.js";
+import { useAuth } from "../auth.jsx";
+
+// catálogo de 568 itens (260 KB de JSON): só carrega quando o usuário abre
+const ConnectorExplorer = lazy(() => import("../components/ConnectorExplorer.jsx"));
 import { Marca, marcaDe } from "../marcas.jsx";
 
 /** Logo real quando o serviço é conhecido, senão o ícone genérico. */
@@ -88,6 +92,8 @@ export default function Integracoes() {
   const [testingId, setTestingId] = useState(null); // id of integration currently being tested
   const [lastCheck, setLastCheck] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
+  const [catalogoAberto, setCatalogoAberto] = useState(false);
+  const { autenticado, carregando: carregandoAuth } = useAuth();
 
   const carregarIntegracoes = useCallback(async (singleId = null) => {
     if (singleId) {
@@ -114,8 +120,10 @@ export default function Integracoes() {
   }, []);
 
   useEffect(() => {
-    carregarIntegracoes();
-  }, [carregarIntegracoes]);
+    // a função exige login (401 sem JWT): sem sessão, nem dispara a chamada
+    if (!carregandoAuth && autenticado) carregarIntegracoes();
+    else if (!carregandoAuth) setLoading(false);
+  }, [carregarIntegracoes, autenticado, carregandoAuth]);
 
   return (
     <AuthShell title="CENTRAL DE INTEGRAÇÕES" links={<Link to="/">VOLTAR AO CHAT</Link>}>
@@ -154,6 +162,12 @@ export default function Integracoes() {
         </button>
       </div>
 
+      {!carregandoAuth && !autenticado && (
+        <div role="note" style={{ padding: "10px", border: "1px dashed #444", borderRadius: "6px", marginBottom: "16px", fontSize: "12.5px" }}>
+          O status ao vivo das integrações exige login. <Link to="/login">Fazer login</Link> — o catálogo abaixo é público.
+        </div>
+      )}
+
       {errorMsg && (
         <div style={{ padding: "10px", background: "#2a1010", border: "1px solid #5a1c1c", color: "#fca5a5", borderRadius: "6px", marginBottom: "16px", fontSize: "12px" }}>
           {errorMsg}
@@ -163,6 +177,10 @@ export default function Integracoes() {
       {loading && !integracoes.length ? (
         <div style={{ padding: "24px 0", textAlign: "center", color: "#888", fontSize: "13px" }}>
           Consultando serviços e secrets do backend ao vivo...
+        </div>
+      ) : !integracoes.length ? (
+        <div style={{ padding: "24px 0", textAlign: "center", color: "#888", fontSize: "13px" }}>
+          {autenticado ? "Nenhuma integração retornou do backend." : "Entre na conta para ver o status ao vivo."}
         </div>
       ) : (
         <div style={{ display: "grid", gap: "12px", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", marginBottom: "20px" }}>
@@ -248,8 +266,19 @@ export default function Integracoes() {
       )}
 
       <p className="hint" style={{ marginTop: "12px", textAlign: "center" }}>
-        Todos os testes consultam a infraestrutura e secrets ativas em tempo real. Sem botões falsos ou simulações.
+        Acima: integrações reais, testadas ao vivo. Abaixo: catálogo de serviços ainda NÃO conectados (vitrine).
       </p>
+      <div style={{ textAlign: "center", margin: "12px 0" }}>
+        <button type="button" aria-expanded={catalogoAberto} onClick={() => setCatalogoAberto((v) => !v)}
+          style={{ background: "#161616", border: "1px solid #333", color: "#fff", borderRadius: "6px", padding: "8px 14px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>
+          {catalogoAberto ? "Fechar catálogo (568, só vitrine)" : "Ver catálogo de conectores (568, só vitrine)"}
+        </button>
+      </div>
+      {catalogoAberto ? (
+        <Suspense fallback={<p style={{ textAlign: "center", color: "#888", fontSize: "13px" }}>Carregando catálogo…</p>}>
+          <ConnectorExplorer onClose={() => setCatalogoAberto(false)} />
+        </Suspense>
+      ) : null}
     </AuthShell>
   );
 }
