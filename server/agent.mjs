@@ -22,7 +22,8 @@ const memoriaOk = () => Boolean(SUPA_URL && SUPA_KEY);
 const computador = criarComputador({ autorizado: agenteAutorizado, prefixo: "/compute", instalarSinais: true });
 
 function agenteAutorizado(req) {
-  const token = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+  const authorization = req?.headers?.authorization ?? req?.headers?.Authorization ?? "";
+  const token = String(authorization).replace(/^Bearer\s+/i, "");
   if (!TOKEN || !token) return false;
   const a = Buffer.from(token);
   const b = Buffer.from(TOKEN);

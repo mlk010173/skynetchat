@@ -49,16 +49,14 @@ Browser ──> Edge Functions (Supabase) ──> Provedor de IA
 ## Estrutura
 
 ```
-app/
-  page.tsx                       # chat + menu lateral + hero
-  login/page.tsx                 # entrar / criar conta / esqueci a senha
-  reset/page.tsx                 # redefinição de senha via link de email
-  about/page.tsx                 # Conheça o SKYNET
-  terms/page.tsx                 # Termos de Serviço
-lib/
-  api.ts                         # chamadas às edge functions
-  client-auth.ts                 # cliente Supabase do browser (singleton)
-  models.ts                      # lógica de modelos (usada pelos testes como especificação)
+frontend/
+  src/
+    pages/                       # rotas React e telas
+    components/                 # interface reutilizável
+    lib.js                      # chamadas Supabase/Render
+    auth.jsx                    # autenticação
+  tests/                         # testes Vitest
+site/                            # build estático publicado
 supabase/
   schema.sql                     # schema + índices + RLS (versionado e reproduzível)
   functions/
@@ -73,8 +71,8 @@ tests/                           # testes unitários (node --test)
 
 Veja `.env.example`.
 
-**Frontend** (públicas, definidas no build do export):
-`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_BASE_PATH`
+**Frontend** (públicas, definidas no build Vite):
+`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_AGENT_URL` (opcional)
 
 **Edge Functions** (secrets no dashboard do Supabase → Edge Functions → Secrets):
 `OPENAI_API_KEY` (obrigatória para o chat responder), `OPENAI_BASE_URL`, `SKYNET_MODELS`,
@@ -83,13 +81,14 @@ Veja `.env.example`.
 ## Desenvolvimento local
 
 ```bash
+cd frontend
 npm install
-cp .env.example .env.local   # preencha as variáveis públicas
+cp ../.env.example .env.local
 npm run dev
 ```
 
 As edge functions ficam em `supabase/functions/` — aponte as chamadas de dev para o
-projeto Supabase configurando `NEXT_PUBLIC_SUPABASE_URL`.
+projeto Supabase configurando `VITE_SUPABASE_URL`.
 
 ## Publicar (deploy)
 
@@ -97,14 +96,13 @@ projeto Supabase configurando `NEXT_PUBLIC_SUPABASE_URL`.
 2. Secrets: configure `OPENAI_API_KEY` (e opcionais) nos secrets das funções
 3. Build do site estático:
    ```bash
-   NEXT_PUBLIC_SUPABASE_URL=https://<ref>.supabase.co \
-   NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon> \
-   npm run build     # gera out/
+   cd frontend
+   VITE_SUPABASE_URL=https://<ref>.supabase.co \
+   VITE_SUPABASE_ANON_KEY=<anon> \
+   npm run build
+   cp -r dist ../site/
    ```
-4. Publique o conteúdo de `out/` na branch `gh-pages` (GitHub Pages)
-
-Alternativa: o projeto também pode ser hospedado na Vercel (basta remover
-`output: "export"` do `next.config.mjs` e portar as edge functions de volta para rotas de API).
+4. O push na `main` publica o conteúdo de `site/` pelo GitHub Pages e a Vercel.
 
 ## Segurança
 

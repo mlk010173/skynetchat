@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 process.env.SKYNET_AGENT_NO_LISTEN = "1";
+process.env.AGENT_TOKEN = "test-agent-token";
 const A = await import("../server/agent.mjs");
 
 test("sanitizar mascara segredos", () => {
@@ -51,7 +52,12 @@ test("rota /tools devolve o catalogo real", async () => {
 
 test("pesquisa vazia responde honesto (sem rede)", async () => {
   const res = { code: 0, body: "", writeHead(c){ this.code = c; }, end(b){ this.body = b; } };
-  const req = { method: "POST", url: "/tools/web_pesquisar", async *[Symbol.asyncIterator]() { yield JSON.stringify({ consulta: "" }); } };
+  const req = {
+    method: "POST",
+    url: "/tools/web_pesquisar",
+    headers: { authorization: "Bearer test-agent-token" },
+    async *[Symbol.asyncIterator]() { yield JSON.stringify({ consulta: "" }); },
+  };
   await A.handler(req, res);
   const d = JSON.parse(res.body);
   assert.equal(d.ok, false);
