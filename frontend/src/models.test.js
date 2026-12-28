@@ -39,12 +39,12 @@ describe("rotulos", () => {
 
 describe("catalogo configurado", () => {
   it("tem as 7 familias ligadas no backend", () => {
-    const fam = ["NVIDIA", "DeepSeek", "MiniMax", "StepFun", "Meta"];
+    const fam = ["Moonshot", "NVIDIA", "StepFun", "Z.ai", "MiniMax", "Poolside", "Qwen"];
     const vistas = CATALOGO.map((m) => familiaFor(m));
     for (const f of fam) expect(vistas).toContain(f);
-    expect(CATALOGO).toHaveLength(17);
+    expect(CATALOGO).toHaveLength(11);
   });
   it("cada modelo do catalogo tem rotulo proprio", () => {
-    for (const m of CATALOGO) expect(labelFor(m)).not.toMatch(/nvidia|deepseek-ai|minimaxai|stepfun-ai|meta/);
+    for (const m of CATALOGO) expect(labelFor(m)).not.toMatch(/moonshotai|nvidia|stepfun-ai|z-ai|minimaxai|poolside|qwen\//);
   });
 });
