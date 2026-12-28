@@ -61,7 +61,7 @@ export function orderModels(current, all) {
 
 /** Proximo modelo de reserva, ou null quando acabou. */
 export function nextModel(current, all) {
-  const list = parseModels((all ?? []).join(","));
+  const list = chatModels(parseModels((all ?? []).join(",")));
   const i = list.indexOf(current);
   if (i === -1) return list.length ? list[0] : null;
   return i + 1 < list.length ? list[i + 1] : null;
