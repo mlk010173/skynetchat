@@ -3,7 +3,7 @@
 // histórico persistido, MEMÓRIA VETORIAL (pgvector) entre conversas,
 // detecção de FERRAMENTAS REAIS e resposta em STREAMING (SSE).
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { catalog, hedgeMs, pickChain, providerOf, registrar, timeoutMs } from "../_shared/router.ts";
+import { catalog, hedgeMs, ocioStreamMs, orcamentoMs, pickChain, providerOf, registrar, timeoutMs } from "../_shared/router.ts";
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import {
@@ -67,12 +67,21 @@ const ROTULOS: Record<string, string> = {
 };
 const rotuloFerramenta = (n: string) => ROTULOS[n] ?? n;
 
+// cliente em escopo de módulo (preguiçoso): um por isolate, não um por requisição
+let svcCache: ReturnType<typeof createClient> | null = null;
 const service = () =>
-  createClient(
+  svcCache ??= createClient(
     Deno.env.get("SUPABASE_URL")!,
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     { auth: { persistSession: false } },
   );
+
+/** Roda fora do caminho crítico quando a plataforma permite (EdgeRuntime.waitUntil). */
+function segundoPlano(p: Promise<unknown>): boolean {
+  const rt = (globalThis as any).EdgeRuntime;
+  if (rt?.waitUntil) { rt.waitUntil(p.catch(() => {})); return true; }
+  return false;
+}
 
 const ANON_LIMIT = 20;
 
@@ -1402,6 +1411,27 @@ Deno.serve(async (req) => {
     // pedido com ferramenta precisa sintetizar conteúdo real: modelo leve erra o formato
     forte: ferramentasPrevistas.length > 0 || content.length > 400,
   });
+
+  // ---- memória vetorial: só vale a pena em pedido com contexto ----
+  // Dispara JÁ, em paralelo com a rota/conversa/histórico, com teto de 1,5s:
+  // embedding lento nunca mais segura a primeira palavra da resposta.
+  const embedModel = Deno.env.get("SKYNET_EMBEDDING_MODEL") ?? "text-embedding-3-small";
+  const buscaVetorial: Promise<number[] | null> = content.length >= 40
+    ? (async (): Promise<number[] | null> => {
+      try {
+        const embRes = await fetch(`${baseUrl}/embeddings`, {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model: embedModel, input: content.slice(0, 2000) }),
+          signal: AbortSignal.timeout(1500),
+        });
+        const embData = await embRes.json().catch(() => null);
+        if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) return embData.data[0].embedding;
+      } catch { /* memória é opcional — o chat continua sem ela */ }
+      return null;
+    })()
+    : Promise.resolve(null);
+
   const rota = await rotaP;
   if (!rota.fila.length) {
     return json({
@@ -1412,41 +1442,6 @@ Deno.serve(async (req) => {
   }
   const fila = rota.fila;
   const model = (body.model ?? "auto").trim() || "auto";
-
-  // ---- memória vetorial: só vale a pena em pedido com contexto (custa ~300ms) ----
-  const embedModel = Deno.env.get("SKYNET_EMBEDDING_MODEL") ?? "text-embedding-3-small";
-  const buscaVetorial = content.length >= 40
-    ? (async (): Promise<number[] | null> => {
-      try {
-        const embRes = await fetch(`${baseUrl}/embeddings`, {
-          method: "POST",
-          headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ model: embedModel, input: content.slice(0, 2000) }),
-        });
-        const embData = await embRes.json().catch(() => null);
-        if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) return embData.data[0].embedding;
-      } catch { /* memória é opcional — o chat continua sem ela */ }
-      return null;
-    })()
-    : Promise.resolve(null);
-
-  // ---- memórias relevantes de OUTRAS conversas (pgvector) ----
-  const userEmbedding = await buscaVetorial;
-  let memories: string[] = [];
-  if (userId && !contaId && userEmbedding) {
-    try {
-      const { data: mem } = await svc.rpc("match_memories", {
-        p_user: userId,
-        p_conv: body.conversationId ?? null,
-        p_embedding: userEmbedding,
-        p_threshold: 0.75,
-        p_count: 8,
-      });
-      if (Array.isArray(mem)) {
-        memories = mem.map((m: { role: string; content: string }) => `${m.role === "user" ? "usuário" : "skynet"}: ${m.content}`.slice(0, 400));
-      }
-    } catch { /* sem memórias, segue o chat */ }
-  }
 
   // ---- conversa (persistência apenas para usuários logados) ----
   let convId: string | null = body.conversationId ?? null;
@@ -1495,6 +1490,24 @@ Deno.serve(async (req) => {
     : Promise.resolve({ data: [] as { role: string; content: string }[] });
   const minhasP = userId ? memoriasDaConta(userId) : Promise.resolve([] as string[]);
   const [histResp, minhas] = await Promise.all([historicoP, minhasP]);
+
+  // ---- memórias relevantes de OUTRAS conversas (pgvector) ----
+  const userEmbedding = await buscaVetorial;
+  let memories: string[] = [];
+  if (userId && !contaId && userEmbedding) {
+    try {
+      const { data: mem } = await svc.rpc("match_memories", {
+        p_user: userId,
+        p_conv: body.conversationId ?? null,
+        p_embedding: userEmbedding,
+        p_threshold: 0.75,
+        p_count: 8,
+      });
+      if (Array.isArray(mem)) {
+        memories = mem.map((m: { role: string; content: string }) => `${m.role === "user" ? "usuário" : "skynet"}: ${m.content}`.slice(0, 400));
+      }
+    } catch { /* sem memórias, segue o chat */ }
+  }
   const history = (histResp as any)?.data as { role: string; content: string }[] | undefined;
   let omitidasPorOrcamento = 0;
   if (history?.length) {
@@ -2051,51 +2064,182 @@ Deno.serve(async (req) => {
           return r;
         };
 
-        let res: Response | null = null;
+        // ---- HEDGE de verdade até o 1º TOKEN ----
+        // Antes era fila sequencial (pior caso ~111s): cada candidato esperava o
+        // anterior estourar o timeout. Agora: o 1º entra; se em hedgeMs(tier)
+        // (2,5s rápido/equilibrado, 4s potente) ele não entregou token, o próximo
+        // entra EM PARALELO; quem entregar o 1º token vence e os perdedores são
+        // cancelados SEM registrar falha (cancelamento não é culpa do modelo).
+        // Deadline de 8s por candidato até o 1º token (headers não contam) e
+        // orçamento total de 25s para a fase inteira.
+        type Lancado = {
+          cand: (typeof fila)[number];
+          ctrl: AbortController;
+          t0: number;
+          reader: ReadableStreamDefaultReader<Uint8Array> | null;
+          prefixo: Uint8Array[]; // chunks já lidos até o 1º token (repetidos no loop principal)
+          encerrado: boolean;
+          registro: { id: string; estado: "" | "!" | "~" };
+        };
+        const registros: { id: string; estado: "" | "!" | "~" }[] = [];
         let usado = "";
         let ultimoErro = "";
-        const tentativasFeitas: string[] = [];
 
-        // Fila sequencial com timeout curto no primeiro: modelo lento perde a vez.
-        for (let i = 0; i < fila.length; i++) {
-          const cand = fila[i];
-          const ctrl = new AbortController();
-          const limite = i === 0 ? Math.min(timeoutMs(), Math.max(hedgeMs() * 2, 8000)) : timeoutMs();
-          const timer = setTimeout(() => ctrl.abort(), limite);
-          const t0 = Date.now();
-          try {
-            const r = await abrir(cand.id, cand.provider, ctrl.signal);
-            clearTimeout(timer);
-            res = r;
-            usado = cand.id;
-            tentativasFeitas.push(cand.id);
-            registrar(svc, cand.id, true, Date.now() - t0);
-            break;
-          } catch (e) {
-            clearTimeout(timer);
-            const nome = (e as Error)?.name === "AbortError" ? "timeout" : ((e as Error)?.message ?? "falha");
-            ultimoErro = `${nome} em ${cand.id}`;
-            tentativasFeitas.push(`${cand.id}!`);
-            registrar(svc, cand.id, false, Date.now() - t0, nome);
+        const temToken = (texto: string): boolean => {
+          for (const linha of texto.split("\n")) {
+            const t = linha.trim();
+            if (!t.startsWith("data:")) continue;
+            const payload = t.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
+            try {
+              const delta = JSON.parse(payload)?.choices?.[0]?.delta;
+              if (delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.tool_calls?.length) return true;
+            } catch { /* fragmento parcial */ }
           }
-        }
+          return false;
+        };
 
+        const vencedor = await new Promise<Lancado | null>((resolver) => {
+          const prazoTotal = Date.now() + orcamentoMs();
+          const lancados: Lancado[] = [];
+          const timers: ReturnType<typeof setTimeout>[] = [];
+          let proximo = 0;
+          let ativos = 0;
+          let decidido = false;
+
+          const encerrar = (v: Lancado | null) => {
+            if (decidido) return;
+            decidido = true;
+            for (const t of timers) clearTimeout(t);
+            for (const l of lancados) {
+              if (l === v || l.encerrado) continue;
+              l.encerrado = true;
+              l.registro.estado = "~"; // cancelado pelo hedge: não é falha
+              try { l.ctrl.abort(); } catch { /* já abortado */ }
+              l.reader?.cancel().catch(() => {});
+            }
+            resolver(v);
+          };
+
+          const falhou = (l: Lancado, nome: string) => {
+            if (decidido || l.encerrado) return;
+            l.encerrado = true;
+            ativos--;
+            l.registro.estado = "!";
+            ultimoErro = `${nome} em ${l.cand.id}`;
+            registrar(svc, l.cand.id, false, Date.now() - l.t0, nome);
+            if (proximo < fila.length && Date.now() < prazoTotal) lancar();
+            else if (ativos === 0) encerrar(null);
+          };
+
+          const lancar = () => {
+            if (decidido || proximo >= fila.length) return;
+            const cand = fila[proximo++];
+            const registro = { id: cand.id, estado: "" as "" | "!" | "~" };
+            registros.push(registro);
+            const l: Lancado = {
+              cand, ctrl: new AbortController(), t0: Date.now(),
+              reader: null, prefixo: [], encerrado: false, registro,
+            };
+            lancados.push(l);
+            ativos++;
+
+            // deadline até o 1º token deste candidato (limitado pelo orçamento)
+            timers.push(setTimeout(() => {
+              try { l.ctrl.abort(); } catch { /* idem */ }
+              falhou(l, "timeout 1º token");
+            }, Math.max(Math.min(timeoutMs(), prazoTotal - Date.now()), 0)));
+
+            // hedge: próximo candidato entra em paralelo se este demorar
+            if (proximo < fila.length) {
+              timers.push(setTimeout(() => {
+                if (!decidido && !l.encerrado) lancar();
+              }, hedgeMs(cand.tier)));
+            }
+
+            (async () => {
+              try {
+                const r = await abrir(cand.id, cand.provider, l.ctrl.signal);
+                const reader = r.body!.getReader();
+                l.reader = reader;
+                const dec = new TextDecoder();
+                let buf = "";
+                for (;;) {
+                  const { done, value } = await reader.read();
+                  if (done) throw new Error("stream vazio");
+                  l.prefixo.push(value);
+                  buf += dec.decode(value, { stream: true });
+                  if (temToken(buf)) {
+                    if (decidido) return;
+                    l.encerrado = true;
+                    usado = cand.id;
+                    // latência registrada = até o 1º TOKEN, não até os headers
+                    registrar(svc, cand.id, true, Date.now() - l.t0);
+                    encerrar(l);
+                    return;
+                  }
+                  const corte = buf.lastIndexOf("\n");
+                  if (corte >= 0) buf = buf.slice(corte + 1); // só guarda a linha parcial
+                }
+              } catch (e) {
+                if (decidido) return;
+                const nome = l.ctrl.signal.aborted
+                  ? "timeout 1º token"
+                  : ((e as Error)?.message ?? "falha");
+                falhou(l, nome);
+              }
+            })();
+          };
+
+          timers.push(setTimeout(() => {
+            if (!decidido) ultimoErro = `orçamento de ${Math.round(orcamentoMs() / 1000)}s até o 1º token esgotado`;
+            encerrar(null);
+          }, orcamentoMs()));
+
+          lancar();
+        });
+
+        const tentativasFeitas = registros.map((r) => r.id + r.estado);
         enviaModelo(usado || "auto", tentativasFeitas);
 
-        if (!res || !res.body) {
+        if (!vencedor || !vencedor.reader) {
           enviaErro(`Nenhum modelo respondeu (${ultimoErro}).`);
           controller.close();
           return;
         }
 
-        const reader = res.body.getReader();
+        const reader = vencedor.reader;
         const decoder = new TextDecoder();
         let full = "";
         let buffer = "";
         const emissor = criarEmissorLimpo(enviaTexto);
+        const prefixo = [...vencedor.prefixo];
+        // timeout de ócio: 15s sem chunk aborta o stream e entrega o parcial
+        const lerComOcio = async () => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              reader.read(),
+              new Promise<never>((_, rejeitar) => {
+                timer = setTimeout(() => rejeitar(new Error("ocio-stream")), ocioStreamMs());
+              }),
+            ]);
+          } finally { clearTimeout(timer); }
+        };
         while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+          let chunk: { done: boolean; value?: Uint8Array };
+          if (prefixo.length) {
+            chunk = { done: false, value: prefixo.shift() };
+          } else {
+            try {
+              chunk = await lerComOcio();
+            } catch {
+              try { vencedor.ctrl.abort(); } catch { /* já abortado */ }
+              break; // ócio: fica com o que já chegou (full parcial ou vazio p/ retry)
+            }
+          }
+          const { done, value } = chunk;
+          if (done || !value) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
@@ -2172,7 +2316,9 @@ Deno.serve(async (req) => {
           try {
             const primeiro = fila.find((f) => f.id === usado) ?? fila[0];
             const candidatosRetry = [primeiro, ...fila.filter((f) => f.id !== primeiro.id)].slice(0, 3);
+            const prazoRetry = Date.now() + 8000; // orçamento compartilhado do retry
             for (const candR of candidatosRetry) {
+              if (Date.now() >= prazoRetry) break;
               const prov = providerOf(candR.provider);
               if (!prov) continue;
               const r2 = await fetch(`${prov.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
@@ -2188,7 +2334,7 @@ Deno.serve(async (req) => {
                   temperature: 0.5,
                   stream: false,
                 }),
-                signal: AbortSignal.timeout(timeoutMs()),
+                signal: AbortSignal.timeout(Math.max(Math.min(timeoutMs(), prazoRetry - Date.now()), 1)),
               });
               const d2 = await r2.json().catch(() => null);
               const texto2 = String(d2?.choices?.[0]?.message?.content ?? "").trim();
@@ -2226,27 +2372,33 @@ Deno.serve(async (req) => {
           }
         }
 
-        // persiste a resposta completa (com embedding, se houver)
+        // persiste a resposta completa (com embedding, se houver) — em segundo
+        // plano quando possível: o usuário não espera embedding+insert para ver
+        // o fim da resposta. Embedding com teto de 1,2s.
         if (full) {
           if (userId && convId) {
-            let replyEmbedding: number[] | null = null;
-            try {
-              const embRes = await fetch(`${baseUrl}/embeddings`, {
-                method: "POST",
-                headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
-                body: JSON.stringify({ model: embedModel, input: full.slice(0, 2000) }),
+            const persistir = (async () => {
+              let replyEmbedding: number[] | null = null;
+              try {
+                const embRes = await fetch(`${baseUrl}/embeddings`, {
+                  method: "POST",
+                  headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
+                  body: JSON.stringify({ model: embedModel, input: full.slice(0, 2000) }),
+                  signal: AbortSignal.timeout(1200),
+                });
+                const embData = await embRes.json().catch(() => null);
+                if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) {
+                  replyEmbedding = embData.data[0].embedding;
+                }
+              } catch { /* opcional */ }
+              await svc.from("messages").insert({
+                conversation_id: convId,
+                role: "assistant",
+                content: full,
+                ...(replyEmbedding ? { embedding: replyEmbedding } : {}),
               });
-              const embData = await embRes.json().catch(() => null);
-              if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) {
-                replyEmbedding = embData.data[0].embedding;
-              }
-            } catch { /* opcional */ }
-            await svc.from("messages").insert({
-              conversation_id: convId,
-              role: "assistant",
-              content: full,
-              ...(replyEmbedding ? { embedding: replyEmbedding } : {}),
-            });
+            })();
+            if (!segundoPlano(persistir)) await persistir.catch(() => {});
           }
           {
             const citou = fontesColetadas.some((f) => {

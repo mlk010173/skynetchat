@@ -1,14 +1,17 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
-
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
-const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "";
+// email — Gmail do DONO (secret GMAIL_ACCESS_TOKEN). Não é a caixa de cada
+// usuário: só quem está na allowlist pode listar/ler/rascunhar/enviar.
+// Allowlist: e-mail verificado em ADMIN_EMAILS, conta role/tier admin ou
+// chamada interna com service role (ver _shared/identidade.ts). Sem
+// ADMIN_EMAILS no painel e sem conta admin, ninguém passa (fail-closed).
+// Aceita sessão x-session (login por código) além do JWT do Supabase.
+import { corsAutenticado, ehAdmin, resolverIdentidade } from "../_shared/identidade.ts";
 
 const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  ...corsAutenticado("GET, POST, OPTIONS"),
   "Content-Type": "application/json",
 };
+
+const TIMEOUT_GMAIL_MS = 15_000;
 
 const jsonRes = (status: number, data: any) =>
   new Response(JSON.stringify(data), {
@@ -81,21 +84,13 @@ Deno.serve(async (req: Request) => {
     return new Response(null, { headers: CORS_HEADERS });
   }
 
-  // 1. Verify User Session in Supabase
-  const authHeader = req.headers.get("authorization") || "";
-  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-
-  if (!token) {
+  // 1. Identidade (x-session ou JWT) + allowlist do dono.
+  const ident = await resolverIdentidade(req);
+  if (!ident) {
     return jsonRes(401, { ok: false, error: "sem sessao" });
   }
-
-  const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-
-  const { data: uData, error: uErr } = await supabase.auth.getUser(token);
-  if (uErr || !uData?.user) {
-    return jsonRes(401, { ok: false, error: "sessao invalida" });
+  if (!ehAdmin(ident)) {
+    return jsonRes(403, { ok: false, error: "sem permissao para o e-mail do dono" });
   }
 
   // 2. Verify Gmail Access Token Secret
@@ -132,8 +127,9 @@ Deno.serve(async (req: Request) => {
     (body.send ? "send" : "") ||
     (body.list ? "list" : "list");
 
-  const q = body.q || qParam || "";
-  const id = body.id || idParam || "";
+  const q = String(body.q || qParam || "").slice(0, 500);
+  const idBruto = String(body.id || idParam || "");
+  const id = /^[A-Za-z0-9_-]{1,128}$/.test(idBruto) ? idBruto : "";
 
   // Helper for Gmail API fetch with 401 handling
   const fetchGmail = async (endpoint: string, options: RequestInit = {}) => {
@@ -144,7 +140,7 @@ Deno.serve(async (req: Request) => {
     };
     const response = await fetch(
       `https://gmail.googleapis.com/gmail/v1/users/me${endpoint}`,
-      { ...options, headers }
+      { ...options, headers, signal: AbortSignal.timeout(TIMEOUT_GMAIL_MS) }
     );
 
     if (response.status === 401) {
@@ -256,12 +252,13 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === "draft") {
-      const to = body.to || "";
-      const subject = body.subject || "(sem assunto)";
-      const emailBody = body.body || "";
+      const semCrlf = (v: unknown) => String(v ?? "").replace(/[\r\n]+/g, " ").trim();
+      const to = semCrlf(body.to);
+      const subject = semCrlf(body.subject) || "(sem assunto)";
+      const emailBody = String(body.body || "").slice(0, 50_000);
 
-      if (!to) {
-        return jsonRes(400, { ok: false, error: "destinatario 'to' e obrigatorio" });
+      if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(to)) {
+        return jsonRes(400, { ok: false, error: "destinatario 'to' invalido" });
       }
 
       const rawEmail = `To: ${to}\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${emailBody}`;

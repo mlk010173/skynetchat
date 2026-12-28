@@ -2,6 +2,7 @@
 // Funciona no chat (quadro "midia" e links), nos widgets e sozinho com busca.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SUPA_ANON, SUPA_URL } from "./lib.js";
+import { fetchComTimeout } from "./conexao.js";
 import { HlsPlayer } from "./widgets/avancado.jsx";
 import { Marca } from "./marcas.jsx";
 import PlayerYoutube, { buscarPrevia, idDoYoutube } from "./widgets/youtube.jsx";
@@ -52,11 +53,11 @@ export function embedDeMidia(url) {
 /** Pergunta ao backend a melhor mídia para o texto. */
 export async function buscarMidia(consulta, provedor = "youtube") {
   try {
-    const r = await fetch(`${SUPA_URL}/functions/v1/midia`, {
+    const r = await fetchComTimeout(`${SUPA_URL}/functions/v1/midia`, {
       method: "POST",
       headers: { apikey: SUPA_ANON, "content-type": "application/json" },
       body: JSON.stringify({ consulta, provedor }),
-    });
+    }, { timeoutMs: 20000, retry: true }); // busca sem efeito colateral: repetir é seguro
     return await r.json();
   } catch (e) {
     return { ok: false, mensagem: String(e).slice(0, 90) };

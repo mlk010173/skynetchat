@@ -1,5 +1,8 @@
 // Ligação real com o backend Supabase (Edge Functions + Auth + Realtime).
 import { createClient } from "@supabase/supabase-js";
+import { cacheSWR, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
+
+export { imagemDeResposta } from "./conexao.js";
 
 export const SUPA_URL = import.meta.env.VITE_SUPABASE_URL;
 export const SUPA_ANON = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -14,19 +17,50 @@ export async function getSession() {
   return data.session ?? null;
 }
 
-/** Chama uma edge function e devolve o JSON. */
+/** Chama uma edge function e devolve o JSON.
+ *  Timeout sempre; retry com backoff só em GET (ou opts.idempotente), para
+ *  nunca duplicar uma escrita. opts.timeoutMs/opts.signal são aceitos. */
 export async function api(path, opts = {}) {
   const session = await getSession();
-  const res = await fetch(`${SUPA_URL}/functions/v1/${path}`, {
-    method: opts.method ?? "GET",
+  const metodo = opts.method ?? "GET";
+  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/${path}`, {
+    method: metodo,
     headers: {
       apikey: SUPA_ANON,
       ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
     },
     ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  }, {
+    timeoutMs: opts.timeoutMs ?? (metodo === "GET" ? 20000 : 120000),
+    ...(opts.idempotente ? { retry: true } : {}),
+    ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
   });
   return res.json().catch(() => ({ ok: false, error: `Resposta inválida da função ${path}.` }));
+}
+
+/** fetch de stream: timeout até o primeiro byte (cabeçalhos) e AbortController
+ *  próprio, que continua valendo para o timeout de ociosidade da leitura. */
+async function fetchStream(url, init, sinalExterno, primeiroByteMs) {
+  const ctl = new AbortController();
+  const aoAbortar = () => ctl.abort(sinalExterno?.reason);
+  if (sinalExterno?.aborted) ctl.abort(sinalExterno.reason);
+  else sinalExterno?.addEventListener("abort", aoAbortar, { once: true });
+  const timer = setTimeout(() => {
+    const e = new Error("Tempo esgotado esperando o servidor começar a responder.");
+    e.name = "TimeoutError";
+    ctl.abort(e);
+  }, primeiroByteMs);
+  try {
+    const res = await fetch(url, { ...init, signal: ctl.signal });
+    return { res, ctl, desligar: () => sinalExterno?.removeEventListener("abort", aoAbortar) };
+  } catch (erro) {
+    sinalExterno?.removeEventListener("abort", aoAbortar);
+    throw erro;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Chat em streaming SSE (resposta ao vivo, digitação em tempo real).
@@ -52,8 +86,11 @@ export async function streamChat(opcoesEntrada, handlers) {
 async function streamChatInterno({ conversationId, content, model, continuar, signal, execucaoId }, handlers) {
   const session = await getSession();
   let res;
+  let ctlStream = null;
+  let desligarStream = () => {};
   try {
-    res = await fetch(`${SUPA_URL}/functions/v1/chat`, {
+    // timeout de primeiro byte: 60s até os cabeçalhos; depois vale o de ociosidade
+    ({ res, ctl: ctlStream, desligar: desligarStream } = await fetchStream(`${SUPA_URL}/functions/v1/chat`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -62,11 +99,10 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
       },
       // conversa nova: o campo vai ausente (null faz o servidor recusar)
       body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), ...(continuar ? { continuar } : {}), ...(execucaoId ? { execucaoId } : {}), content, model }),
-      ...(signal ? { signal } : {}),
-    });
+    }, signal, 60000));
   } catch (erro) {
-    if (erro?.name === "AbortError") return "abortado";
-    return "retry";
+    if (signal?.aborted || erro?.name === "AbortError") return "abortado";
+    return "retry"; // nada chegou ainda (inclusive timeout): repetir é seguro, mesma execucaoId
   }
   const ctype = res.headers.get("content-type") ?? "";
   if (!ctype.includes("text/event-stream")) {
@@ -74,17 +110,20 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
     if (res.status === 409 && data?.duplicado) {
       // o servidor já está processando este mesmo envio: não duplica, não mostra erro
       handlers.onDuplicado?.();
+      desligarStream();
       return "duplicado";
     }
     if (data?.error) handlers.onError(String(data.error));
     else if (!res.ok) handlers.onError(`Erro do servidor (HTTP ${res.status}).`);
     else handlers.onError("Resposta inesperada do servidor.");
+    desligarStream();
     return;
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let recebeu = false;
+  let recebeuAlgo = false; // qualquer evento (ferramenta etc.): repetir duplicaria a tela
   let terminou = false;
   let eventoAtual = null; // linha "event:" do SSE (Responses API)
 
@@ -94,6 +133,7 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
     const tipo = tipoForcado
       || (typeof ev?.type === "string" && (/^response\./.test(ev.type) || ev.type === "error") ? ev.type : null);
     if (!tipo) return false;
+    recebeuAlgo = true;
     handlers.onEvento?.({ ...ev, type: tipo });
     if (tipo === "response.output_text.delta" && (ev.delta ?? ev.text)) {
       recebeu = true;
@@ -118,10 +158,14 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
   while (true) {
     let quadro;
     try {
-      quadro = await reader.read();
+      // ociosidade: 90s sem nenhum byte = conexão morta, não espera infinita
+      quadro = await lerChunkComOciosidade(reader, 90000, () => ctlStream?.abort());
     } catch (erro) {
-      if (erro?.name === "AbortError") { try { reader.cancel(); } catch { /* já fechado */ } handlers.onAbort?.(); return "abortado"; }
-      return "retry";
+      desligarStream();
+      if (signal?.aborted) { try { reader.cancel(); } catch { /* já fechado */ } handlers.onAbort?.(); return "abortado"; }
+      if (!recebeu && !recebeuAlgo) return "retry";
+      handlers.onIncompleto?.("A conexão caiu antes do fim. O que já chegou está aqui.");
+      return "parcial";
     }
     const { done, value } = quadro;
     if (done) break;
@@ -139,6 +183,7 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
       if (linha.startsWith("data:")) {
         try {
           const ev = JSON.parse(linha.slice(5).trim());
+          recebeuAlgo = true;
           if (despachaCanonico(ev, eventoAtual)) { eventoAtual = null; continue; }
           eventoAtual = null;
           if (ev.tool && handlers.onTool) handlers.onTool(ev);
@@ -201,6 +246,7 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
       } catch { /* quadro parcial */ }
     }
   }
+  desligarStream();
   if (!recebeu && !terminou) { handlers.onError("Nao foi possivel responder agora."); return "erro"; }
   if (recebeu && !terminou) {
     handlers.onIncompleto?.("A conexão caiu antes do fim. O que já chegou está aqui.");
@@ -211,7 +257,7 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
 
 /** Auth por código de 12 dígitos (modelo do site real). */
 export async function codeAuth(action, payload = {}, token = null) {
-  const res = await fetch(`${SUPA_URL}/functions/v1/auth-code`, {
+  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth-code`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -219,7 +265,7 @@ export async function codeAuth(action, payload = {}, token = null) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: JSON.stringify({ action, ...payload }),
-  });
+  }, { timeoutMs: 20000 });
   const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
   if (data.ok && data.session) {
     await supabase.auth.setSession({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
@@ -230,7 +276,7 @@ export async function codeAuth(action, payload = {}, token = null) {
 /** Chamadas da API nova de conta (função `auth`, v39+): /functions/v1/auth?action=… */
 export async function contaAuth(action, payload = {}, token = null) {
   const temCorpo = payload && Object.keys(payload).length > 0;
-  const res = await fetch(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
+  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
     method: temCorpo ? "POST" : "GET",
     headers: {
       "Content-Type": "application/json",
@@ -238,7 +284,7 @@ export async function contaAuth(action, payload = {}, token = null) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     ...(temCorpo ? { body: JSON.stringify(payload) } : {}),
-  });
+  }, { timeoutMs: temCorpo ? 30000 : 20000 });
   const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
   return data;
 }
@@ -250,7 +296,7 @@ export function setModelList(list) { MODEL_LIST = Array.isArray(list) ? list : [
 export async function streamChatAuto({ conversationId, content, model, continuar, signal }, handlers) {
   const { fallbackChain } = await import("./models.js");
   if (!MODEL_LIST.length) {
-    try { const d = await api("models"); if (d?.ok && Array.isArray(d.models) && d.models.length) MODEL_LIST = d.models; } catch { /* segue com o escolhido */ }
+    try { const d = await buscarModelos(); if (d?.ok && Array.isArray(d.models) && d.models.length) MODEL_LIST = d.models; } catch { /* segue com o escolhido */ }
   }
   const automatico = !model || model === "auto" || model === "melhor";
   // no modo automatico quem faz failover e o roteador do servidor; insistir no cliente
@@ -298,20 +344,52 @@ export async function streamChatAuto({ conversationId, content, model, continuar
 // ---------- ferramentas do agente (Render) ----------
 export const AGENT_URL = String(import.meta.env.VITE_AGENT_URL ?? "").replace(/\/+$/, "");
 
-/** GET no agente (ex.: /tools). */
+/** GET no agente (ex.: /tools). Timeout generoso: o Render free demora a acordar. */
 export async function agentGet(caminho) {
   if (!AGENT_URL) return { ok: false, erro: "agente nao configurado (VITE_AGENT_URL)" };
   try {
-    const res = await fetch(`${AGENT_URL}${caminho}`, { headers: { accept: "application/json" } });
+    const res = await fetchComTimeout(`${AGENT_URL}${caminho}`, { headers: { accept: "application/json" } }, { timeoutMs: 30000, retries: 1 });
     return await res.json();
   } catch { return { ok: false, erro: "sem conexao com o agente" }; }
+}
+
+/** /tools com cache stale-while-revalidate: devolve o guardado na hora e
+ *  chama aoAtualizar quando o agente (acordado) responder. */
+export function buscarTools(aoAtualizar) {
+  return cacheSWR("tools", () => agentGet("/tools"), {
+    ttlMs: 5 * 60 * 1000,
+    aoAtualizar,
+    validar: (d) => d?.ok === true && Array.isArray(d.ferramentas),
+  });
+}
+
+/** Catálogo /models com cache stale-while-revalidate (muda raramente). */
+export function buscarModelos(aoAtualizar) {
+  return cacheSWR("models", () => api("models", { timeoutMs: 8000, retries: 1 }), {
+    ttlMs: 15 * 60 * 1000,
+    aoAtualizar,
+    validar: (d) => d?.ok === true && Array.isArray(d.models) && d.models.length > 0,
+  });
+}
+
+let ultimoPrewarm = 0;
+/** Acorda o agente do Render em segundo plano, sem bloquear a interface.
+ *  No máximo uma vez a cada 4 minutos; erro é ignorado de propósito. */
+export function preaquecerAgente() {
+  if (!AGENT_URL) return;
+  const agora = Date.now();
+  if (agora - ultimoPrewarm < 4 * 60 * 1000) return;
+  ultimoPrewarm = agora;
+  fetchComTimeout(`${AGENT_URL}/health`, { headers: { accept: "application/json" } }, { timeoutMs: 60000, retries: 0 })
+    .then((r) => r.body?.cancel())
+    .catch(() => { /* acordar é oportunista */ });
 }
 
 /** Executa uma ferramenta do agente pelo backend (a ponte `agent` guarda o token). */
 export async function runTool(nome, args = {}) {
   const session = await getSession();
   try {
-    const res = await fetch(`${API}/agent`, {
+    const res = await fetchComTimeout(`${API}/agent`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -319,45 +397,61 @@ export async function runTool(nome, args = {}) {
         ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       },
       body: JSON.stringify({ tool: nome, payload: args ?? {} }),
-    });
+    }, { timeoutMs: 120000 });
     const data = await res.json().catch(() => null);
     if (!data) return { ok: false, erro: `Erro do servidor (HTTP ${res.status}).` };
     return data.ok ? data.resultado : { ok: false, erro: data.error };
   } catch { return { ok: false, erro: "sem conexao com o agente" }; }
 }
 
-/** Resposta completa (consome o SSE) para quando o texto ja esta pronto. */
+/** Resposta completa (consome o SSE) para quando o texto ja esta pronto.
+ *  Timeout de primeiro byte (60s) e de ociosidade (90s); sem retry, para não
+ *  gerar a resposta duas vezes. Falha de rede vira { ok:false, erro }. */
 export async function askOnce({ conversationId, content, model }) {
   const session = await getSession();
-  const res = await fetch(`${SUPA_URL}/functions/v1/chat`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", apikey: SUPA_ANON, ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}) },
-    body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), content, model }),
-  });
-  const ctype = res.headers.get("content-type") ?? "";
-  if (!ctype.includes("text/event-stream")) {
-    const d = await res.json().catch(() => null);
-    return { ok: false, erro: d?.error ?? `Erro do servidor (HTTP ${res.status}).` };
+  let res; let ctl = null; let desligar = () => {};
+  try {
+    ({ res, ctl, desligar } = await fetchStream(`${SUPA_URL}/functions/v1/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", apikey: SUPA_ANON, ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}) },
+      body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), content, model }),
+    }, null, 60000));
+  } catch {
+    return { ok: false, erro: "Sem conexão com o servidor." };
   }
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = ""; let texto = ""; let convId = conversationId ?? null; let usado = model;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    const linhas = buf.split("\n");
-    buf = linhas.pop() ?? "";
-    for (const l of linhas) {
-      const p = l.startsWith("data:") ? l.slice(5).trim() : "";
-      if (!p || p === "[DONE]") continue;
-      try {
-        const j = JSON.parse(p);
-        if (typeof j.delta === "string") texto += j.delta;
-        if (j.conversationId) convId = j.conversationId;
-        if (j.model) usado = j.model;
-      } catch { /* ignora linha parcial */ }
+  try {
+    const ctype = res.headers.get("content-type") ?? "";
+    if (!ctype.includes("text/event-stream")) {
+      const d = await res.json().catch(() => null);
+      return { ok: false, erro: d?.error ?? `Erro do servidor (HTTP ${res.status}).` };
     }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = ""; let texto = ""; let convId = conversationId ?? null; let usado = model;
+    try {
+      for (;;) {
+        const { done, value } = await lerChunkComOciosidade(reader, 90000, () => ctl?.abort());
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const linhas = buf.split("\n");
+        buf = linhas.pop() ?? "";
+        for (const l of linhas) {
+          const parte = l.startsWith("data:") ? l.slice(5).trim() : "";
+          if (!parte || parte === "[DONE]") continue;
+          try {
+            const j = JSON.parse(parte);
+            if (typeof j.delta === "string") texto += j.delta;
+            if (j.conversationId) convId = j.conversationId;
+            if (j.model) usado = j.model;
+          } catch { /* ignora linha parcial */ }
+        }
+      }
+    } catch {
+      if (texto) return { ok: true, texto, conversationId: convId, model: usado, incompleto: true };
+      return { ok: false, erro: "A conexão caiu antes da resposta." };
+    }
+    return { ok: true, texto, conversationId: convId, model: usado };
+  } finally {
+    desligar();
   }
-  return { ok: true, texto, conversationId: convId, model: usado };
 }

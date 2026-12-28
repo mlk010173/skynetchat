@@ -28,18 +28,45 @@ export interface HealthRow {
   avg_ms: number;
   cooldown_until: string | null;
   last_error: string | null;
+  updated_at?: string | null;
+  /** falhas consecutivas (coluna opcional; sem ela o contador vai embutido em last_error) */
+  consec_fail?: number | null;
 }
 
-const DEFAULT_TIMEOUT_MS = 20000; // tempo máximo para o 1º byte
-const DEFAULT_HEDGE_MS = 5500; // depois disso, dispara um segundo modelo em paralelo
-const COOLDOWN_MS = 90_000; // modelo que falha fica de castigo por 90s
-const COOLDOWN_DURO_MS = 600_000; // falha repetida (3+) => 10 min
+const DEFAULT_TIMEOUT_MS = 8000; // deadline até o 1º TOKEN de cada candidato (headers não contam)
+const DEFAULT_ORCAMENTO_MS = 25_000; // orçamento total até o 1º token, somando todos os candidatos
+const DEFAULT_OCIO_STREAM_MS = 15_000; // stream que fica 15s sem entregar nada é abortado
+// Hedge: se o candidato da vez não entregou o 1º token nesse prazo, o próximo
+// da fila entra EM PARALELO (o perdedor é cancelado, sem registrar falha).
+const HEDGE_RAPIDO_MS = 2500; // tiers rapido/equilibrado
+const HEDGE_POTENTE_MS = 4000; // tiers potente/raciocinio (1º token naturalmente mais lento)
+// Cooldown por falhas CONSECUTIVAS (sucesso zera o contador):
+const COOLDOWN_CONSEC_MS = [30_000, 120_000, 600_000]; // 1ª, 2ª, 3ª+ falha seguida
 
-export const timeoutMs = () => Number(Deno.env.get("SKYNET_MODEL_TIMEOUT_MS") ?? DEFAULT_TIMEOUT_MS);
-export const hedgeMs = () => Number(Deno.env.get("SKYNET_HEDGE_MS") ?? DEFAULT_HEDGE_MS);
+const envMs = (nome: string, padrao: number) => {
+  const v = Number(Deno.env.get(nome));
+  return Number.isFinite(v) && v > 0 ? v : padrao;
+};
+export const timeoutMs = () => envMs("SKYNET_MODEL_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
+export const orcamentoMs = () => envMs("SKYNET_ORCAMENTO_MS", DEFAULT_ORCAMENTO_MS);
+export const ocioStreamMs = () => envMs("SKYNET_OCIO_STREAM_MS", DEFAULT_OCIO_STREAM_MS);
+export const hedgeMs = (tier?: ModelTier) => {
+  const forcado = Number(Deno.env.get("SKYNET_HEDGE_MS"));
+  if (Number.isFinite(forcado) && forcado > 0) return forcado;
+  return tier === "potente" || tier === "raciocinio" ? HEDGE_POTENTE_MS : HEDGE_RAPIDO_MS;
+};
 
 // ------------------------------------------------------------------ provedores
+let cacheProvedores: { chave: string; lista: Provider[] } | null = null;
 export function providers(): Provider[] {
+  const chaveCache = `${Deno.env.get("OPENAI_BASE_URL") ?? ""}|${Deno.env.get("SKYNET_PROVIDERS") ?? ""}`;
+  if (cacheProvedores?.chave === chaveCache) return cacheProvedores.lista;
+  const lista = montarProvedores();
+  cacheProvedores = { chave: chaveCache, lista };
+  return lista;
+}
+
+function montarProvedores(): Provider[] {
   const lista: Provider[] = [];
   const primario: Provider = {
     id: "primary",
@@ -144,7 +171,16 @@ export function modelosDosProvedoresExtras(): ModelInfo[] {
   return saida;
 }
 
+let cacheCatalogo: { chave: string; lista: ModelInfo[] } | null = null;
 export function catalog(): ModelInfo[] {
+  const chaveCache = `${Deno.env.get("SKYNET_CATALOG") ?? ""}|${Deno.env.get("SKYNET_MODELS") ?? ""}|${Deno.env.get("SKYNET_PROVIDERS") ?? ""}`;
+  if (cacheCatalogo?.chave === chaveCache) return cacheCatalogo.lista;
+  const lista = montarCatalogo();
+  cacheCatalogo = { chave: chaveCache, lista };
+  return lista;
+}
+
+function montarCatalogo(): ModelInfo[] {
   const base = catalogoBase();
   const vistos = new Set(base.map((m) => `${m.provider}:${m.id}`));
   const extras = modelosDosProvedoresExtras().filter((m) => !vistos.has(`${m.provider}:${m.id}`));
@@ -156,18 +192,56 @@ export function isKnown(id: string): boolean {
 }
 
 // ------------------------------------------------------------------ saúde
+const SAUDE_TTL_MS = 3000; // pickChain repetido no mesmo isolate não relê o banco
+let cacheSaude: { em: number; mapa: Map<string, HealthRow> } | null = null;
+let saudeEmVoo: Promise<Map<string, HealthRow>> | null = null;
+
 export async function health(svc: any): Promise<Map<string, HealthRow>> {
-  const mapa = new Map<string, HealthRow>();
-  try {
-    const { data } = await svc.from("model_health").select("*").limit(200);
-    for (const row of data ?? []) mapa.set(row.model_id, row as HealthRow);
-  } catch { /* tabela ausente: todos começam saudáveis */ }
-  return mapa;
+  if (cacheSaude && Date.now() - cacheSaude.em < SAUDE_TTL_MS) return cacheSaude.mapa;
+  if (saudeEmVoo) return saudeEmVoo;
+  saudeEmVoo = (async () => {
+    const mapa = new Map<string, HealthRow>();
+    try {
+      const { data } = await svc.from("model_health")
+        .select("model_id, ok, fail, avg_ms, cooldown_until, last_error, updated_at")
+        .limit(200);
+      for (const row of data ?? []) mapa.set(row.model_id, row as HealthRow);
+    } catch { /* tabela ausente: todos começam saudáveis */ }
+    cacheSaude = { em: Date.now(), mapa };
+    return mapa;
+  })();
+  try { return await saudeEmVoo; } finally { saudeEmVoo = null; }
 }
 
 function emCooldown(h: HealthRow | undefined): boolean {
   if (!h?.cooldown_until) return false;
   return new Date(h.cooldown_until).getTime() > Date.now();
+}
+
+/**
+ * Preferência por saúde/latência já medidas em produção (casamento por trecho
+ * do id, pois o catálogo real vive no secret SKYNET_CATALOG):
+ * rápido: bolt → lightning → qwen 35b · equilibrado: super-vl · potente: ultra 550b.
+ * step-5, laguna e minimax foram rebaixados (lentos/instáveis); kimi e glm
+ * nunca abrem a fila (ver a trava em pickChain) — só entram como reserva.
+ */
+const PREFERENCIAS: { teste: RegExp; bonus: number }[] = [
+  { teste: /bolt/, bonus: 40 },
+  { teste: /lightning/, bonus: 32 },
+  { teste: /qwen[^/]*35b/, bonus: 24 },
+  { teste: /super[-_.]?vl/, bonus: 40 },
+  { teste: /ultra[^/]*550b|550b/, bonus: 40 },
+  { teste: /step[-_.]?5/, bonus: -25 },
+  { teste: /laguna/, bonus: -25 },
+  { teste: /minimax/, bonus: -25 },
+  { teste: /kimi/, bonus: -40 },
+  { teste: /(^|[/_.-])glm/, bonus: -40 },
+];
+const ehKimiOuGlm = (id: string) => /kimi/.test(id.toLowerCase()) || /(^|[/_.-])glm/.test(id.toLowerCase());
+function preferencia(id: string): number {
+  const minusculo = id.toLowerCase();
+  for (const p of PREFERENCIAS) if (p.teste.test(minusculo)) return p.bonus;
+  return 0;
 }
 
 function pontuacao(m: ModelInfo, h: HealthRow | undefined): number {
@@ -177,10 +251,10 @@ function pontuacao(m: ModelInfo, h: HealthRow | undefined): number {
   const taxa = total === 0 ? 0.85 : ok / total; // sem histórico: otimista, mas não perfeito
   const latencia = h?.avg_ms && h.avg_ms > 0 ? h.avg_ms : 2500;
   const penalLatencia = Math.min(latencia / 1000, 30) * 1.6;
-  const penalFalha = (1 - taxa) * 60;
   const penalPrioridade = m.priority * 0.8;
-  // taxa de sucesso alta, latência baixa e prioridade baixa => nota maior
-  return 100 * taxa - penalLatencia - penalFalha - penalPrioridade;
+  // A taxa já entra como 100*taxa; a antiga penalFalha=(1-taxa)*60 punia a
+  // mesma falha uma segunda vez e enterrava modelo bom com poucas amostras.
+  return 100 * taxa - penalLatencia - penalPrioridade + preferencia(m.id);
 }
 
 /**
@@ -246,12 +320,19 @@ export async function pickChain(
     fila = [...fortes, ...resto];
   }
 
+  // kimi/glm nunca abrem a fila automática (1º token lento demais): vão para o
+  // fim, como reserva. Pedido explícito por id continua sendo respeitado.
+  if (!pedidoValido && fila.length > 1 && ehKimiOuGlm(fila[0].id)) {
+    const cabeca = fila.filter((m) => !ehKimiOuGlm(m.id));
+    if (cabeca.length) fila = [...cabeca, ...fila.filter((m) => ehKimiOuGlm(m.id))];
+  }
+
   const filaFinal = fila.slice(0, 6);
 
   // EXPLORAÇÃO: modelos sem histórico nunca entram na conta se só a nota decidir
   // (os já medidos sempre ganham). Reservamos a última vaga para um deles, em rodízio,
   // para que a base de saúde cresça e o roteador descubra modelos novos e bons.
-  const semHistorico = todos.filter((m) => !h.get(m.id));
+  const semHistorico = todos.filter((m) => !h.get(m.id) && !ehKimiOuGlm(m.id));
   if (semHistorico.length && filaFinal.length > 1) {
     const semente = Math.abs(Number(pedidoLimpo.length) * 7 + new Date().getUTCMinutes()) % semHistorico.length;
     const escolhido = semHistorico[semente];
@@ -274,13 +355,25 @@ export async function registrar(
     const { data } = await svc.from("model_health").select("*").eq("model_id", modelId).maybeSingle();
     const row = data as HealthRow | null;
     const ok = (row?.ok ?? 0) + (sucesso ? 1 : 0);
-    const fail = (row?.fail ?? 0) + (sucesso ? 0 : 1);
+    const fail = (row?.fail ?? 0) + (sucesso ? 0 : 1); // cumulativo: alimenta a taxa de sucesso
     const mediaAntiga = row?.avg_ms ?? 0;
     const avg = sucesso ? Math.round(mediaAntiga ? (mediaAntiga + ms) / 2 : ms) : (mediaAntiga || 0);
 
+    // Falhas CONSECUTIVAS decidem o cooldown (antes era o fail cumulativo, que
+    // nunca resetava: modelo com 3 falhas na vida ficava 10min de castigo por
+    // qualquer tropeço novo). Sucesso zera o contador.
+    // A coluna consec_fail é opcional: se ela não existir no banco, o contador
+    // viaja embutido no fim de last_error ("... [consec=2]") e some no sucesso,
+    // quando last_error volta a null. Criar a coluna dispensa o embutido.
+    const temColunaConsec = !!row && "consec_fail" in row;
+    const consecAnterior = temColunaConsec
+      ? Number(row?.consec_fail ?? 0)
+      : Number(/\[consec=(\d+)\]$/.exec(row?.last_error ?? "")?.[1] ?? 0);
+    const consec = sucesso ? 0 : consecAnterior + 1;
+
     let cooldown: string | null = null;
     if (!sucesso) {
-      const janela = fail >= 3 ? COOLDOWN_DURO_MS : COOLDOWN_MS;
+      const janela = COOLDOWN_CONSEC_MS[Math.min(consec, COOLDOWN_CONSEC_MS.length) - 1];
       cooldown = new Date(Date.now() + janela).toISOString();
     }
 
@@ -290,8 +383,10 @@ export async function registrar(
       fail,
       avg_ms: avg,
       cooldown_until: cooldown,
-      last_error: sucesso ? null : (erro ?? "erro").slice(0, 200),
+      last_error: sucesso ? null : `${(erro ?? "erro").slice(0, 180)} [consec=${consec}]`,
       updated_at: new Date().toISOString(),
+      ...(temColunaConsec ? { consec_fail: consec } : {}),
     }, { onConflict: "model_id" });
+    cacheSaude = null; // próxima pickChain já enxerga o novo cooldown
   } catch { /* métrica é opcional: nunca quebra o chat */ }
 }

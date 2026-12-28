@@ -1,26 +1,32 @@
 {
-  "name": "SKYNETchat",
-  "short_name": "SKYNETchat",
-  "id": "/",
-  "description": "Chat de IA em português",
-  "start_url": "/",
-  "scope": "/",
-  "display": "standalone",
   "background_color": "#0a0a0a",
-  "theme_color": "#A11111",
-  "orientation": "any",
+  "description": "Chat de IA em português",
+  "display": "standalone",
   "icons": [
     {
-      "src": "/pwa-icon-any-192-v2.png",
-      "sizes": "192x192",
-      "type": "image/png",
-      "purpose": "any"
+      "purpose": "any",
+      "sizes": "1080x1080",
+      "src": "./skynet-logo-vermelha.png",
+      "type": "image/png"
     },
     {
-      "src": "/pwa-icon-any-512-v2.png",
-      "sizes": "512x512",
-      "type": "image/png",
-      "purpose": "any"
+      "purpose": "any",
+      "sizes": "180x180",
+      "src": "./apple-touch-icon-v2.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "96x96",
+      "src": "./favicon-96-v2.png",
+      "type": "image/png"
     }
-  ]
+  ],
+  "id": "/",
+  "name": "SKYNETchat",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "SKYNETchat",
+  "start_url": "/",
+  "theme_color": "#0a0a0a"
 }

@@ -1,5 +1,7 @@
 // Edge Function: models — catálogo do backend (o frontend não decide nada).
 // Devolve os modelos disponíveis, o tier de cada um e as opções automáticas.
+// Resposta pública e igual para todo mundo: cache em memória (45s) + CDN
+// (s-maxage=30, stale-while-revalidate=120) tiram o banco do caminho quente.
 import { catalog, health, providerOf } from "../_shared/router.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -7,19 +9,26 @@ const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Cache-Control": "public, s-maxage=30, stale-while-revalidate=120",
 };
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-
-  const svc = createClient(
+// cliente em escopo de módulo (preguiçoso): reutilizado entre requisições do
+// mesmo isolate em vez de recriado a cada GET
+let svcCache: ReturnType<typeof createClient> | null = null;
+const svc = () =>
+  svcCache ??= createClient(
     Deno.env.get("SUPABASE_URL")!,
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     { auth: { persistSession: false } },
   );
 
+const CACHE_TTL_MS = 45_000;
+let cache: { em: number; corpo: string } | null = null;
+let emVoo: Promise<string> | null = null;
+
+async function montarCorpo(): Promise<string> {
   const lista = catalog().filter((m) => providerOf(m.provider));
-  const saude = await health(svc).catch(() => new Map());
+  const saude = await health(svc()).catch(() => new Map());
 
   const modelos = lista.map((m) => {
     const h = saude.get(m.id);
@@ -35,16 +44,39 @@ Deno.serve(async (req) => {
     };
   });
 
-  return new Response(
-    JSON.stringify({
-      ok: true,
-      ai_configured: modelos.length > 0,
-      automatico: [
-        { id: "auto", label: "Automático (melhor agora)" },
-        { id: "melhor", label: "Máxima qualidade" },
-      ],
-      models: modelos,
-    }),
-    { headers: { ...CORS, "Content-Type": "application/json" } },
-  );
+  return JSON.stringify({
+    ok: true,
+    ai_configured: modelos.length > 0,
+    automatico: [
+      { id: "auto", label: "Automático (melhor agora)" },
+      { id: "melhor", label: "Máxima qualidade" },
+    ],
+    models: modelos,
+  });
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  if (!cache || Date.now() - cache.em >= CACHE_TTL_MS) {
+    // dedupe: requisições simultâneas com cache vencido compartilham 1 montagem
+    emVoo ??= montarCorpo()
+      .then((corpo) => {
+        cache = { em: Date.now(), corpo };
+        return corpo;
+      })
+      .finally(() => { emVoo = null; });
+    // se a montagem falhar e houver cache velho, serve o velho
+    await emVoo.catch(() => cache?.corpo ?? "");
+    if (!cache) {
+      return new Response(JSON.stringify({ ok: false, error: "catálogo indisponível" }), {
+        status: 503,
+        headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+  }
+
+  return new Response(cache.corpo, {
+    headers: { ...CORS, "Content-Type": "application/json" },
+  });
 });
