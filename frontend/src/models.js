@@ -1,23 +1,17 @@
 /** Catalogo e logica de modelos — puro e testavel. */
 
 const INFO = {
+  "moonshotai/kimi-k3.1-pro": { short: "Kimi K3.1 Pro", tier: "topo", familia: "Moonshot" },
   "nvidia/nemotron-3-ultra-550b-a55b": { short: "Nemotron Ultra 550B", tier: "topo", familia: "NVIDIA" },
-  "nvidia/nemotron-3.5-super-vl-120b-a12b": { short: "Nemotron 3.5 Super VL", tier: "topo", familia: "NVIDIA" },
-  "deepseek-ai/deepseek-v4.1-flash": { short: "DeepSeek v4.1 Flash", tier: "topo", familia: "DeepSeek" },
-  "minimaxai/minimax-m3.1-flash": { short: "MiniMax m3.1 Flash", tier: "topo", familia: "MiniMax" },
   "stepfun-ai/step-5-preview": { short: "Step-5 Preview", tier: "topo", familia: "StepFun" },
-  "meta/muse-glimmer-30b": { short: "Muse Glimmer 30B", tier: "medio", familia: "Meta" },
-  "google/gemma-4-31b-it": { short: "Gemma 4 31B", tier: "medio", familia: "Google" },
-  "google/diffusiongemma-26b-a4b-it": { short: "DiffusionGemma", tier: "medio", familia: "Google" },
-  "openai/gpt-oss-20b": { short: "GPT-OSS 20B", tier: "medio", familia: "OpenAI" },
-  "poolside/laguna-xs-2.1": { short: "Laguna XS (codigo)", tier: "topo", familia: "Poolside" },
-  "meta/llama-3.2-90b-vision-instruct": { short: "Llama 3.2 90B Vision", tier: "topo", familia: "Meta" },
-  "meta/llama-3.2-11b-vision-instruct": { short: "Llama 3.2 11B Vision", tier: "medio", familia: "Meta" },
+  "z-ai/glm-5.3-flash": { short: "GLM 5.3 Flash", tier: "medio", familia: "Z.ai" },
+  "nvidia/nemotron-3.5-super-vl-120b-a12b": { short: "Nemotron 3.5 Super VL", tier: "topo", familia: "NVIDIA" },
+  "minimaxai/minimax-m3.1-flash": { short: "MiniMax M3.1 Flash", tier: "medio", familia: "MiniMax" },
+  "poolside/laguna-xs-2.1": { short: "Laguna XS (codigo)", tier: "medio", familia: "Poolside" },
+  "qwen/qwen4-35b-a3b": { short: "Qwen4 35B", tier: "medio", familia: "Qwen" },
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": { short: "Nemotron Nano Omni", tier: "medio", familia: "NVIDIA" },
   "nvidia/nemotron-3.5-lightning-30b-a3b": { short: "Nemotron Lightning", tier: "leve", familia: "NVIDIA" },
   "nvidia/nemotron-3.5-bolt-e4b": { short: "Nemotron Bolt", tier: "leve", familia: "NVIDIA" },
-  "meta/llama-guard-4-12b": { short: "Llama Guard 4 (seguranca)", tier: "leve", familia: "Meta" },
-  "nvidia/ising-calibration-1.5-31b": { short: "Ising Calibration", tier: "medio", familia: "NVIDIA" },
 };
 
 export function parseModels(value) {
@@ -67,7 +61,7 @@ export function nextModel(current, all) {
   return i + 1 < list.length ? list[i + 1] : null;
 }
 
-/** Modelos que existem no catalogo mas nao conversam (guardas/calibracao). */
+/** Modelos que nao conversam (guardas/calibracao); fora do catalogo, mas filtrados se o backend os devolver. */
 export const SEM_CHAT = new Set(["meta/llama-guard-4-12b", "nvidia/ising-calibration-1.5-31b"]);
 
 /** Remove modelos que nao servem para conversa. */
