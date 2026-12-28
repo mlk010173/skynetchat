@@ -12,6 +12,14 @@ import { perguntar } from "../_shared/chat.ts";
 
 const t0 = () => performance.now();
 
+// cliente em escopo de módulo (preguiçoso), reutilizado entre requisições
+let dbCache: ReturnType<typeof svc> | null = null;
+const db = () => dbCache ??= svc();
+
+// saúde dos modelos é global (não depende da conta): cache de 30s em memória.
+// Sem Cache-Control público: a rota é autenticada, cache compartilhado não entra.
+let cacheSaude: { em: number; dados: unknown[] } | null = null;
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return json({ ok: true });
   const inicio = t0();
@@ -29,7 +37,7 @@ Deno.serve(async (req) => {
 
   await contadorDeChamadas(autor.keyId);
   if (!(await liberar("api:" + autor.keyId, 60, "minute"))) return respostaLimite();
-  const db = svc();
+  const banco = db();
 
   if (caminho === "/" || caminho === "") {
     return json({
@@ -49,12 +57,12 @@ Deno.serve(async (req) => {
   }
 
   if (caminho === "/me") {
-    const { data } = await db
+    const { data } = await banco
       .from("accounts")
       .select("id, tier, role, nickname, recovery_email, created_at")
       .eq("id", autor.accountId)
       .maybeSingle();
-    const { count } = await db
+    const { count } = await banco
       .from("api_log")
       .select("id", { count: "exact", head: true })
       .eq("account_id", autor.accountId);
@@ -62,12 +70,17 @@ Deno.serve(async (req) => {
   }
 
   if (caminho === "/models" && req.method === "GET") {
-    const { data: saude } = await db
-      .from("model_health")
-      .select("model, ok, latency_ms, checked_at")
-      .order("checked_at", { ascending: false })
-      .limit(200);
-    return json({ ok: true, saude: saude ?? [] });
+    if (!cacheSaude || Date.now() - cacheSaude.em >= 30_000) {
+      // colunas reais: model_id/avg_ms/updated_at (model/latency_ms/checked_at
+      // não existem; a consulta antiga sempre voltava vazia)
+      const { data: saude } = await banco
+        .from("model_health")
+        .select("model_id, ok, fail, avg_ms, cooldown_until, updated_at")
+        .order("updated_at", { ascending: false })
+        .limit(200);
+      cacheSaude = { em: Date.now(), dados: saude ?? [] };
+    }
+    return json({ ok: true, saude: cacheSaude.dados });
   }
 
   if (caminho === "/chat" && req.method === "POST") {
@@ -102,16 +115,16 @@ Deno.serve(async (req) => {
   if (caminho === "/conversations") {
     const id = new URL(req.url).searchParams.get("id");
     if (id) {
-      const { data: conv } = await db
+      const { data: conv } = await banco
         .from("conversations").select("id, title, updated_at")
         .eq("id", id).eq("account_id", autor.accountId).maybeSingle();
       if (!conv) return json({ ok: false, error: "Conversa não encontrada." }, 404);
-      const { data: mensagens } = await db
+      const { data: mensagens } = await banco
         .from("messages").select("role, content, created_at")
         .eq("conversation_id", id).order("created_at", { ascending: true }).limit(500);
       return json({ ok: true, conversa: conv, mensagens: mensagens ?? [] });
     }
-    const { data } = await db
+    const { data } = await banco
       .from("conversations").select("id, title, updated_at")
       .eq("account_id", autor.accountId).order("updated_at", { ascending: false }).limit(100);
     return json({ ok: true, conversas: data ?? [] });

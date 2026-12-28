@@ -81,3 +81,23 @@
   display: inline-flex; align-items: center; justify-content: center;
   min-height: 40px; padding-inline: 12px;
 }
+
+/* banner offline + espera de página lazy (App.jsx) */
+.banner-offline {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  z-index: 200; max-width: min(92vw, 560px);
+  background: #1c1917; color: #fde68a; border: 1px solid #92400e;
+  font-size: 13px; line-height: 1.45; padding: 10px 14px; border-radius: 12px;
+  box-shadow: 0 6px 24px #000a; text-align: center;
+}
+.pagina-carregando {
+  min-height: 100dvh; display: flex; align-items: center; justify-content: center; gap: 10px;
+  color: var(--sk-fg-3, #a3a3a3); font-size: 14px;
+}
+.pagina-carregando-pulso {
+  width: 10px; height: 10px; border-radius: 50%; background: var(--red, #dc2626);
+  animation: pagina-pulso 1s ease-in-out infinite;
+}
+@keyframes pagina-pulso { 0%, 100% { opacity: .35; transform: scale(.85); } 50% { opacity: 1; transform: scale(1.1); } }
+@media (prefers-reduced-motion: reduce) { .pagina-carregando-pulso { animation: none; } }

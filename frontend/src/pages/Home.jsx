@@ -19,7 +19,7 @@ const PLACEHOLDERS = [
   "Consulte clima, cotações e inteligência ao vivo...",
 ];
 import { useAuth } from "../auth.jsx";
-import { AGENT_URL, api, getSession, setModelList, streamChatAuto, supabase } from "../lib.js";
+import { api, buscarModelos, buscarTools, getSession, imagemDeResposta, preaquecerAgente, setModelList, streamChatAuto, supabase } from "../lib.js";
 import { responderLocal } from "../fallback.js";
 import { guardarDossie, lerArquivo, removerDossie, specDoArquivo } from "../historico.js";
 import { resumoComportamento } from "../comportamento.js";
@@ -203,6 +203,7 @@ export default function Home() {
   const [toast, setToast] = useState("");
   const [notifs, setNotifs] = useState([]);
   const [unread, setUnread] = useState(0);
+  useEffect(() => { setUnread(notifs.filter((n) => !n.read).length); }, [notifs]);
   const [bellOpen, setBellOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -303,18 +304,48 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!logged) { setNotifs([]); setUnread(0); return; }
+    if (!logged) { setNotifs([]); setUnread(0); return undefined; }
     let canal = null;
+    let vivo = true;
+    // backfill: relê as últimas notificações e mescla por id (sem duplicar),
+    // cobrindo o que chegou enquanto o Realtime estava caído/offline.
+    const sincronizar = async () => {
+      try {
+        const { data: rows } = await supabase.from("notifications").select("id, title, body, read, created_at").order("created_at", { ascending: false }).limit(20);
+        if (!vivo || !rows) return;
+        setNotifs((prev) => {
+          const porId = new Map(prev.map((n) => [n.id, n]));
+          for (const r of rows) porId.set(r.id, r);
+          const mescladas = [...porId.values()]
+            .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+            .slice(0, 20);
+          return mescladas;
+        });
+      } catch { /* offline: tenta de novo no próximo evento */ }
+    };
+    const aoVoltar = () => { if (document.visibilityState === "visible") sincronizar(); };
     (async () => {
       const s = await supabase.auth.getSession();
-      if (!s.data?.session) return;
+      if (!vivo || !s.data?.session) return;
       const uid = s.data.session.user.id;
-      const { data: rows } = await supabase.from("notifications").select("id, title, body, read, created_at").order("created_at", { ascending: false }).limit(20);
-      if (rows) { setNotifs(rows); setUnread(rows.filter((n) => !n.read).length); }
+      await sincronizar();
+      if (!vivo) return;
       canal = supabase.channel("notif-" + uid).on("postgres_changes", { event: "INSERT", schema: "public", table: "notifications", filter: "user_id=eq." + uid },
-        (payload) => { setNotifs((prev) => [payload.new, ...prev].slice(0, 20)); setUnread((n) => n + 1); }).subscribe();
+        (payload) => {
+          setNotifs((prev) => {
+            if (prev.some((n) => n.id === payload.new.id)) return prev;
+            return [payload.new, ...prev].slice(0, 20);
+          });
+        }).subscribe((status) => { if (status === "SUBSCRIBED") sincronizar(); });
+      window.addEventListener("online", sincronizar);
+      document.addEventListener("visibilitychange", aoVoltar);
     })();
-    return () => { if (canal) supabase.removeChannel(canal); };
+    return () => {
+      vivo = false;
+      window.removeEventListener("online", sincronizar);
+      document.removeEventListener("visibilitychange", aoVoltar);
+      if (canal) supabase.removeChannel(canal);
+    };
   }, [logged]);
 
   async function gerarImagem() {
@@ -329,11 +360,12 @@ export default function Home() {
         const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: imgPrompt.trim() } } }).catch(() => null);
         if (ponte && ponte.ok) d = ponte;
       }
+      const linkImagem = imagemDeResposta(d);
       setMessages((prev) => {
         const copy = [...prev];
         const last = copy[copy.length - 1];
-        if (d?.ok && d.data_url) copy[copy.length - 1] = { ...last, image: d.data_url, text: `Imagem gerada (${d.provedor || "flux"} · ${d.modelo || "flux-3"})`, secs: 0, imgBusy: false };
-        else copy[copy.length - 1] = { ...last, text: "> " + (d?.error || d?.erro || "falha ao gerar imagem"), imgBusy: false };
+        if (linkImagem) copy[copy.length - 1] = { ...last, image: linkImagem, text: `Imagem gerada (${d?.provedor || d?.resultado?.provedor || "flux"} · ${d?.modelo || d?.resultado?.modelo || "flux-3"})`, secs: 0, imgBusy: false };
+        else copy[copy.length - 1] = { ...last, text: "> " + (d?.error || d?.erro || d?.resultado?.error || d?.resultado?.erro || "falha ao gerar imagem"), imgBusy: false };
         return copy;
       });
     } catch (e) {
@@ -364,21 +396,30 @@ export default function Home() {
     }
   }
 
+  // abertura sem bloquear no Render: acorda o agente em segundo plano e usa
+  // o cache de /tools e /models na hora, revalidando por trás (SWR).
   useEffect(() => {
-    fetch(`${AGENT_URL}/tools`).then((r) => r.json()).then((d) => { if (d?.ok) setTools(d.ferramentas || []); }).catch(() => {});
+    preaquecerAgente();
+    let vivo = true;
+    const aplicarTools = (d) => { if (vivo && d?.ok) setTools(d.ferramentas || []); };
+    buscarTools(aplicarTools).then(aplicarTools).catch(() => {});
+    return () => { vivo = false; };
   }, []);
 
   useEffect(() => {
-    api("models").then((d) => {
-      if (d.ok && Array.isArray(d.models) && d.models.length) {
-        // o backend manda objetos {id,label,tier}; o seletor trabalha com ids.
-        const ids = chatModels(["auto", "melhor", ...d.models.map((m) => (typeof m === "string" ? m : m.id))]);
-        const unicos = [...new Set(ids)];
-        setModels(unicos);
-        setModelList(unicos);
-        setModel("auto"); // o roteador do servidor escolhe o melhor modelo na hora
-      }
-    }).catch(() => {});
+    let vivo = true;
+    let primeira = true;
+    const aplicarModelos = (d) => {
+      if (!vivo || !d?.ok || !Array.isArray(d.models) || !d.models.length) return;
+      // o backend manda objetos {id,label,tier}; o seletor trabalha com ids.
+      const ids = chatModels(["auto", "melhor", ...d.models.map((m) => (typeof m === "string" ? m : m.id))]);
+      const unicos = [...new Set(ids)];
+      setModels(unicos);
+      setModelList(unicos);
+      if (primeira) { setModel("auto"); primeira = false; } // o roteador do servidor escolhe o melhor modelo na hora
+    };
+    buscarModelos(aplicarModelos).then(aplicarModelos).catch(() => {});
+    return () => { vivo = false; };
   }, []);
 
   const alternarModo = useCallback(() => {

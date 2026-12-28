@@ -1,6 +1,6 @@
 // Mídia avançada dos widgets: HLS ao vivo, imagem gerada por IA e ampliação.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../lib.js";
+import { api, imagemDeResposta } from "../lib.js";
 
 const CDN_HLS = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
 
@@ -112,8 +112,8 @@ export function ImagemIaBody({ config, atualizarConfig }) {
     let d = await api("imagem", { method: "POST", body: { prompt: descricao, n: 1 } });
     if (!d?.ok) d = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: descricao } } });
     setCarregando(false);
-    const link = d?.data_url || d?.url || d?.imagem || d?.resultado?.url || "";
-    if (!link) { setErro(d?.erro || d?.error || "não foi possível gerar agora"); return; }
+    const link = imagemDeResposta(d); // data_url no topo ou dentro de resultado (ponte/Render), url/imagem de reserva
+    if (!link) { setErro(d?.erro || d?.error || d?.resultado?.erro || d?.resultado?.error || "não foi possível gerar agora"); return; }
     setUrl(link);
     atualizarConfig({ url: link, prompt: p, estilo, geradoEm: new Date().toISOString() });
     setInfo(`${d?.provedor || d?.resultado?.provedor || "gerador"} · ${new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`);

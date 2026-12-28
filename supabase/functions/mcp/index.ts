@@ -9,6 +9,13 @@ import { infraTudo } from "../_shared/infra.ts";
 
 const PROTOCOLO = "2025-06-18";
 
+// cliente em escopo de módulo (preguiçoso), reutilizado entre requisições
+let dbCache: ReturnType<typeof svc> | null = null;
+const banco = () => dbCache ??= svc();
+
+// saúde dos modelos é global: cache de 30s em memória
+let cacheModelos: { em: number; lista: any[] } | null = null;
+
 const FERRAMENTAS = [
   {
     name: "skynet_perguntar",
@@ -99,7 +106,7 @@ const resultado = (texto: string, dados?: unknown) => ({
 const falha = (texto: string) => ({ content: [{ type: "text", text: texto }], isError: true });
 
 async function chamarFerramenta(nome: string, args: any, accountId: string) {
-  const db = svc();
+  const banco = db();
   if (nome === "skynet_perguntar") {
     const mensagem = String(args?.mensagem ?? args?.pergunta ?? args?.prompt ?? args?.message ?? "").trim();
     if (!mensagem) return falha("Faltou o campo 'mensagem' (também aceito como 'pergunta' ou 'prompt').");
@@ -126,7 +133,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
       const chave = String(args?.chave ?? "").trim() ||
         "nota-" + valor.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 42);
       if (valor.length < 3) return falha("Faltou 'valor' com o fato a guardar.");
-      const { error } = await db.from("acc_memory").upsert({
+      const { error } = await banco.from("acc_memory").upsert({
         account_id: accountId,
         chave,
         valor: valor.slice(0, 1000),
@@ -137,7 +144,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
       return resultado(`Memória "${chave}" salva.`, { ok: true, chave });
     }
     const consulta = String(args?.consulta ?? "").replace(/[%*,()]/g, " ").trim().slice(0, 60);
-    let consultaQuery = db
+    let consultaQuery = banco
       .from("acc_memory")
       .select("chave, valor, tipo, updated_at")
       .eq("account_id", accountId);
@@ -191,23 +198,39 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
     return resultado(`Tocando ${m.provedor}: ${m.titulo ?? ""}. Embed: ${m.embed}`, m);
   }
   if (nome === "skynet_modelos") {
-    const { data } = await db
-      .from("model_health")
-      .select("model, ok, latency_ms, checked_at")
-      .order("checked_at", { ascending: false })
-      .limit(120);
-    const vistos = new Map<string, any>();
-    for (const l of data ?? []) if (!vistos.has(l.model)) vistos.set(l.model, l);
-    const lista = [...vistos.values()];
+    if (!cacheModelos || Date.now() - cacheModelos.em >= 30_000) {
+      // colunas reais: model_id/avg_ms/updated_at (model/latency_ms/checked_at
+      // não existem; a consulta antiga sempre voltava vazia)
+      const { data } = await banco
+        .from("model_health")
+        .select("model_id, ok, fail, avg_ms, cooldown_until, updated_at")
+        .order("updated_at", { ascending: false })
+        .limit(120);
+      const agora = Date.now();
+      const vistos = new Map<string, any>();
+      for (const l of data ?? []) {
+        if (!vistos.has(l.model_id)) {
+          vistos.set(l.model_id, {
+            modelo: l.model_id,
+            // "ok" = fora de cooldown (ok/fail na tabela são contadores)
+            ok: !(l.cooldown_until && new Date(l.cooldown_until).getTime() > agora),
+            latencia_ms: l.avg_ms ?? null,
+            visto_em: l.updated_at,
+          });
+        }
+      }
+      cacheModelos = { em: Date.now(), lista: [...vistos.values()] };
+    }
+    const lista = cacheModelos.lista;
     return resultado(
-      lista.length ? lista.map((m) => `${m.ok ? "ok" : "falha"} · ${m.model} · ${m.latency_ms ?? "?"}ms`).join("\n")
+      lista.length ? lista.map((m) => `${m.ok ? "ok" : "falha"} · ${m.modelo} · ${m.latencia_ms ?? "?"}ms`).join("\n")
         : "Nenhuma medição registrada ainda.",
       { modelos: lista },
     );
   }
   if (nome === "skynet_historico") {
     const limite = Math.min(Number(args?.limite ?? 20) || 20, 100);
-    const { data } = await db
+    const { data } = await banco
       .from("conversations").select("id, title, updated_at")
       .eq("account_id", accountId).order("updated_at", { ascending: false }).limit(limite);
     return resultado(

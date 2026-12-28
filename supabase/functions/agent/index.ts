@@ -1,13 +1,15 @@
 // Edge Function: agent — ponte segura entre o navegador e o agente do Render.
 // O AGENT_TOKEN nunca vai para o frontend: quem fala com o Render é esta função.
-// Também é aqui que o "modo agente" (4.5 PRO) executa terminal/sandbox.
-import { createClient } from "npm:@supabase/supabase-js@2";
+//
+// TODAS as ferramentas exigem autenticação (sessão x-session do login por
+// código, JWT do Supabase Auth ou chamada interna com service role) — as
+// "livres" também: memoria_*, perguntar, imagem e abrir mexem em dados do
+// dono ou gastam cota/chave. "terminal" exige ainda tier PRO (pro/admin).
+// A identidade do payload (email) é SEMPRE sobrescrita pela autenticada,
+// para ninguém ler/gravar memória de outra conta informando o e-mail dela.
+import { corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
 
-const CORS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-};
+const CORS = corsAutenticado("POST, OPTIONS");
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -16,7 +18,6 @@ const json = (body: unknown, status = 200) =>
   });
 
 // Só estas ferramentas podem ser chamadas pelo navegador.
-// "terminal" fica fora da lista comum: só roda para quem está no modo PRO e autenticado.
 const TOOLS_LIVRES = new Set([
   "web_pesquisar",
   "abrir",
@@ -31,10 +32,14 @@ const TOOLS_LIVRES = new Set([
 ]);
 const TOOLS_PRO = new Set(["terminal"]);
 
-const service = () =>
-  createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
-    auth: { persistSession: false },
-  });
+// imagem pode levar o orçamento inteiro da função imagem (50s) no Render.
+const TIMEOUT_POR_TOOL: Record<string, number> = {
+  imagem: 55_000,
+  perguntar: 45_000,
+  terminal: 30_000,
+};
+const TIMEOUT_PADRAO_MS = 25_000;
+const MAX_PAYLOAD_BYTES = 64 * 1024;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -56,21 +61,28 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: `Ferramenta não permitida: ${tool || "(vazia)"}.` }, 400);
   }
 
-  // Identidade: terminal exige usuário logado.
-  const svc = service();
-  let userId: string | null = null;
-  const auth = req.headers.get("Authorization") ?? "";
-  if (auth.startsWith("Bearer ") && auth.length > 30) {
-    const { data } = await svc.auth.getUser(auth.slice(7));
-    userId = data?.user?.id ?? null;
+  // Identidade obrigatória para qualquer ferramenta.
+  const ident = await resolverIdentidade(req);
+  if (!ident) {
+    return json({ ok: false, error: "Faça login para usar as ferramentas do agente." }, 401);
   }
-  if (TOOLS_PRO.has(tool) && !userId) {
-    return json({ ok: false, error: "Terminal disponível só para usuários logados no modo PRO." }, 401);
+  if (TOOLS_PRO.has(tool) && !ident.pro) {
+    return json({ ok: false, error: "Terminal disponível só para usuários do plano PRO." }, 403);
   }
 
-  const payload = (body.payload && typeof body.payload === "object") ? body.payload : {};
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 25000);
+  const payloadBruto = (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload))
+    ? body.payload
+    : {};
+  // Chave de dono das memórias: a identidade autenticada, nunca a do payload.
+  // (agent_memory.email guarda conta/uid/e-mail; memorias filtra pelos três.)
+  const payload: Record<string, unknown> = {
+    ...payloadBruto,
+    email: ident.emailVerificado && ident.email ? ident.email : ident.id,
+  };
+  const corpo = JSON.stringify(payload);
+  if (corpo.length > MAX_PAYLOAD_BYTES) {
+    return json({ ok: false, error: "Payload grande demais." }, 413);
+  }
 
   try {
     const r = await fetch(`${base}/tools/${tool}`, {
@@ -78,18 +90,19 @@ Deno.serve(async (req) => {
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${token}`,
-        ...(userId ? { "X-Skynet-User": userId } : {}),
+        "X-Skynet-User": ident.id,
+        "X-Skynet-Tier": ident.tier,
       },
-      body: JSON.stringify(payload),
-      signal: ctrl.signal,
+      body: corpo,
+      signal: AbortSignal.timeout(TIMEOUT_POR_TOOL[tool] ?? TIMEOUT_PADRAO_MS),
     });
-    clearTimeout(timer);
     const dados = await r.json().catch(() => null);
     if (!r.ok) return json({ ok: false, error: `Agente respondeu HTTP ${r.status}.`, detalhe: dados }, 502);
     return json({ ok: true, tool, resultado: dados });
   } catch (e) {
-    clearTimeout(timer);
-    const nome = (e as Error)?.name === "AbortError" ? "timeout" : "sem conexão";
+    const nome = (e as Error)?.name === "TimeoutError" || (e as Error)?.name === "AbortError"
+      ? "timeout"
+      : "sem conexão";
     return json({ ok: false, error: `Falha ao falar com o agente (${nome}).` }, 504);
   }
 });

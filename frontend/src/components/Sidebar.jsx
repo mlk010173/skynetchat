@@ -7,6 +7,7 @@ import {
   IconSpark, IconWrench, IconClock, IconDatabase,
 } from "./Icons.jsx";
 import { api, contaAuth, getSession } from "../lib.js";
+import { fetchComTimeout } from "../conexao.js";
 import AutomationsPanel from "./AutomationsPanel.jsx";
 import MemoriaPanel from "./MemoriaPanel.jsx";
 
@@ -246,14 +247,16 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
 
   const loadConvs = useCallback(async (busca = "") => {
     if (!logged) { setConvs([]); return; }
-    const session = await getSession();
-    if (!session) return;
-    const q = busca.trim() ? `?q=${encodeURIComponent(busca.trim().slice(0, 80))}` : "";
-    const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/conversations${q}`, {
-      headers: { Authorization: `Bearer ${session.access_token}` },
-    });
-    const data = await res.json().catch(() => null);
-    if (data?.ok && Array.isArray(data.conversations)) setConvs(data.conversations);
+    try {
+      const session = await getSession();
+      if (!session) return;
+      const q = busca.trim() ? `?q=${encodeURIComponent(busca.trim().slice(0, 80))}` : "";
+      const res = await fetchComTimeout(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/conversations${q}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      }, { timeoutMs: 20000 });
+      const data = await res.json().catch(() => null);
+      if (data?.ok && Array.isArray(data.conversations)) setConvs(data.conversations);
+    } catch { /* sem conexão: mantém a lista que já está na tela */ }
   }, [logged]);
 
   useEffect(() => { if (view === "history") loadConvs(); }, [view, loadConvs]);

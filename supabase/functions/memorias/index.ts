@@ -1,13 +1,18 @@
+// memorias — memórias de longo prazo do dono (tabela agent_memory).
+// Aceita sessão x-session (login por código) além do JWT do Supabase,
+// no mesmo padrão de conversations/chat. Cada identidade só enxerga as
+// próprias memórias: agent_memory.email guarda conta/uid/e-mail conforme
+// quem gravou, então o filtro cobre id da conta, uid do Auth, user_id e
+// e-mail — este último só quando verificado (e-mail não verificado não
+// prova posse das memórias gravadas sob ele).
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
-const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 
 const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  ...corsAutenticado("GET, POST, DELETE, OPTIONS"),
   "Content-Type": "application/json",
 };
 
@@ -22,33 +27,15 @@ Deno.serve(async (req: Request) => {
     return new Response(null, { headers: CORS_HEADERS });
   }
 
-  // 1. Validar sessão Supabase real do usuário
-  const authHeader = req.headers.get("authorization") || req.headers.get("Authorization") || "";
-  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-
-  if (!token) {
-    return jsonRes(401, { ok: false, error: "Token de autorização não fornecido" });
-  }
-
-  const supabaseAuth = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-
-  const { data: uData, error: uErr } = await supabaseAuth.auth.getUser(token);
-  if (uErr || !uData?.user) {
+  const ident = await resolverIdentidade(req);
+  if (!ident) {
     return jsonRes(401, { ok: false, error: "Sessão inválida ou expirada" });
   }
 
-  const user = uData.user;
-  const userId = user.id;
-  const userEmail = user.email || "";
-
-  // Client Service Role para interagir com agent_memory
   const svc = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  // Parser de body ou query params
   let body: any = {};
   if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE") {
     try {
@@ -59,18 +46,23 @@ Deno.serve(async (req: Request) => {
   }
 
   const url = new URL(req.url);
-  const actionParam = url.searchParams.get("action");
-  const idParam = url.searchParams.get("id");
+  const action = body.action || url.searchParams.get("action") || "list";
+  const id = body.id || url.searchParams.get("id");
 
-  const action = body.action || actionParam || "list";
-  const id = body.id || idParam;
-
-  // Helper para filtro por usuário (email = userId OU email = userEmail)
+  // Valores que identificam o dono nesta tabela, sem caracteres que
+  // quebrariam a sintaxe do .or() do PostgREST.
+  const limpo = (v: string) => v.replace(/[,()]/g, "").trim();
+  const chaves = new Set<string>();
+  for (const v of [ident.id, ident.contaId, ident.authUserId]) {
+    if (v && limpo(v)) chaves.add(limpo(v));
+  }
+  if (ident.email && ident.emailVerificado && limpo(ident.email)) {
+    chaves.add(limpo(ident.email));
+  }
   const applyUserFilter = (query: any) => {
-    if (userEmail && userEmail !== userId) {
-      return query.or(`email.eq.${userId},email.eq.${userEmail}`);
-    }
-    return query.eq("email", userId);
+    const partes = [...chaves].map((c) => `email.eq.${c}`);
+    if (ident.authUserId) partes.push(`user_id.eq.${limpo(ident.authUserId)}`);
+    return partes.length ? query.or(partes.join(",")) : query.eq("email", "__sem-identidade__");
   };
 
   try {

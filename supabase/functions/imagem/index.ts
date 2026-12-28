@@ -1,145 +1,207 @@
 // imagem — geração de imagem pelo nosso backend.
-// Cadeia de provedores: NVIDIA genai/flux (principal), Hugging Face Inference (HF_TOKEN)
-// e Pollinations (sem chave) como último recurso, para a ferramenta nunca responder 401/502.
+// Cadeia: NVIDIA genai/flux (principal) -> Pollinations (sem chave) como
+// último recurso. A etapa Hugging Face foi removida: HF_TOKEN não existe no
+// painel e o host api-inference.huggingface.co foi descomissionado.
+//
+// Orçamento total da requisição: 50s (NVIDIA até ~28s, Pollinations até
+// ~20s, sempre respeitando o prazo restante). O corpo é validado ANTES de
+// consumir quota: POST vazio/sem prompt responde 400 na hora, sem gastar
+// quota nem pendurar. Se a RPC de quota falhar, degrada para o Pollinations
+// (grátis) em vez de 503 — a chave NVIDIA só é usada com quota confirmada.
 import { createClient } from "npm:@supabase/supabase-js@2";
+
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
-const HF = Deno.env.get("HF_TOKEN") ?? "";
 const SUPA_URL = Deno.env.get("SUPABASE_URL") ?? "";
 const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-const admin = SUPA_URL && SERVICE_ROLE ? createClient(SUPA_URL, SERVICE_ROLE, { auth: { autoRefreshToken: false, persistSession: false } }) : null;
+const admin = SUPA_URL && SERVICE_ROLE
+  ? createClient(SUPA_URL, SERVICE_ROLE, { auth: { autoRefreshToken: false, persistSession: false } })
+  : null;
 const LIMITE_IMAGENS_HORA = 5;
 
-async function quotaDeImagem(req: Request): Promise<{ ok: boolean; status: number; error?: string }> {
-  if (!admin) return { ok: false, status: 503, error: "rate_limit_not_configured" };
-  const rawIp = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-real-ip") ?? req.headers.get("x-forwarded-for") ?? "desconhecido";
-  const ip = rawIp.split(",")[0].trim().slice(0, 128) || "desconhecido";
-  const { data, error } = await admin.rpc("consume_image_quota", { p_ip: ip, p_limit: LIMITE_IMAGENS_HORA });
-  if (error) return { ok: false, status: 503, error: "rate_limit_unavailable" };
-  if (data !== true) return { ok: false, status: 429, error: "limite de 5 gerações por hora atingido para este IP" };
-  return { ok: true, status: 200 };
-}
+const ORCAMENTO_TOTAL_MS = 50_000;
+const TIMEOUT_NVIDIA_MS = 28_000;
+const TIMEOUT_POLLINATIONS_MS = 20_000;
+const TIMEOUT_QUOTA_MS = 5_000;
+
 const cors = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info",
+  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session",
   "access-control-allow-methods": "POST, OPTIONS",
 };
 const json = (c: number, b: unknown) =>
   new Response(JSON.stringify(b), { status: c, headers: { ...cors, "content-type": "application/json" } });
 
-// Cada modelo aceita um corpo diferente (descoberto por teste ao vivo).
+type Quota =
+  | { estado: "ok" }
+  | { estado: "excedida" }
+  | { estado: "indisponivel" }; // RPC falhou/sem config -> só Pollinations
+
+async function quotaDeImagem(req: Request): Promise<Quota> {
+  if (!admin) return { estado: "indisponivel" };
+  const rawIp = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-real-ip") ??
+    req.headers.get("x-forwarded-for") ?? "desconhecido";
+  const ip = rawIp.split(",")[0].trim().slice(0, 128) || "desconhecido";
+  try {
+    const { data, error } = await admin
+      .rpc("consume_image_quota", { p_ip: ip, p_limit: LIMITE_IMAGENS_HORA })
+      .abortSignal(AbortSignal.timeout(TIMEOUT_QUOTA_MS));
+    if (error) return { estado: "indisponivel" };
+    return data === true ? { estado: "ok" } : { estado: "excedida" };
+  } catch {
+    return { estado: "indisponivel" };
+  }
+}
+
+// Modelos NVIDIA genai. O default é o flux2: é o corpo mais seguro conhecido
+// neste repo (só { prompt }, confirmado por teste ao vivo) — ele ignora
+// aspecto/steps. Os demais recebem o payload oficial width/height/steps;
+// nada de mode/aspect_ratio, que esses endpoints não aceitam.
 const MODELOS: Record<string, string> = {
-  flux3: "black-forest-labs/flux-3-image-klein",
   flux2: "black-forest-labs/flux.2-klein-4b",
+  flux3: "black-forest-labs/flux-3-image-klein",
   fluxdev: "black-forest-labs/flux.1-dev",
   fluxschnell: "black-forest-labs/flux.1-schnell",
 };
+const MODELO_PADRAO = "flux2";
 
-function corpoDoModelo(id: string, prompt: string, aspecto: string, passos: number) {
-  if (id === "black-forest-labs/flux-3-image-klein") {
-    return { prompt, mode: "t2i", aspect_ratio: aspecto, steps: passos };
-  }
-  if (id === "black-forest-labs/flux.2-klein-4b") return { prompt };
-  return { prompt, mode: "base" };
-}
-
-// Catálogo Hugging Face (texto -> imagem), vários formatos/famílias.
-const HF_IMAGENS: Record<string, string> = {
-  fluxschnell: "black-forest-labs/FLUX.1-schnell",
-  sdxl: "stabilityai/stable-diffusion-xl-base-1.0",
-  kolors: "Kwai-Kolors/Kolors",
-  playground: "playgroundai/playground-v2.5-1024px-aesthetic",
+const DIMENSOES: Record<string, [number, number]> = {
+  "1:1": [1024, 1024],
+  "16:9": [1280, 720],
+  "9:16": [720, 1280],
+  "4:3": [1024, 768],
+  "3:4": [768, 1024],
 };
 
-async function porHuggingFace(prompt: string, familia: string): Promise<{ ok: boolean; data_url?: string; modelo?: string }> {
-  if (!HF) return { ok: false };
-  const modelo = HF_IMAGENS[familia] ?? HF_IMAGENS.fluxschnell;
-  try {
-    const r = await fetch(`https://api-inference.huggingface.co/models/${modelo}`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${HF}`, "content-type": "application/json", accept: "image/png" },
-      body: JSON.stringify({ inputs: prompt, options: { wait_for_model: true } }),
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (!r.ok) return { ok: false };
-    const tipo = r.headers.get("content-type") ?? "image/png";
-    if (!tipo.startsWith("image/")) return { ok: false };
-    const buf = new Uint8Array(await r.arrayBuffer());
-    if (buf.length < 1000) return { ok: false };
-    let bin = ""; for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-    return { ok: true, modelo, data_url: `data:${tipo};base64,${btoa(bin)}` };
-  } catch { return { ok: false }; }
+function corpoDoModelo(id: string, prompt: string, aspecto: string, passosPedidos: unknown) {
+  if (id === MODELOS.flux2) return { prompt };
+  const [width, height] = DIMENSOES[aspecto] ?? DIMENSOES["1:1"];
+  const padrao = id === MODELOS.fluxschnell ? 4 : 30;
+  const pedidos = Number(passosPedidos);
+  const steps = Number.isFinite(pedidos) && pedidos > 0
+    ? Math.min(Math.max(Math.round(pedidos), 1), 50)
+    : padrao;
+  return { prompt, width, height, steps };
 }
 
-async function porPollinations(prompt: string, aspecto: string): Promise<{ ok: boolean; data_url?: string; modelo?: string }> {
-  const [w, h] = aspecto === "16:9" ? [1280, 720] : aspecto === "9:16" ? [720, 1280] : aspecto === "4:3" ? [1024, 768] : aspecto === "3:4" ? [768, 1024] : [1024, 1024];
+function base64De(buf: Uint8Array): string {
+  let bin = "";
+  const PASSO = 0x8000;
+  for (let i = 0; i < buf.length; i += PASSO) {
+    bin += String.fromCharCode(...buf.subarray(i, i + PASSO));
+  }
+  return btoa(bin);
+}
+
+async function porPollinations(
+  prompt: string,
+  aspecto: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; data_url?: string; modelo?: string }> {
+  if (timeoutMs < 1_000) return { ok: false };
+  const [w, h] = DIMENSOES[aspecto] ?? DIMENSOES["1:1"];
   try {
-    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&nologo=true&seed=${Math.floor(Math.random() * 1e9)}`;
-    const r = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}` +
+      `?width=${w}&height=${h}&nologo=true&seed=${Math.floor(Math.random() * 1e9)}`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!r.ok) return { ok: false };
     const tipo = r.headers.get("content-type") ?? "image/jpeg";
     if (!tipo.startsWith("image/")) return { ok: false };
     const buf = new Uint8Array(await r.arrayBuffer());
     if (buf.length < 1000) return { ok: false };
-    let bin = ""; for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-    return { ok: true, modelo: "pollinations/turbo", data_url: `data:${tipo};base64,${btoa(bin)}` };
-  } catch { return { ok: false }; }
+    return { ok: true, modelo: "pollinations/turbo", data_url: `data:${tipo};base64,${base64De(buf)}` };
+  } catch {
+    return { ok: false };
+  }
 }
 
 Deno.serve(async (req) => {
+  const inicio = Date.now();
+  const restante = () => ORCAMENTO_TOTAL_MS - (Date.now() - inicio);
+
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-  if (!K && !HF) { /* segue para o Pollinations, que nao exige chave */ }
-  const quota = await quotaDeImagem(req);
-  if (!quota.ok) return json(quota.status, { ok: false, error: quota.error });
+  if (req.method !== "POST") return json(405, { ok: false, error: "metodo nao suportado" });
+
+  // 1) Valida o corpo ANTES da quota (POST vazio = 400 imediato).
   let body: Record<string, unknown> = {};
-  try { body = await req.json(); } catch { return json(400, { ok: false, error: "bad_request" }); }
+  try {
+    const texto = await req.text();
+    if (!texto.trim()) return json(400, { ok: false, error: "prompt obrigatorio" });
+    body = JSON.parse(texto);
+  } catch {
+    return json(400, { ok: false, error: "bad_request" });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json(400, { ok: false, error: "bad_request" });
+  }
   const prompt = String(body.prompt ?? body.p ?? "").trim().slice(0, 1200);
   if (!prompt) return json(400, { ok: false, error: "prompt obrigatorio" });
-  const qual = MODELOS[String(body.modelo ?? body.model ?? "flux3")] ?? MODELOS.flux3;
-  const requestedAspect = String(body.aspect_ratio ?? "1:1");
-  const allowedAspects = new Set(["1:1", "16:9", "9:16", "4:3", "3:4"]);
-  const aspecto = allowedAspects.has(requestedAspect) ? requestedAspect : "1:1";
-  const envio = corpoDoModelo(qual, prompt, aspecto, Math.min(Math.max(Number(body.steps) || 30, 10), 50));
-  const pedido = String(body.provedor ?? body.provider ?? "auto");
-  if (pedido !== "nvidia") {
-    const hf = pedido === "hf" || pedido === "huggingface" ? await porHuggingFace(prompt, String(body.familia ?? "fluxschnell")) : { ok: false } as { ok: boolean; data_url?: string; modelo?: string };
-    if (hf.ok) return json(200, { ok: true, provedor: "huggingface", modelo: hf.modelo, formato: "png", data_url: hf.data_url, disponiveis: Object.keys(HF_IMAGENS) });
+
+  const nomeModelo = String(body.modelo ?? body.model ?? MODELO_PADRAO);
+  const qual = MODELOS[nomeModelo] ?? MODELOS[MODELO_PADRAO];
+  const aspectoPedido = String(body.aspect_ratio ?? body.aspecto ?? "1:1");
+  const aspecto = aspectoPedido in DIMENSOES ? aspectoPedido : "1:1";
+  // "hf"/"huggingface" caem no Pollinations: a etapa HF não existe mais.
+  const pedido = String(body.provedor ?? body.provider ?? "auto").toLowerCase();
+
+  const responderPollinations = async () => {
+    const po = await porPollinations(
+      prompt,
+      aspecto,
+      Math.min(TIMEOUT_POLLINATIONS_MS, restante()),
+    );
+    if (po.ok) {
+      return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", data_url: po.data_url });
+    }
+    return null;
+  };
+
+  if (pedido === "pollinations" || pedido === "hf" || pedido === "huggingface") {
+    return (await responderPollinations()) ??
+      json(502, { ok: false, error: "geracao falhou", provedor: "pollinations" });
   }
-  if (!K) {
-    const po = await porPollinations(prompt, aspecto);
-    if (po.ok) return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", data_url: po.data_url });
-    return json(503, { ok: false, error: "nenhum provedor de imagem disponivel" });
+
+  // 2) Quota por IP. Excedida = 429; RPC indisponível = degrada p/ Pollinations.
+  const quota = await quotaDeImagem(req);
+  if (quota.estado === "excedida") {
+    return json(429, { ok: false, error: `limite de ${LIMITE_IMAGENS_HORA} gerações por hora atingido para este IP` });
   }
-  let r: Response | null = null;
-  let d: any = null;
+  if (quota.estado === "indisponivel" || !K) {
+    return (await responderPollinations()) ??
+      json(503, { ok: false, error: "nenhum provedor de imagem disponivel" });
+  }
+
+  // 3) NVIDIA dentro do orçamento; falhou, Pollinations com o que restar.
   let erroNvidia = "";
   try {
-    r = await fetch(`https://ai.api.nvidia.com/v1/genai/${qual}`, {
+    const timeout = Math.min(TIMEOUT_NVIDIA_MS, restante() - 1_000);
+    if (timeout < 1_000) throw new Error("sem orcamento para a NVIDIA");
+    const r = await fetch(`https://ai.api.nvidia.com/v1/genai/${qual}`, {
       method: "POST",
       headers: { authorization: `Bearer ${K}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(envio),
-      signal: AbortSignal.timeout(60_000),
+      body: JSON.stringify(corpoDoModelo(qual, prompt, aspecto, body.steps)),
+      signal: AbortSignal.timeout(timeout),
     });
-    d = await r.json().catch(() => null);
+    const d: any = await r.json().catch(() => null);
+    const artefato = d?.artifacts?.[0];
+    if (r.ok && artefato?.base64) {
+      // Só data_url: imagem_base64 duplicava o payload inteiro na resposta.
+      // Quem lia imagem_base64 (só o tamanho, no agente) usa tamanho_base64.
+      return json(200, {
+        ok: true,
+        provedor: "nvidia",
+        modelo: qual,
+        disponiveis: Object.keys(MODELOS),
+        formato: "jpeg",
+        seed: artefato.seed ?? null,
+        tamanho_base64: String(artefato.base64).length,
+        data_url: `data:image/jpeg;base64,${artefato.base64}`,
+      });
+    }
+    erroNvidia = `HTTP ${r.status}`;
   } catch (e) {
-    // modelo inexistente/instavel na NVIDIA: nao pode derrubar a funcao (antes voltava corpo vazio)
     erroNvidia = String(e).slice(0, 120);
   }
-  const artefato = d?.artifacts?.[0];
-  if (!r || !r.ok || !artefato?.base64) {
-    const hf = await porHuggingFace(prompt, String(body.familia ?? "fluxschnell"));
-    if (hf.ok) return json(200, { ok: true, provedor: "huggingface", modelo: hf.modelo, formato: "png", data_url: hf.data_url });
-    const po = await porPollinations(prompt, aspecto);
-    if (po.ok) return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", data_url: po.data_url });
-    return json(502, { ok: false, error: "geracao falhou", modelo: qual, detalhe: (erroNvidia || JSON.stringify(d)).slice(0, 220) });
-  }
-  return json(200, {
-    ok: true,
-    provedor: "nvidia",
-    modelo: qual,
-    disponiveis: Object.keys(MODELOS),
-    formato: "jpeg",
-    imagem_base64: artefato.base64,
-    seed: artefato.seed ?? null,
-    data_url: `data:image/jpeg;base64,${artefato.base64}`,
-  });
+
+  return (await responderPollinations()) ??
+    json(502, { ok: false, error: "geracao falhou", modelo: qual, detalhe: erroNvidia.slice(0, 220) });
 });
