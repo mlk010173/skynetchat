@@ -1,11 +1,11 @@
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-const TICK_TOKEN = Deno.env.get("TICK_TOKEN") || "";
+const TICK_TOKEN = Deno.env.get("TICK_TOKEN") || ""; // sem fallback no codigo: token hardcoded no repo e token vazado (fail-closed sem o secret)
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-tick-token",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-session, x-api-key, x-tick-token",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 
@@ -84,9 +84,7 @@ async function executePrompt(prompt: string): Promise<string> {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: CORS });
-  }
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
   const reqTickToken = req.headers.get("x-tick-token") || new URL(req.url).searchParams.get("x-tick-token");
   if (!TICK_TOKEN || reqTickToken !== TICK_TOKEN) {

@@ -221,6 +221,8 @@ export default function Home() {
   const [cmdBusy, setCmdBusy] = useState(false);
   const [imgPrompt, setImgPrompt] = useState(null);
   const [imgBusy, setImgBusy] = useState(false);
+  const [vidPrompt, setVidPrompt] = useState(null);
+  const [vidBusy, setVidBusy] = useState(false);
   const [traceAberto, setTraceAberto] = useState({});
   const [editIdx, setEditIdx] = useState(-1);
   const [editText, setEditText] = useState("");
@@ -373,6 +375,30 @@ export default function Home() {
     }
     setImgPrompt(null);
     setImgBusy(false);
+  }
+
+  async function gerarVideo() {
+    if (!vidPrompt || vidPrompt.trim().length < 3 || vidBusy) return;
+    const descricao = vidPrompt.trim();
+    setVidBusy(true);
+    setMessages((prev) => [...prev, { role: "user", text: "Criar vídeo: " + descricao }, { role: "assistant", text: "Gerando vídeo… pode levar até ~2 min.", video: null, imgBusy: true }]);
+    setPlusOpen(false);
+    try {
+      // função `video` (Cosmos3 Nano): se a conta não tiver o endpoint
+      // provisionado, ela devolve erro claro — mostramos como veio, sem fingir.
+      const d = await api("video", { method: "POST", body: { prompt: descricao, aspect_ratio: "16:9" }, timeoutMs: 130000 }).catch(() => null);
+      setMessages((prev) => {
+        const copy = [...prev];
+        const last = copy[copy.length - 1];
+        if (d?.ok && d?.data_url) copy[copy.length - 1] = { ...last, video: d.data_url, text: `Vídeo gerado (${d.provedor || "nvidia"} · ${d.modelo || "cosmos3-nano"})`, imgBusy: false };
+        else copy[copy.length - 1] = { ...last, text: "> " + (d?.error || d?.erro || "falha ao gerar vídeo"), imgBusy: false };
+        return copy;
+      });
+    } catch {
+      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: "> vídeo indisponível agora — tente de novo em instantes", imgBusy: false }; return copy; });
+    }
+    setVidPrompt(null);
+    setVidBusy(false);
   }
 
   function comecarEdicao(i) { setEditIdx(i); setEditText(messages[i].text); }
@@ -1577,6 +1603,7 @@ export default function Home() {
                       );
                     })()}
                     {message.image && <img src={message.image} alt="imagem gerada" className="gen-img" />}
+                    {message.video && <video src={message.video} controls playsInline className="gen-video" />}
                     {message.anexos && message.anexos.length > 0 && (
                       <div className="bubble-prints">
                         {message.anexos.map((a, k) => {
@@ -1920,6 +1947,7 @@ export default function Home() {
             <div className="plus-menu">
               <button type="button" onClick={() => { setPlusOpen(false); setAnexosOpen(true); }}><IconPlus width={14} height={14} /> Anexar foto, câmera ou arquivo</button>
               <button type="button" onClick={() => { setPlusOpen(false); setAcaoSheet("Gerar uma imagem"); }}><IconImage width={14} height={14} /> Criar imagem</button>
+              <button type="button" onClick={() => { setPlusOpen(false); setVidPrompt(""); }}><IconImage width={14} height={14} /> Criar vídeo</button>
               <button type="button" onClick={() => { setPlusOpen(false); window.location.hash = "#/ferramentas"; }}><IconTools width={14} height={14} /> Ferramentas do agente</button>
               <button type="button" onClick={() => { setPlusOpen(false); setAcaoSheet("Pesquisar na web agora"); }}><IconBrain width={14} height={14} /> Pensar</button>
               <button type="button" onClick={() => { setPlusOpen(false); setDraft("Investigue com atenção: "); }}><IconSearch width={14} height={14} /> Investigar</button>
@@ -1934,6 +1962,16 @@ export default function Home() {
               <div className="img-actions">
                 <button type="button" className="ghost" onClick={() => setImgPrompt(null)}>cancelar</button>
                 <button type="button" onClick={gerarImagem} disabled={imgBusy || imgPrompt.trim().length < 3}>{imgBusy ? "gerando…" : "gerar"}</button>
+              </div>
+            </div>
+          )}
+          {vidPrompt !== null && (
+            <div className="img-flow">
+              <b>CRIAR VÍDEO</b>
+              <input value={vidPrompt} onChange={(e) => setVidPrompt(e.target.value)} placeholder="descreva o vídeo…" aria-label="Prompt de vídeo" />
+              <div className="img-actions">
+                <button type="button" className="ghost" onClick={() => setVidPrompt(null)}>cancelar</button>
+                <button type="button" onClick={gerarVideo} disabled={vidBusy || vidPrompt.trim().length < 3}>{vidBusy ? "gerando…" : "gerar"}</button>
               </div>
             </div>
           )}

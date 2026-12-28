@@ -28,8 +28,8 @@ const ACOES = new Set([
   "abas", "nova_aba", "trocar_aba", "fechar_aba",
   "inspecionar", "logs", "reiniciar", "encerrar", "diagnostico",
 ]);
-// ações que precisam de sessão viva e não gastam cota tão rápido quanto a tela
-const LEVES = new Set(["tela", "estado", "logs", "abas"]);
+// ações de leitura/navegação que podem ser refeitas numa sessão recriada
+const RECRIAVEIS = new Set(["estado", "tela", "navegar", "abas"]);
 
 async function dono(req: Request): Promise<{ contaId: string; uid: string | null } | null> {
   const auth = req.headers.get("authorization") ?? "";
@@ -81,6 +81,36 @@ async function falarWorker(acao: string, corpo: Record<string, unknown>) {
   return dados;
 }
 
+/** Cria sessão nova no worker e registra no banco, encerrando a anterior. */
+async function criarSessao(contaId: string, url: unknown, atual: { id: string } | null) {
+  const workerId = `${contaId}:${crypto.randomUUID().slice(0, 8)}`;
+  const r = await falarWorker("iniciar", { sessao: workerId, url: url ?? "https://example.com" });
+  const db = svc();
+  if (!r?.ok) {
+    await db.from("computer_sessions").update({ estado: "falhou", ultimo_uso: new Date().toISOString() }).eq("account_id", contaId).eq("estado", "ativa");
+    return { ok: false as const, r };
+  }
+  if (atual) await db.from("computer_sessions").update({ estado: "encerrada", ultimo_uso: new Date().toISOString() }).eq("id", atual.id);
+  const { data: nova } = await db
+    .from("computer_sessions")
+    .insert({
+      account_id: contaId,
+      worker_id: workerId,
+      estado: "ativa",
+      url_atual: (r as any)?.url ?? String(url ?? ""),
+      permissoes: { navegar: true, clicar: true, digitar: true, inspecionar: true },
+    })
+    .select("id")
+    .maybeSingle();
+  return { ok: true as const, r, sessaoId: (nova as any)?.id ?? null };
+}
+
+const respostaFalhaWorker = (r: any) => json(503, {
+  ok: false,
+  motivo: r?.motivo ?? "browser_indisponivel",
+  detalhe: r?.erro ?? r?.detalhe ?? "o worker não conseguiu abrir o navegador",
+});
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
 
@@ -122,42 +152,41 @@ Deno.serve(async (req) => {
   if (acao === "iniciar" || acao === "reiniciar") {
     const atual = await sessaoDaConta(contaId);
     if (atual && acao === "iniciar") {
-      // já existe: só devolve o estado atual com uma tela nova
+      // já existe no banco: confirma se está viva no worker
       const tela = await falarWorker("tela", { sessao: atual.worker_id });
-      return json(200, { ...tela, sessao: { id: atual.id, url: atual.url_atual }, reaproveitada: true });
+      if (tela?.ok) {
+        return json(200, { ...tela, sessao: { id: atual.id, url: atual.url_atual }, reaproveitada: true });
+      }
+      // Sessão morta (worker reiniciou/caiu): encerra o resto no worker e
+      // recria, em vez de devolver o erro da tela para sempre.
+      await falarWorker("encerrar", { sessao: atual.worker_id }).catch(() => null);
+      const criada = await criarSessao(contaId, body.url ?? atual.url_atual ?? "https://example.com", atual);
+      if (!criada.ok) return respostaFalhaWorker(criada.r);
+      return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url }, recriada: true });
     }
-    const workerId = `${contaId}:${crypto.randomUUID().slice(0, 8)}`;
-    const r = await falarWorker("iniciar", { sessao: workerId, url: body.url ?? "https://example.com" });
-    if (!r?.ok) {
-      const db = svc();
-      await db.from("computer_sessions").update({ estado: "falhou", ultimo_uso: new Date().toISOString() }).eq("account_id", contaId).eq("estado", "ativa");
-      return json(503, {
-        ok: false,
-        motivo: r?.motivo ?? "browser_indisponivel",
-        detalhe: r?.erro ?? r?.detalhe ?? "o worker não conseguiu abrir o navegador",
-      });
+    if (atual && acao === "reiniciar") {
+      // Fecha a sessão antiga NO WORKER antes de criar a nova: sem isso o
+      // Chromium antigo vazava (o banco marcava encerrada, o browser ficava
+      // vivo ocupando uma das vagas do worker).
+      await falarWorker("encerrar", { sessao: atual.worker_id }).catch(() => null);
     }
-    const db = svc();
-    if (atual) await db.from("computer_sessions").update({ estado: "encerrada", ultimo_uso: new Date().toISOString() }).eq("id", atual.id);
-    const { data: nova } = await db
-      .from("computer_sessions")
-      .insert({
-        account_id: contaId,
-        worker_id: workerId,
-        estado: "ativa",
-        url_atual: (r as any)?.url ?? String(body.url ?? ""),
-        permissoes: { navegar: true, clicar: true, digitar: true, inspecionar: true },
-      })
-      .select("id")
-      .maybeSingle();
-    return json(200, { ...r, sessao: { id: (nova as any)?.id ?? null, url: (r as any)?.url } });
+    const criada = await criarSessao(contaId, body.url ?? "https://example.com", atual);
+    if (!criada.ok) return respostaFalhaWorker(criada.r);
+    return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url } });
   }
 
   // -------- demais ações: precisam de sessão ativa --------
   const sessao = await sessaoDaConta(contaId);
   if (!sessao) return json(409, { ok: false, erro: "nenhuma sessão ativa: chame iniciar primeiro", motivo: "sem_sessao" });
 
-  const r = await falarWorker(acao, { ...body, sessao: sessao.worker_id });
+  let r = await falarWorker(acao, { ...body, sessao: sessao.worker_id });
+  if (!r?.ok && RECRIAVEIS.has(acao) && /sessão não existe|sessao nao existe/i.test(String(r?.erro ?? ""))) {
+    // Worker perdeu a sessão (restart): recria na última URL conhecida (ou no
+    // destino do navegar) e devolve o estado novo, em vez de travar no erro.
+    const criada = await criarSessao(contaId, body.url ?? sessao.url_atual ?? "https://example.com", sessao);
+    if (!criada.ok) return respostaFalhaWorker(criada.r);
+    return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url }, recriada: true });
+  }
   const db = svc();
   await db.from("computer_sessions").update({ ultimo_uso: new Date().toISOString() }).eq("id", sessao.id);
   if (acao === "encerrar") {
