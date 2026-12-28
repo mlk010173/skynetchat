@@ -638,3 +638,170 @@ export function resumirConversa(mensagens: MensagemResumo[] = [], limiteChars = 
   }
   return saida;
 }
+
+/* ------------------------------------------------- motor: relevância/prazo */
+
+/**
+ * Item como o motor enxerga (superset de memoria_itens e de acc_memory/
+ * agent_memory adaptados). `dono` é o identificador do proprietário na
+ * fonte (auth uid, account_id ou e-mail verificado) — o isolamento compara
+ * só esse campo, então quem chama precisa montar a lista já filtrada OU
+ * passar tudo e deixar `filtrarRecuperaveis` cortar (defesa em profundidade).
+ */
+export type ItemMemoria = {
+  id?: string | number;
+  dono?: string | null;
+  user_id?: string | null;
+  account_id?: string | null;
+  tipo?: string | null;
+  conteudo: string;
+  projeto?: string | null;
+  importancia?: number | null;
+  sensivel?: boolean | null;
+  ativo?: boolean | null;
+  criado_em?: string | null;
+  atualizado_em?: string | null;
+  ultimo_uso_em?: string | null;
+  /** expiração explícita do item (migration da missão); nulo = sem prazo próprio */
+  expira_em?: string | null;
+  /** similaridade vetorial 0..1 quando a busca pgvector já rodou */
+  similaridade?: number | null;
+  score?: number | null;
+};
+
+const MS_DIA = 86_400_000;
+const paraMs = (v: string | number | Date | null | undefined): number | null => {
+  if (v === null || v === undefined) return null;
+  const ms = v instanceof Date ? v.getTime() : typeof v === "number" ? v : Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+/**
+ * O item expirou? Vale o prazo explícito (expira_em) e, na falta dele, a
+ * retenção da configuração (memoria_config.retencao_dias) contada do último
+ * uso/atualização/criação. Sem prazo nem retenção, nunca expira sozinho.
+ */
+export function estaExpirada(
+  item: ItemMemoria,
+  agora: number = Date.now(),
+  retencaoDias: number | null = null,
+): boolean {
+  const prazo = paraMs(item?.expira_em);
+  if (prazo !== null) return prazo <= agora;
+  if (retencaoDias !== null && Number.isFinite(retencaoDias) && retencaoDias > 0) {
+    const base = paraMs(item?.ultimo_uso_em) ?? paraMs(item?.atualizado_em) ?? paraMs(item?.criado_em);
+    if (base !== null) return base + retencaoDias * MS_DIA <= agora;
+  }
+  return false;
+}
+
+/** Data de expiração a gravar na criação, a partir da retenção configurada. */
+export function calcularExpiraEm(
+  agora: number = Date.now(),
+  retencaoDias: number | null = null,
+): string | null {
+  if (retencaoDias === null || !Number.isFinite(retencaoDias) || retencaoDias <= 0) return null;
+  return new Date(agora + Math.floor(retencaoDias) * MS_DIA).toISOString();
+}
+
+/**
+ * Relevância 0..1 do item para a consulta — os MESMOS pesos da função SQL
+ * buscar_memorias (0.6 vetor + 0.3 texto + 0.1 recência/importância), para
+ * o caminho sem pgvector (acc_memory/agent_memory/texto) ordenar igual ao
+ * caminho com vetor. Sem similaridade, a parcela vetorial é 0 (nada inventado).
+ */
+export function pontuarRelevancia(
+  item: ItemMemoria,
+  consulta: unknown,
+  agora: number = Date.now(),
+): number {
+  const sim = Number.isFinite(item?.similaridade as number)
+    ? Math.max(0, Math.min(1, Number(item.similaridade)))
+    : 0;
+  const texto = jaccard(item?.conteudo ?? "", consulta ?? "");
+  const base = paraMs(item?.ultimo_uso_em) ?? paraMs(item?.atualizado_em) ?? paraMs(item?.criado_em);
+  const dias = base === null ? 30 : Math.max(0, (agora - base) / MS_DIA);
+  const recencia = Math.exp(-dias / 30);
+  const importancia = Math.max(1, Math.min(5, Number(item?.importancia ?? 3) || 3)) / 5;
+  const score = 0.6 * sim + 0.3 * texto + 0.1 * (0.6 * recencia + 0.4 * importancia);
+  return Math.round(score * 1e6) / 1e6;
+}
+
+export interface OpcoesRecuperacao {
+  /** identificadores do dono aceitos (auth uid, account_id, e-mail verificado) */
+  donos: string[];
+  consulta?: string;
+  projeto?: string | null;
+  limite?: number;
+  agora?: number;
+  retencaoDias?: number | null;
+  /** projetos liberados em memoria_config; vazio/ausente = todos */
+  projetosPermitidos?: string[] | null;
+  /** memória desligada na configuração: nada é recuperado */
+  ativa?: boolean;
+}
+
+/**
+ * Recuperação contextual com isolamento: só volta item do próprio dono,
+ * ativo, não sensível, não expirado, do projeto pedido/permitido — ordenado
+ * por relevância. É a mesma regra do SQL, aplicada também sobre listas que
+ * vieram de fontes sem RLS (service role), como segunda camada.
+ */
+export function filtrarRecuperaveis(
+  itens: ItemMemoria[] = [],
+  opcoes: OpcoesRecuperacao,
+): (ItemMemoria & { score: number })[] {
+  if (opcoes.ativa === false) return [];
+  const donos = new Set((opcoes.donos ?? []).map((d) => String(d).trim()).filter(Boolean));
+  if (!donos.size) return []; // sem dono identificado, nada vaza
+  const agora = opcoes.agora ?? Date.now();
+  const limite = Math.max(1, Math.min(50, Math.floor(opcoes.limite ?? 10) || 10));
+  const projeto = opcoes.projeto ? String(opcoes.projeto).trim() : null;
+  const permitidos = opcoes.projetosPermitidos?.length
+    ? new Set(opcoes.projetosPermitidos.map((p) => normalizar(p)))
+    : null;
+
+  return (itens ?? [])
+    .filter((i) => i && typeof i.conteudo === "string" && i.conteudo.trim())
+    .filter((i) => {
+      const donosItem = [i.dono, i.user_id, i.account_id]
+        .map((d) => (d === null || d === undefined ? "" : String(d).trim()))
+        .filter(Boolean);
+      // item sem dono registrado não é de ninguém: fora (fail-closed)
+      return donosItem.some((d) => donos.has(d));
+    })
+    .filter((i) => i.ativo !== false && i.sensivel !== true)
+    .filter((i) => !estaExpirada(i, agora, opcoes.retencaoDias ?? null))
+    .filter((i) => !projeto || String(i.projeto ?? "").trim() === projeto)
+    .filter((i) => !permitidos || !i.projeto || permitidos.has(normalizar(i.projeto)))
+    .map((i) => ({ ...i, score: pontuarRelevancia(i, opcoes.consulta ?? "", agora) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limite);
+}
+
+/**
+ * Plano de exclusão pelo usuário: dos ids pedidos (ou de todos, quando
+ * `ids` é null = "apagar tudo"), só entram os que são do próprio dono.
+ * Quem chama executa o DELETE com este plano E com o filtro de dono na
+ * query — o plano sozinho nunca autoriza apagar item alheio.
+ */
+export function planejarExclusao(
+  itens: ItemMemoria[] = [],
+  donos: string[],
+  ids: (string | number)[] | null = null,
+): { apagar: (string | number)[]; ignorados: number } {
+  const donosSet = new Set((donos ?? []).map((d) => String(d).trim()).filter(Boolean));
+  const pedidos = ids === null ? null : new Set(ids.map((i) => String(i)));
+  const apagar: (string | number)[] = [];
+  let ignorados = 0;
+  for (const i of itens ?? []) {
+    if (i?.id === undefined || i.id === null) continue;
+    if (pedidos && !pedidos.has(String(i.id))) continue;
+    const donosItem = [i.dono, i.user_id, i.account_id]
+      .map((d) => (d === null || d === undefined ? "" : String(d).trim()))
+      .filter(Boolean);
+    if (donosItem.some((d) => donosSet.has(d))) apagar.push(i.id);
+    else ignorados += 1;
+  }
+  return { apagar, ignorados };
+}

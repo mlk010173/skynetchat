@@ -4,6 +4,7 @@
 // detecção de FERRAMENTAS REAIS e resposta em STREAMING (SSE).
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { catalog, hedgeMs, ocioStreamMs, orcamentoMs, pickChain, providerOf, registrar, timeoutMs } from "../_shared/router.ts";
+import { planejar } from "../_shared/agent-core/orquestrador.ts";
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import {
@@ -12,13 +13,16 @@ import {
 } from "../_shared/permissoes.ts";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
 import { aplicarOrcamento, chaveValida, montarUso, RegistroIdempotencia } from "../_shared/orcamento.ts";
+import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
+import { extrairCandidatos, filtrarRecuperaveis, hashConteudo, montarContexto } from "../_shared/memoria.ts";
 
 // protege contra duplo clique/retry imediato dentro do mesmo isolate (120s)
 const EXECUCOES = new RegistroIdempotencia(120_000, 500);
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-session",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-session, x-execucao-id, x-request-id",
+  "Access-Control-Expose-Headers": "x-execucao-id",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
@@ -1260,6 +1264,10 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ ok: false, error: "Método não suportado." }, 405);
 
   const svc = service();
+  const inicioRequisicao = Date.now();
+  // correlação: header já vale aqui; o corpo (execucaoId) é resolvido abaixo
+  let execucaoId = resolverExecucaoId(req.headers).id;
+  let authUserIdObs: string | null = null;
 
   // ---- autenticação (opcional: modo anônimo) ----
   let userId: string | null = null;
@@ -1271,6 +1279,7 @@ Deno.serve(async (req) => {
   if (authHeader.startsWith("Bearer ") && authHeader.length > 30) {
     const { data } = await svc.auth.getUser(authHeader.slice(7));
     userId = data?.user?.id ?? null;
+    authUserIdObs = userId;
     const meta: any = data?.user ?? {};
     // Só app_metadata: user_metadata é gravável pelo cliente (signUp options.data)
     // e permitia o próprio usuário se declarar "dev" e escapar da cota.
@@ -1349,7 +1358,9 @@ Deno.serve(async (req) => {
   if (!conta && !userId && !(await liberar("chat-anon:" + ipDe(req), ANON_LIMIT, "hour"))) return respostaLimite();
 
   // ---- corpo ----
-  let body: { conversationId?: string; content?: string; model?: string; continuar?: string; execucaoId?: string };
+  // `modo` é só a preferência do cliente (automatico|leve|maximo); quem decide
+  // tiers/orçamento/revisão é o backend (Agent Core). Ausente = automático.
+  let body: { conversationId?: string; content?: string; model?: string; modo?: string; continuar?: string; execucaoId?: string };
   try {
     body = await req.json();
   } catch {
@@ -1363,12 +1374,19 @@ Deno.serve(async (req) => {
   if (!content) return json({ ok: false, error: "Mensagem vazia." }, 400);
   if (content.length > 4000) return json({ ok: false, error: "Mensagem longa demais (máx. 4000 caracteres)." }, 400);
 
-  // idempotência: o mesmo execucaoId não processa (nem cobra) duas vezes
-  const execucaoId = chaveValida(body.execucaoId) ? body.execucaoId : null;
-  if (execucaoId && !EXECUCOES.reservar(execucaoId)) {
+  // idempotência: o mesmo execucaoId não processa (nem cobra) duas vezes.
+  // A correlação (log/uso/resposta) usa a chave do cliente quando válida e
+  // gera uma própria quando não — sem transformar ID gerado em idempotência.
+  const execucaoCliente = chaveValida(body.execucaoId) ? body.execucaoId : null;
+  if (execucaoCliente) execucaoId = execucaoCliente;
+  if (execucaoCliente && !EXECUCOES.reservar(execucaoCliente)) {
     return json({ ok: false, duplicado: true, error: "Esta mensagem já está sendo processada." }, 409);
   }
   const inicioExecucao = Date.now();
+  registrarLog({
+    servico: "chat", evento: "inicio", execucaoId,
+    autenticado: Boolean(userId || contaId), conteudo_chars: content.length,
+  });
 
   // ---- rate-limit anônimo por IP (persistido no banco) ----
   if (!userId) {
@@ -1405,11 +1423,20 @@ Deno.serve(async (req) => {
   // em saúde, latência e prioridade; se o primeiro falhar ou demorar, o próximo assume.
   // ferramenta em jogo = precisa acertar o conteúdo real, então nada de tier rápido
   const ferramentasPrevistas = detectTools(content);
+  // Agent Core: classifica a intenção e monta o plano conforme o modo.
+  // No automático valem as heurísticas de sempre (curto→rápido, ferramenta/
+  // longo→forte); leve/máximo são decididos pelo orçamento do modo no router.
+  const plano = planejar(content, {
+    modo: body.modo,
+    ferramentasDetectadas: ferramentasPrevistas.map((f) => f.name),
+  });
   const rotaP = pickChain(svc, body.model, {
     // pedido curto e sem ferramenta não precisa do modelo mais forte: começa pelo rápido
     rapido: content.length <= 180 && ferramentasPrevistas.length === 0,
     // pedido com ferramenta precisa sintetizar conteúdo real: modelo leve erra o formato
     forte: ferramentasPrevistas.length > 0 || content.length > 400,
+    modo: plano.modo,
+    complexidade: plano.classificacao.complexidade,
   });
 
   // ---- memória vetorial: só vale a pena em pedido com contexto ----
@@ -1489,7 +1516,34 @@ Deno.serve(async (req) => {
       .limit(30)
     : Promise.resolve({ data: [] as { role: string; content: string }[] });
   const minhasP = userId ? memoriasDaConta(userId) : Promise.resolve([] as string[]);
-  const [histResp, minhas] = await Promise.all([historicoP, minhasP]);
+  // Memory Engine (memoria_itens): recuperação contextual com isolamento e
+  // expiração no núcleo puro; teto de 800ms e fail-soft — sem a tabela/
+  // migration, o chat segue com acc_memory + memória vetorial de mensagens.
+  const donosMemoria = [authUserIdObs, contaId].filter(Boolean) as string[];
+  const itensMemoriaP: Promise<string> = donosMemoria.length
+    ? (async () => {
+      try {
+        const partes: string[] = [];
+        if (authUserIdObs) partes.push(`user_id.eq.${authUserIdObs}`);
+        if (contaId) partes.push(`account_id.eq.${contaId}`);
+        const consulta = svc.from("memoria_itens")
+          .select("id, user_id, account_id, tipo, conteudo, projeto, importancia, sensivel, ativo, criado_em, atualizado_em, ultimo_uso_em, expira_em")
+          .or(partes.join(","))
+          .order("atualizado_em", { ascending: false })
+          .limit(60);
+        const r: any = await Promise.race([
+          consulta,
+          new Promise((res) => setTimeout(() => res({ data: null, error: true }), 800)),
+        ]);
+        if (!Array.isArray(r?.data)) return "";
+        const relevantes = filtrarRecuperaveis(r.data, {
+          donos: donosMemoria, consulta: content, limite: 8,
+        });
+        return montarContexto(relevantes, 400);
+      } catch { return ""; }
+    })()
+    : Promise.resolve("");
+  const [histResp, minhas, contextoMemoria] = await Promise.all([historicoP, minhasP, itensMemoriaP]);
 
   // ---- memórias relevantes de OUTRAS conversas (pgvector) ----
   const userEmbedding = await buscaVetorial;
@@ -1548,10 +1602,11 @@ Deno.serve(async (req) => {
   if (nickname) partesFinal.push(`O apelido do usuário é "${nickname}". Trate-o por esse nome quando for natural.`);
   if (minhas?.length) memories = [...minhas, ...memories];
   if (memories.length) {
-    systemParts.push(
+    partesFinal.push(
       `Memórias relevantes de conversas anteriores deste usuário (use se forem úteis):\n- ${memories.join("\n- ")}`,
     );
   }
+  if (contextoMemoria) partesFinal.push(contextoMemoria);
   // ---- RETOMADA: continua o que estava fazendo assim que houver autorização ----
   let retomada: { id: string; ferramenta: string; payload: Record<string, unknown>; texto: string; resumo: string } | null = null;
   if (userId) {
@@ -1609,6 +1664,37 @@ Deno.serve(async (req) => {
     try { await svc.from("agent_memory").insert({ email: userId, texto: content.slice(0, 500) }); } catch { /* opcional */ }
   }
 
+  // ---- Memory Engine: candidatos duráveis -> memoria_itens ----
+  // extrairCandidatos já recusa conteúdo sensível; a gravação é fail-soft e
+  // fora do caminho da resposta (sem migration, simplesmente não grava).
+  if (donosMemoria.length) {
+    const { candidatos } = extrairCandidatos(content);
+    if (candidatos.length) {
+      void (async () => {
+        for (const c of candidatos) {
+          try {
+            const hash = await hashConteudo(c.conteudo);
+            const linha: Record<string, unknown> = {
+              user_id: authUserIdObs, account_id: contaId,
+              tipo: c.tipo, conteudo: c.conteudo, resumo: c.resumo,
+              projeto: c.projeto, hash_conteudo: hash,
+              importancia: c.importancia, sensivel: false, ativo: true,
+              origem_conversa: convId,
+            };
+            const { error } = await svc.from("memoria_itens").upsert(linha, {
+              onConflict: authUserIdObs ? "user_id,hash_conteudo" : "account_id,hash_conteudo",
+            });
+            if (error && authUserIdObs) {
+              const legado = { ...linha };
+              delete legado.account_id;
+              await svc.from("memoria_itens").upsert(legado, { onConflict: "user_id,hash_conteudo" });
+            }
+          } catch { /* memória é opcional */ }
+        }
+      })();
+    }
+  }
+
   // ---- streaming da resposta (SSE) ----
   const stream = new ReadableStream({
     async start(controller) {
@@ -1644,7 +1730,12 @@ Deno.serve(async (req) => {
         controller.enqueue(legado ? sse({ raciocinio: t }) : tDados({ tipo: "raciocinio", texto: t }));
       };
       const enviaErro = (e: string) => {
-        if (execucaoId) EXECUCOES.liberar(execucaoId); // falhou sem resposta: pode reenviar
+        if (execucaoCliente) EXECUCOES.liberar(execucaoCliente); // falhou sem resposta: pode reenviar
+        metricas.registrar({ operacao: "chat", ok: false, duracaoMs: Date.now() - inicioRequisicao });
+        registrarLog({
+          servico: "chat", evento: "erro", nivel: "warn", execucaoId,
+          duracaoMs: Date.now() - inicioRequisicao, erro_chars: e.length,
+        });
         // evento canônico da Responses API + erro no formato antigo (compatível)
         controller.enqueue(sse({
           type: "error",
@@ -1654,11 +1745,11 @@ Deno.serve(async (req) => {
         controller.enqueue(legado ? sse({ ok: false, error: e }) : tErro(e));
       };
       const enviaFim = (meta: Record<string, unknown>) => {
-        if (execucaoId) EXECUCOES.concluir(execucaoId);
+        if (execucaoCliente) EXECUCOES.concluir(execucaoCliente);
         try {
           // métrica real por mensagem (estimativa de tokens; o provedor não devolve contagem no stream)
           const uso = montarUso({
-            execucaoId: execucaoId ?? "sem-chave",
+            execucaoId,
             modelo: String(meta.model ?? "auto"),
             sistema: partesFinal.join("\n\n"),
             historico: messages,
@@ -1669,9 +1760,44 @@ Deno.serve(async (req) => {
             inicio: inicioExecucao,
           });
           controller.enqueue(sse({ type: "skynet.usage", uso }));
+          metricas.registrar({
+            operacao: "chat", ok: true, duracaoMs: uso.duracaoMs,
+            tokensEntrada: uso.tokensEntradaEstimados, tokensSaida: uso.tokensSaidaEstimados,
+          });
+          registrarLog({
+            servico: "chat", evento: "fim", execucaoId,
+            modelo: uso.modelo, duracaoMs: uso.duracaoMs,
+            tokensEntrada: uso.tokensEntradaEstimados, tokensSaida: uso.tokensSaidaEstimados,
+            tokensEstimados: true, tentativas: uso.tentativas,
+          });
+          // persiste o uso (uso_modelos): fail-soft e fora do caminho da
+          // resposta; sem a migration, tenta o formato antigo da tabela
+          if (authUserIdObs || contaId) {
+            void (async () => {
+              try {
+                const linha: Record<string, unknown> = {
+                  user_id: authUserIdObs, account_id: contaId,
+                  execucao_id: execucaoId, conversa_id: convId,
+                  modelo: uso.modelo, tokens_entrada: uso.tokensEntradaEstimados,
+                  tokens_saida: uso.tokensSaidaEstimados, estimado: true,
+                  msgs_no_contexto: uso.mensagensNoContexto, msgs_omitidas: uso.mensagensOmitidas,
+                  tentativas: uso.tentativas, duracao_ms: uso.duracaoMs,
+                  estado: "concluido", origem: "chat",
+                };
+                const { error } = await svc.from("uso_modelos").insert(linha);
+                if (error && authUserIdObs) {
+                  const legado = { ...linha };
+                  delete legado.account_id;
+                  delete legado.estado;
+                  delete legado.origem;
+                  await svc.from("uso_modelos").insert(legado);
+                }
+              } catch { /* uso é opcional */ }
+            })();
+          }
         } catch { /* métrica nunca derruba a resposta */ }
         controller.enqueue(sse({ type: "response.completed", response: { id: meta.conversationId ?? null, model: meta.model ?? null, status: "completed" } }));
-        controller.enqueue(legado ? sse({ done: true, ...meta }) : tFim(meta));
+        controller.enqueue(legado ? sse({ done: true, execucaoId, ...meta }) : tFim({ execucaoId, ...meta }));
       };
       // ---- eventos canônicos (Responses API) para o gerenciador da interface ----
       const enviaEvento = (type: string, extra: Record<string, unknown> = {}) => {
@@ -1682,6 +1808,17 @@ Deno.serve(async (req) => {
         // abertura canônica: a interface sabe imediatamente que a geração começou
         enviaEvento("response.created", { response: { id: convId ?? null, status: "in_progress", model: (typeof model === "string" ? model : null) } });
         enviaEvento("response.in_progress", { response: { status: "in_progress" } });
+        // plano do Agent Core (modo/intenção/agente/etapas) — aditivo, não quebra o protocolo
+        enviaEtapa({
+          ferramenta: "plano",
+          titulo: "Plano do agente",
+          estado: "concluida",
+          detalhe: `modo ${plano.modo} · ${plano.classificacao.intencao} · agente ${plano.classificacao.agente} · ${plano.etapas.length} etapa(s)`,
+          modo: plano.modo,
+          intencao: plano.classificacao.intencao,
+          agente: plano.classificacao.agente,
+          etapas: plano.etapas.map((e) => e.id),
+        });
         if (retomada) {
           enviaEtapa({
             ferramenta: "retomando",
@@ -2424,6 +2561,9 @@ Deno.serve(async (req) => {
             model: usado,
             pedido: model,
             auto: rota.auto,
+            modo: plano.modo,
+            intencao: plano.classificacao.intencao,
+            agente: plano.classificacao.agente,
             fallback: !rota.auto && usado !== model,
             tentativas: tentativasFeitas,
           });
@@ -2436,13 +2576,16 @@ Deno.serve(async (req) => {
         // recebia sempre a mesma frase, sem log e sem pista para o suporte
         const nome = String((err as Error)?.name ?? "erro");
         const msg = String((err as Error)?.message ?? err).slice(0, 160);
-        console.error("[chat] falha no stream:", nome, msg);
-        if (execucaoId) EXECUCOES.liberar(execucaoId);
+        registrarLog({
+          servico: "chat", evento: "falha_stream", nivel: "error", execucaoId,
+          erroCodigo: nome.slice(0, 60), duracaoMs: Date.now() - inicioRequisicao,
+        });
+        if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
         enviaErro(`Sem conexão com o provedor de IA (${nome}: ${msg}).`);
         controller.close();
       }
     },
   });
 
-  return new Response(stream, { headers: sseHeaders });
+  return new Response(stream, { headers: { ...sseHeaders, ...headersCorrelacao(execucaoId) } });
 });

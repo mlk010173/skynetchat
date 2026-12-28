@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { criarGerenciador, linhaDoTempo, resumoSeguro } from "./eventos.js";
-import { ActivityTimeline, SourcesPanel, StreamingStatus, CitationReference } from "./components/Streaming.jsx";
+import { ActivityTimeline, SourcesPanel, StreamingStatus, CitationReference, GenerationControls } from "./components/Streaming.jsx";
 
 // Sequência real de uma resposta com pesquisa (mesmos tipos da Responses API).
 function estadoComPesquisa() {
@@ -63,5 +63,21 @@ describe("componentes do streaming", () => {
   it("status comunica erro e resposta incompleta", () => {
     expect(renderToStaticMarkup(<StreamingStatus fase="falhou" erro="sem conexão" />)).toContain("sem conexão");
     expect(renderToStaticMarkup(<StreamingStatus fase="incompleto" incompleto />)).toMatch(/incomplet/i);
+  });
+});
+
+describe("cancelamento da tarefa", () => {
+  it("gerando mostra o botão de interromper (cancelar de verdade)", () => {
+    const html = renderToStaticMarkup(<GenerationControls gerando aoParar={() => {}} />);
+    expect(html).toContain("interromper");
+    expect(html).toContain("st-ctrl parar");
+  });
+
+  it("parado oferece continuar sem mostrar interromper", () => {
+    const html = renderToStaticMarkup(
+      <GenerationControls podeContinuar aoContinuar={() => {}} aoCopiar={() => {}} aoRegenerar={() => {}} />
+    );
+    expect(html).toContain("continuar");
+    expect(html).not.toContain("interromper");
   });
 });

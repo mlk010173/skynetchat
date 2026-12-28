@@ -8,7 +8,10 @@ import { promisify } from "node:util";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { timingSafeEqual } from "node:crypto";
-import { criarComputador, ACOES_DISPONIVEIS as ACOES_COMPUTADOR } from "./computer.mjs";
+import { criarComputador, ACOES_DISPONIVEIS as ACOES_COMPUTADOR, executarAcao } from "./computer.mjs";
+import { criarToolRegistry } from "./engine/tool-registry.mjs";
+import { AGENTES, selecionarAgente, planejarTarefa } from "./engine/agents.mjs";
+import { criarTaskEngine } from "./engine/task-engine.mjs";
 
 const run = promisify(execFile);
 const PORT = process.env.PORT ?? 10000;
@@ -31,7 +34,11 @@ function agenteAutorizado(req) {
 }
 async function memoriaSalvar(email, texto) {
   if (!memoriaOk()) return memoriaIndisponivel();
-  if (!texto || typeof texto !== "string") return { ok: false, erro: "texto obrigatorio" };
+  if (!texto || typeof texto !== "string" || !texto.trim()) return { ok: false, erro: "texto obrigatorio" };
+  if (texto.length > 4000) return { ok: false, erro: "texto longo demais (max. 4000)" };
+  if (email !== undefined && email !== null && (typeof email !== "string" || email.length > 200)) {
+    return { ok: false, erro: "identificador invalido" };
+  }
   const r = await fetch(SUPA_URL + "/rest/v1/agent_memory", {
     method: "POST",
     headers: { "content-type": "application/json", apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY, prefer: "return=minimal" },
@@ -42,6 +49,9 @@ async function memoriaSalvar(email, texto) {
 }
 async function memoriaBuscar(email, consulta) {
   if (!memoriaOk()) return memoriaIndisponivel();
+  if (consulta !== undefined && consulta !== null && typeof consulta !== "string") {
+    return { ok: false, erro: "consulta invalida" };
+  }
   const limpo = String(consulta || "").replace(/[%_]/g, "").slice(0, 120);
   let url = SUPA_URL + "/rest/v1/agent_memory?select=texto,criado_em&order=criado_em.desc&limit=5&texto=ilike." + encodeURIComponent("*" + limpo + "*");
   if (email) url += "&email=eq." + encodeURIComponent(email);
@@ -75,6 +85,27 @@ export function sanitizar(texto) {
     .replace(/AIza[A-Za-z0-9_\-]{8,}/g, "[removido]")
     .replace(/eyJ[A-Za-z0-9_\-.]{20,}/g, "[removido]")
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [removido]");
+}
+
+// ---- observabilidade: mesmo ID de execução do frontend/edge (x-execucao-id)
+export function execucaoIdValido(v) {
+  return typeof v === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(v);
+}
+export function resolverExecucaoId(headers = {}) {
+  const bruto = headers["x-execucao-id"] ?? headers["x-request-id"] ?? "";
+  if (execucaoIdValido(String(bruto).trim())) return String(bruto).trim();
+  return "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+}
+/** Log estruturado de uma linha, sem conteúdo/segredo (só metadados). */
+export function montarLogAgente({ evento, execucaoId, metodo, rota, status, duracaoMs }) {
+  return {
+    ts: new Date().toISOString(), nivel: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+    servico: "skynet-agent", evento,
+    ...(execucaoIdValido(execucaoId) ? { execucao_id: execucaoId } : {}),
+    ...(metodo ? { metodo } : {}), ...(rota ? { rota: String(rota).slice(0, 80) } : {}),
+    ...(Number.isFinite(status) ? { status } : {}),
+    ...(Number.isFinite(duracaoMs) ? { duracaoMs: Math.max(0, Math.round(duracaoMs)) } : {}),
+  };
 }
 
 export function validarComando(linha) {
@@ -505,15 +536,18 @@ export function agora() {
 }
 
 // ---------- inteligencia: o agente pensa usando o backend de IA ----------
-async function perguntar(pergunta, email) {
+async function perguntar(pergunta, email, execucaoId) {
   const p = String(pergunta || "").trim();
   if (!p) return { ok: false, erro: "informe a pergunta" };
   if (!SUPA_URL) return { ok: false, erro: "backend de IA nao configurado" };
   try {
     const r = await fetch(SUPA_URL + "/functions/v1/chat", {
       method: "POST",
-      headers: { "content-type": "application/json", apikey: SUPA_KEY },
-      body: JSON.stringify({ content: p, email }),
+      headers: {
+        "content-type": "application/json", apikey: SUPA_KEY,
+        ...(execucaoIdValido(execucaoId) ? { "x-execucao-id": execucaoId } : {}),
+      },
+      body: JSON.stringify({ content: p, email, ...(execucaoIdValido(execucaoId) ? { execucaoId } : {}) }),
       signal: AbortSignal.timeout(60000),
     });
     const txt = await r.text();
@@ -522,6 +556,74 @@ async function perguntar(pergunta, email) {
     return resposta ? { ok: true, pergunta: p, resposta } : { ok: false, erro: "sem resposta da IA" };
   } catch { return { ok: false, erro: "falha ao consultar a IA" }; }
 }
+
+
+// ---------- Tool Engine: registry com contrato (server/engine/) ----------
+// As 11 ferramentas da vitrine + computer entram no mesmo contrato (schema,
+// permissão, timeout, cota por usuário, aprovação p/ sensível, trilha).
+// As rotas legadas continuam devolvendo o formato antigo (desembrulhado);
+// o formato estruturado fica em /engine/* e no registro de execução.
+const str = (maxLength, extra = {}) => ({ type: "string", minLength: 1, maxLength, ...extra });
+export const toolRegistry = criarToolRegistry();
+const DEFINICOES = [
+  { id: "web_pesquisar", nome: "Pesquisar na web", permissao: "READ", timeoutMs: 30000, conteudoExterno: true,
+    descricao: "Pesquisa agora: notícias RSS (Agência Brasil, G1, Poder360, Folha), Bing RSS e Wikipédia, com DuckDuckGo de reserva; devolve título, link, trecho e data quando há",
+    inputSchema: { type: "object", properties: { consulta: str(300), q: str(300) }, anyOf: [{ required: ["consulta"] }, { required: ["q"] }], anyOfMensagem: "consulta vazia", additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => pesquisarWeb(a.consulta ?? a.q) },
+  { id: "abrir", nome: "Abrir página", permissao: "READ", timeoutMs: 60000, conteudoExterno: true,
+    descricao: "Abre uma página https pública (anti-SSRF: bloqueia localhost/IP privado e redirect para host privado) e devolve título e texto principal",
+    inputSchema: { type: "object", properties: { url: str(2000) }, required: ["url"], additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => abrirPagina(a.url) },
+  { id: "imagem", nome: "Gerar imagem", permissao: "WRITE", timeoutMs: 95000,
+    descricao: "Gera imagem pela edge /imagem (NVIDIA flux, Pollinations de reserva) e devolve data_url + tamanho_base64",
+    inputSchema: { type: "object", properties: { prompt: str(1200), p: str(1200), aspect_ratio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] } }, anyOf: [{ required: ["prompt"] }, { required: ["p"] }], anyOfMensagem: "prompt vazio", additionalProperties: false },
+    limite: { max: 20, janelaMs: 60000 }, handler: (a) => gerarImagem(a.prompt ?? a.p, a.aspect_ratio) },
+  { id: "terminal", nome: "Terminal (diagnóstico)", permissao: "ADMIN", timeoutMs: 10000, sensivel: true,
+    descricao: "Diagnóstico somente-leitura do servidor: binário de whitelist fixa (ls, cat, head, tail, grep, wc, df, free, uptime, hostname, uname, id, whoami, nproc, date, pwd, tree, lsb_release); sem shell, sem node/python/git e sem ler segredos",
+    inputSchema: { type: "object", properties: { cmd: str(300) }, required: ["cmd"], additionalProperties: false },
+    limite: { max: 30, janelaMs: 60000 }, handler: (a) => executar(a.cmd) },
+  { id: "memoria_salvar", nome: "Salvar memória", permissao: "WRITE", timeoutMs: 15000,
+    descricao: "Grava um fato na tabela agent_memory do Supabase (exige SUPABASE_URL/chave no servidor; sem isso responde indisponível)",
+    inputSchema: { type: "object", properties: { texto: str(4000), email: { type: "string", maxLength: 200 } }, required: ["texto"], additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => memoriaSalvar(a.email, a.texto) },
+  { id: "memoria_buscar", nome: "Buscar memória", permissao: "READ", timeoutMs: 15000,
+    descricao: "Busca fatos na tabela agent_memory do Supabase por trecho de texto (exige SUPABASE_URL/chave no servidor)",
+    inputSchema: { type: "object", properties: { consulta: { type: "string", maxLength: 120 }, email: { type: "string", maxLength: 200 } }, additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => memoriaBuscar(a.email, a.consulta) },
+  { id: "calcular", nome: "Calcular", permissao: "READ", timeoutMs: 5000,
+    descricao: "Calculadora própria com parser seguro (+ - * / ( ) % ^), sem eval",
+    inputSchema: { type: "object", properties: { expressao: str(200), expr: str(200), q: str(200) }, anyOf: [{ required: ["expressao"] }, { required: ["expr"] }, { required: ["q"] }], anyOfMensagem: "expressao vazia", additionalProperties: false },
+    limite: { max: 120, janelaMs: 60000 }, handler: (a) => calcular(a.expressao ?? a.expr ?? a.q) },
+  { id: "moeda", nome: "Cotação de moeda", permissao: "READ", timeoutMs: 10000, conteudoExterno: true,
+    descricao: "Cotação de moedas via open.er-api.com (ex.: de USD para BRL)",
+    inputSchema: { type: "object", properties: { de: { type: "string", pattern: "^[A-Za-z]{3}$" }, para: { type: "string", pattern: "^[A-Za-z]{3}$" }, valor: { type: "number", minimum: 0 } }, additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => converterMoeda(a.de, a.para, a.valor) },
+  { id: "clima", nome: "Clima", permissao: "READ", timeoutMs: 12000, conteudoExterno: true,
+    descricao: "Clima atual de uma cidade via wttr.in (temperatura, sensação, umidade, vento)",
+    inputSchema: { type: "object", properties: { cidade: str(120), q: str(120) }, anyOf: [{ required: ["cidade"] }, { required: ["q"] }], anyOfMensagem: "cidade vazia", additionalProperties: false },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => clima(a.cidade ?? a.q) },
+  { id: "hora", nome: "Hora atual", permissao: "READ", timeoutMs: 5000,
+    descricao: "Data e hora atuais do servidor (America/Sao_Paulo e UTC); sem entrada",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    limite: { max: 120, janelaMs: 60000 }, handler: () => agora() },
+  { id: "perguntar", nome: "Perguntar à IA", permissao: "WRITE", timeoutMs: 65000,
+    descricao: "Pergunta em linguagem natural ao cérebro de IA do SKYNET (edge /chat do Supabase) e devolve a resposta em texto",
+    inputSchema: { type: "object", properties: { pergunta: str(4000), q: str(4000), prompt: str(4000), email: { type: "string", maxLength: 200 } }, anyOf: [{ required: ["pergunta"] }, { required: ["q"] }, { required: ["prompt"] }], anyOfMensagem: "pergunta vazia", additionalProperties: false },
+    limite: { max: 30, janelaMs: 60000 }, handler: (a, ctx) => perguntar(a.pergunta ?? a.q ?? a.prompt, a.email, ctx?.execucaoId) },
+  { id: "computer", nome: "Computer (navegador)", permissao: "ADMIN", timeoutMs: 60000, sensivel: true, conteudoExterno: true,
+    descricao: "SKYNET Computer (Playwright anti-SSRF): ações de /compute/<acao> — iniciar, navegar, clique, digitar, tecla, rolar, estado, tela, abas, inspecionar, logs, encerrar etc. Ação sensível: exige aprovação",
+    inputSchema: { type: "object", properties: { acao: { type: "string", enum: ACOES_COMPUTADOR } }, required: ["acao"] },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a) => executarAcao(a.acao, a) },
+];
+// A edge `agent` injeta `email` (identidade autenticada) em todo payload:
+// o campo é aceito em todas as ferramentas, mesmo nas que o ignoram.
+for (const def of DEFINICOES) {
+  def.inputSchema.properties ??= {};
+  def.inputSchema.properties.email ??= { type: "string", maxLength: 200 };
+  toolRegistry.registrar(def);
+}
+export const taskEngine = criarTaskEngine({ registry: toolRegistry });
+export { AGENTES };
 
 // Catálogo público (/tools e MCP tools/list): lista as 11 ferramentas.
 // Todas as rotas de execução exigem Authorization: Bearer $AGENT_TOKEN
@@ -540,45 +642,91 @@ export const FERRAMENTAS = [
   { nome: "perguntar", desc: "Pergunta em linguagem natural ao cérebro de IA do SKYNET (edge /chat do Supabase) e devolve a resposta em texto", entrada: "pergunta", endpoint: "POST /tools/perguntar", protegida: true },
 ];
 
+for (const f of FERRAMENTAS) {
+  const registrada = toolRegistry.obter(f.nome);
+  if (registrada) Object.assign(f, {
+    id: registrada.id, permissao: registrada.permissao, timeoutMs: registrada.timeoutMs,
+    sensivel: registrada.sensivel, conteudoExterno: registrada.conteudoExterno,
+    inputSchema: registrada.inputSchema,
+  });
+}
+
 const json = (res, code, body) => {
   res.writeHead(code, {
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
-    "access-control-allow-headers": "authorization, content-type",
+    "access-control-allow-headers": "authorization, content-type, x-execucao-id, x-request-id",
+    "access-control-expose-headers": "x-execucao-id",
     "access-control-allow-methods": "GET, POST, OPTIONS",
   });
   res.end(JSON.stringify(body));
 };
 
+const MAX_CORPO = 64 * 1024;
 async function lerCorpo(req) {
   let corpo = "";
-  for await (const c of req) corpo += c;
-  try { return JSON.parse(corpo || "{}"); } catch { return null; }
+  for await (const c of req) {
+    corpo += c;
+    if (corpo.length > MAX_CORPO) return null; // corpo grande demais: JSON invalido p/ a rota
+  }
+  try {
+    const dados = JSON.parse(corpo || "{}");
+    return dados && typeof dados === "object" && !Array.isArray(dados) ? dados : null;
+  } catch { return null; }
 }
 
-/** Executa uma ferramenta pelo nome (usado pelas rotas e pelo MCP). */
-export async function executarFerramenta(nome, args = {}) {
-  switch (nome) {
-    case "web_pesquisar": return pesquisarWeb(args.consulta ?? args.q);
-    case "abrir": return abrirPagina(args.url);
-    case "imagem": return gerarImagem(args.prompt ?? args.p, args.aspect_ratio);
-    case "memoria_salvar": return memoriaSalvar(args.email, args.texto);
-    case "memoria_buscar": return memoriaBuscar(args.email, args.consulta);
-    case "terminal": return executar(args.cmd);
-    case "calcular": return calcular(args.expressao ?? args.expr ?? args.q);
-    case "moeda": return converterMoeda(args.de, args.para, args.valor);
-    case "clima": return clima(args.cidade ?? args.q);
-    case "hora": return agora();
-    case "perguntar": return perguntar(args.pergunta ?? args.q ?? args.prompt, args.email);
-    default: return { ok: false, erro: "ferramenta desconhecida: " + nome };
+/**
+ * Executa uma ferramenta pelo nome (rotas legadas e MCP), passando pelo
+ * Tool Registry (schema/permissão/cota/trilha) e desembrulhando para o
+ * formato antigo { ok, ... } / { ok:false, erro }.
+ * ctx padrão = chamador com AGENT_TOKEN (serviço interno; a aprovação do
+ * usuário e o tier são checados antes, na edge agent/permissoes).
+ */
+export async function executarFerramenta(nome, args = {}, ctx = {}) {
+  const r = await toolRegistry.executar(nome, args ?? {}, {
+    userId: "agent-token", permissao: "ADMIN", aprovado: true, ...ctx,
+  });
+  if (r.status === "completed") {
+    const resultado = r.resultado && typeof r.resultado === "object" ? r.resultado : { ok: true, resultado: r.resultado };
+    return r.conteudoExterno
+      ? { ...resultado, conteudo_externo_nao_confiavel: true, ...(r.injecao?.suspeito ? { aviso_injecao: true } : {}) }
+      : resultado;
   }
+  if (r.resultado && typeof r.resultado === "object") return r.resultado; // {ok:false,erro} do handler
+  return { ok: false, erro: r.erro?.mensagem ?? "falha na ferramenta", codigo: r.erro?.codigo ?? r.status };
+}
+
+function contextoDaRequisicao(req) {
+  return {
+    userId: String(req?.headers?.["x-skynet-user"] ?? "agent-token").slice(0, 120),
+    permissao: "ADMIN",
+    aprovado: true,
+    execucaoId: req?.execucaoId,
+  };
 }
 
 export const handler = async (req, res) => {
+  const inicio = Date.now();
+  const execucaoId = resolverExecucaoId(req.headers ?? {});
+  req.execucaoId = execucaoId;
+  if (typeof res.setHeader === "function") {
+    try { res.setHeader("x-execucao-id", execucaoId); } catch { /* mock/encerrado */ }
+  }
+  if (typeof res.on === "function") {
+    res.on("finish", () => {
+      try {
+        console.log(JSON.stringify(montarLogAgente({
+          evento: "requisicao", execucaoId, metodo: req.method,
+          rota: new URL(req.url ?? "/", "http://localhost").pathname,
+          status: res.statusCode, duracaoMs: Date.now() - inicio,
+        })));
+      } catch { /* log nunca derruba */ }
+    });
+  }
   const url = new URL(req.url ?? "/", "http://localhost");
   if (req.method === "OPTIONS") return json(res, 204, {});
 
-  if (url.pathname === "/health") return json(res, 200, { ok: true, servico: "skynet-agent", versao: VERSION, ferramentas: FERRAMENTAS.length, computador: ACOES_COMPUTADOR.length });
+  if (url.pathname === "/health") return json(res, 200, { ok: true, servico: "skynet-agent", versao: VERSION, ferramentas: FERRAMENTAS.length, computador: ACOES_COMPUTADOR.length, engine: { ferramentas_registradas: toolRegistry.listar().length, agentes: AGENTES.length } });
 
   // ---- SKYNET COMPUTER / LIVE WORKSPACE (/compute/iniciar, /compute/tela, ...) ----
   if (url.pathname === "/compute" || url.pathname.startsWith("/compute/")) {
@@ -595,11 +743,11 @@ export const handler = async (req, res) => {
     if (!agenteAutorizado(req)) return json(res, 401, { jsonrpc: "2.0", error: { code: -32001, message: "nao autorizado" } });
     const msg = await lerCorpo(req);
     if (!msg) return json(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: "JSON invalido" } });
-    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: f.entrada ? { type: "object", properties: { [f.entrada]: { type: "string" } }, required: [f.entrada] } : { type: "object", properties: {} } })) } });
+    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: f.inputSchema })) } });
     if (msg.method === "tools/call") {
       const nome = msg.params?.name;
       const args = msg.params?.arguments ?? {};
-      const r = await executarFerramenta(nome, args);
+      const r = await executarFerramenta(nome, args, contextoDaRequisicao(req));
       return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(r).slice(0, 12000) }], isError: !r.ok } });
     }
     if (msg.method === "ping") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: {} });
@@ -610,59 +758,128 @@ export const handler = async (req, res) => {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executar(dados.cmd));
+    return json(res, 200, await executarFerramenta("terminal", dados, contextoDaRequisicao(req)));
   }
 
   if (url.pathname === "/tools/web_pesquisar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await pesquisarWeb(dados.consulta ?? dados.q));
+    return json(res, 200, await executarFerramenta("web_pesquisar", dados, contextoDaRequisicao(req)));
   }
 
   if (url.pathname === "/tools/imagem" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await gerarImagem(dados.prompt ?? dados.p, dados.aspect_ratio));
+    return json(res, 200, await executarFerramenta("imagem", dados, contextoDaRequisicao(req)));
   }
 
   if (url.pathname === "/tools/abrir" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await abrirPagina(dados.url));
+    return json(res, 200, await executarFerramenta("abrir", dados, contextoDaRequisicao(req)));
   }
 
   if (url.pathname === "/tools/calcular" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, calcular(b?.expressao ?? b?.expr ?? b?.q));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("calcular", b ?? {}, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/moeda" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await converterMoeda(b?.de, b?.para, b?.valor));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("moeda", b ?? {}, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/clima" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await clima(b?.cidade ?? b?.q));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("clima", b ?? {}, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/hora") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    return json(res, 200, agora());
+    return json(res, 200, await executarFerramenta("hora", {}, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/perguntar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await perguntar(b?.pergunta ?? b?.q ?? b?.prompt, b?.email));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("perguntar", b ?? {}, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/memoria_salvar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const b = await lerCorpo(req);
-    return json(res, 200, await memoriaSalvar(b.email, b.texto));
+    if (!b) return json(res, 400, { ok: false, erro: "JSON invalido" });
+    return json(res, 200, await executarFerramenta("memoria_salvar", b, contextoDaRequisicao(req)));
   }
   if (url.pathname === "/tools/memoria_buscar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const b = await lerCorpo(req);
-    return json(res, 200, await memoriaBuscar(b.email, b.consulta));
+    return json(res, 200, await executarFerramenta("memoria_buscar", b ?? {}, contextoDaRequisicao(req)));
+  }
+
+
+  // ---- Tool Engine / agentes / Task Engine (formato estruturado) ----
+  if (url.pathname.startsWith("/engine/")) {
+    if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
+    const ctx = contextoDaRequisicao(req);
+    if (url.pathname === "/engine/tools" && req.method === "GET") {
+      return json(res, 200, { ok: true, total: toolRegistry.listar().length, ferramentas: toolRegistry.listar() });
+    }
+    if (url.pathname === "/engine/agents" && req.method === "GET") {
+      return json(res, 200, { ok: true, total: AGENTES.length, agentes: AGENTES });
+    }
+    if (url.pathname === "/engine/agents/select" && req.method === "POST") {
+      const b = await lerCorpo(req);
+      const selecao = selecionarAgente(b?.texto ?? "", { ferramenta: b?.ferramenta, agenteId: b?.agenteId });
+      return json(res, selecao.ok ? 200 : 400, selecao.ok
+        ? { ok: true, agente: selecao.agente, pontuacao: selecao.pontuacao, motivos: selecao.motivos, ranking: selecao.ranking, plano: planejarTarefa(b?.texto ?? "") }
+        : { ok: false, erro: selecao.erro });
+    }
+    if (url.pathname === "/engine/executions" && req.method === "GET") {
+      return json(res, 200, { ok: true, execucoes: toolRegistry.listarExecucoes({ userId: url.searchParams.get("userId") || undefined, toolId: url.searchParams.get("toolId") || undefined }) });
+    }
+    const mTool = url.pathname.match(/^\/engine\/tools\/([a-z0-9_]+)$/);
+    if (mTool && req.method === "POST") {
+      const b = (await lerCorpo(req)) ?? {};
+      // Execução direta estruturada: sensível exige aprovado:true explícito
+      // do chamador interno (a aprovação do usuário vem da edge/permissoes).
+      const r = await toolRegistry.executar(mTool[1], b.args ?? b, {
+        ...ctx, aprovado: b.aprovado === true, agenteId: b.agenteId ?? null,
+        ferramentasPermitidas: b.agenteId ? (AGENTES.find((a) => a.id === b.agenteId)?.ferramentas ?? []) : null,
+        permissao: b.permissao ?? ctx.permissao,
+      });
+      return json(res, 200, r);
+    }
+    if (url.pathname === "/engine/tasks" && req.method === "POST") {
+      const b = (await lerCorpo(req)) ?? {};
+      const criada = taskEngine.criarTarefa({
+        userId: b.userId ?? ctx.userId, titulo: b.titulo, passos: b.passos,
+        idempotencyKey: b.idempotencyKey, maxTentativas: b.maxTentativas,
+        permissao: b.permissao ?? "ADMIN",
+      });
+      if (!criada.ok) return json(res, 400, criada);
+      if (b.executar !== false && !criada.duplicada) {
+        // Roda em segundo plano; o cliente acompanha por GET /engine/tasks/:id
+        taskEngine.executar(criada.tarefa.id).catch(() => {});
+      }
+      return json(res, criada.duplicada ? 200 : 201, criada);
+    }
+    if (url.pathname === "/engine/tasks" && req.method === "GET") {
+      return json(res, 200, { ok: true, tarefas: taskEngine.listarTarefas({ userId: url.searchParams.get("userId") || undefined, estado: url.searchParams.get("estado") || undefined }) });
+    }
+    const mTask = url.pathname.match(/^\/engine\/tasks\/([A-Za-z0-9_]+)(?:\/(cancel|approve|retry))?$/);
+    if (mTask) {
+      const [, id, acao] = mTask;
+      if (!acao && req.method === "GET") {
+        const tarefa = taskEngine.obterTarefa(id);
+        return tarefa ? json(res, 200, { ok: true, tarefa }) : json(res, 404, { ok: false, erro: "tarefa não encontrada" });
+      }
+      if (acao && req.method === "POST") {
+        const b = (await lerCorpo(req)) ?? {};
+        const r = acao === "cancel" ? taskEngine.cancelar(id, b.motivo)
+          : acao === "approve" ? await taskEngine.aprovar(id, { indice: b.indice, por: ctx.userId })
+          : await taskEngine.retentar(id);
+        return json(res, r.ok ? 200 : 400, r);
+      }
+    }
+    return json(res, 404, { ok: false, erro: "rota engine nao encontrada" });
   }
 
   return json(res, 404, { ok: false, erro: "rota nao encontrada" });

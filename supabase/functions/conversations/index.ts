@@ -5,23 +5,42 @@
 // DELETE ?id=X  → apagar conversa
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { contaDaSessao } from "../_shared/sessao.ts";
+import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
+import { criarLimitador, ehUuid, validarTexto } from "../_shared/seguranca.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-session, x-api-key",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-session, x-api-key, x-execucao-id, x-request-id",
+  "Access-Control-Expose-Headers": "x-execucao-id",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
 };
 
 interface ConvRow { id: string; title: string; updated_at: string }
 
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { ...CORS, "Content-Type": "application/json" },
-  });
+// primeira camada de rate limit por dono (por isolate)
+const limiteConversas = criarLimitador({ limite: 240, janelaMs: 60_000 });
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+  const inicio = Date.now();
+  const { id: execucaoId } = resolverExecucaoId(req.headers);
+  const json = (body: Record<string, unknown>, status = 200) => {
+    metricas.registrar({ operacao: "conversations", ok: status < 400, duracaoMs: Date.now() - inicio });
+    registrarLog({
+      servico: "conversations", evento: "requisicao", execucaoId,
+      nivel: status >= 500 ? "error" : status >= 400 ? "warn" : "info",
+      metodo: req.method, status, duracaoMs: Date.now() - inicio,
+    });
+    return new Response(JSON.stringify({ execucaoId, ...body }), {
+      status,
+      headers: { ...CORS, ...headersCorrelacao(execucaoId), "Content-Type": "application/json" },
+    });
+  };
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...CORS, ...headersCorrelacao(execucaoId) } });
+  }
+  if (!["GET", "POST", "PATCH", "DELETE"].includes(req.method)) {
+    return json({ ok: false, error: "Método não suportado." }, 405);
+  }
 
   const svc = createClient(
     Deno.env.get("SUPABASE_URL")!,
@@ -50,17 +69,37 @@ Deno.serve(async (req) => {
 
   const dono = (query: any) => (accountId ? query.eq("account_id", accountId) : query.eq("user_id", userId!));
 
+  const decisao = limiteConversas.tentar(accountId ?? userId ?? "anonimo");
+  if (!decisao.permitido) {
+    return json({ ok: false, error: "Muitas requisições. Espere um pouco." }, 429);
+  }
+
   const url = new URL(req.url);
   const id = url.searchParams.get("id");
-
-  const q = url.searchParams.get("q")?.trim();
+  if (id !== null && !ehUuid(id)) {
+    return json({ ok: false, error: "Parâmetro id inválido." }, 400);
+  }
+  const qV = validarTexto(url.searchParams.get("q"), { campo: "q", min: 1, max: 200, obrigatorio: false });
+  if (!qV.ok) return json({ ok: false, error: qV.erro }, 400);
+  const q = qV.texto || null;
 
   // ---- lista (com busca opcional por título ou conteúdo das mensagens) ----
   if (req.method === "GET" && !id) {
     let conversations: ConvRow[] | null = null;
     let error: unknown = null;
-    if (q) {
+    if (q && userId && !accountId) {
       const r = await svc.rpc("search_conversations", { uid: userId, q });
+      conversations = r.data as ConvRow[] | null;
+      error = r.error;
+    } else if (q) {
+      // dono-conta (login por código): a RPC só busca por user_id; aqui a
+      // busca é por título nas conversas da própria conta
+      const r = await dono(
+        svc.from("conversations").select("id, title, updated_at"),
+      )
+        .ilike("title", `%${q.replace(/[%_]/g, "")}%`)
+        .order("updated_at", { ascending: false })
+        .limit(100);
       conversations = r.data as ConvRow[] | null;
       error = r.error;
     } else {

@@ -4,6 +4,9 @@
 // Se um modelo falhar, demorar ou der erro, o próximo da fila assume sozinho.
 
 import { atende, capacidadesDe, lerSobrescritas, type Requisitos } from "./capacidades.ts";
+import { normalizarModo, orcamentoDoModo, type ModoInteligencia } from "./agent-core/modos.ts";
+
+export { normalizarModo, type ModoInteligencia };
 
 export type ModelTier = "rapido" | "equilibrado" | "potente" | "raciocinio";
 
@@ -266,8 +269,23 @@ function pontuacao(m: ModelInfo, h: HealthRow | undefined): number {
 export async function pickChain(
   svc: any,
   pedido: string | undefined,
-  opts: { apenasConhecidos?: boolean; rapido?: boolean; forte?: boolean; requisitos?: Requisitos } = {},
-): Promise<{ fila: ModelInfo[]; pedido: string; auto: boolean; semCompativel?: boolean }> {
+  opts: {
+    apenasConhecidos?: boolean;
+    rapido?: boolean;
+    forte?: boolean;
+    requisitos?: Requisitos;
+    /** preferência de modo do cliente (automatico|leve|maximo); backend decide o resto */
+    modo?: unknown;
+    complexidade?: number;
+  } = {},
+): Promise<{ fila: ModelInfo[]; pedido: string; auto: boolean; modo: ModoInteligencia; semCompativel?: boolean }> {
+  // Modo de inteligência (Agent Core): leve força começo leve, máximo força
+  // começo forte; automático mantém as heurísticas rapido/forte de quem chama.
+  // Sem `modo` (clientes antigos) o comportamento é exatamente o de antes.
+  const modo = normalizarModo(opts.modo);
+  const orcamentoModo = orcamentoDoModo(modo, opts.complexidade ?? 0.5);
+  if (modo === "leve") opts = { ...opts, rapido: true, forte: false };
+  else if (modo === "maximo") opts = { ...opts, rapido: false, forte: true };
   const sobrescritas = lerSobrescritas(Deno.env.get("SKYNET_CAPACIDADES"));
   // modelos de imagem, áudio puro, moderação e calibração nunca conversam: saem SEMPRE do
   // roteador de chat (antes entravam na fila de exploração), e os requisitos do pedido
@@ -280,7 +298,7 @@ export async function pickChain(
   // e avisa quem chamou
   const semCompativel = exigentes.length === 0 && conversaveis.length > 0;
   const todos = exigentes.length ? exigentes : conversaveis;
-  if (!todos.length) return { fila: [], pedido: pedido ?? "auto", auto: true };
+  if (!todos.length) return { fila: [], pedido: pedido ?? "auto", auto: true, modo };
 
   const h = await health(svc);
   const disponiveis = todos.filter((m) => !emCooldown(h.get(m.id)));
@@ -327,7 +345,7 @@ export async function pickChain(
     if (cabeca.length) fila = [...cabeca, ...fila.filter((m) => ehKimiOuGlm(m.id))];
   }
 
-  const filaFinal = fila.slice(0, 6);
+  const filaFinal = fila.slice(0, orcamentoModo.maxCandidatos);
 
   // EXPLORAÇÃO: modelos sem histórico nunca entram na conta se só a nota decidir
   // (os já medidos sempre ganham). Reservamos a última vaga para um deles, em rodízio,
@@ -340,7 +358,7 @@ export async function pickChain(
     if (!jaTem && filaFinal[0].id !== escolhido.id) filaFinal[filaFinal.length - 1] = escolhido;
   }
 
-  return { fila: filaFinal, pedido: pedido ?? "auto", auto, ...(semCompativel ? { semCompativel } : {}) };
+  return { fila: filaFinal, pedido: pedido ?? "auto", auto, modo, ...(semCompativel ? { semCompativel } : {}) };
 }
 
 // ------------------------------------------------------------------ registro

@@ -27,6 +27,8 @@ export async function api(path, opts = {}) {
     method: metodo,
     headers: {
       apikey: SUPA_ANON,
+      // correlação ponta a ponta (frontend -> edge -> worker/modelo)
+      "x-execucao-id": opts.execucaoId || novaExecucaoId(),
       ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
     },
@@ -83,7 +85,7 @@ export async function streamChat(opcoesEntrada, handlers) {
   if (segunda === "retry") handlers.onError("Sem conexão com o servidor.");
 }
 
-async function streamChatInterno({ conversationId, content, model, continuar, signal, execucaoId }, handlers) {
+async function streamChatInterno({ conversationId, content, model, modo, continuar, signal, execucaoId }, handlers) {
   const session = await getSession();
   let res;
   let ctlStream = null;
@@ -95,10 +97,13 @@ async function streamChatInterno({ conversationId, content, model, continuar, si
       headers: {
         "Content-Type": "application/json",
         apikey: SUPA_ANON,
+        ...(execucaoId ? { "x-execucao-id": execucaoId } : {}),
         ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       },
       // conversa nova: o campo vai ausente (null faz o servidor recusar)
-      body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), ...(continuar ? { continuar } : {}), ...(execucaoId ? { execucaoId } : {}), content, model }),
+      // `modo` = preferência de inteligência (automatico|leve|maximo|especifico);
+      // `model` segue sendo o que o roteador atual entende (auto|melhor|id).
+      body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), ...(continuar ? { continuar } : {}), ...(execucaoId ? { execucaoId } : {}), ...(modo ? { modo } : {}), content, model }),
     }, signal, 60000));
   } catch (erro) {
     if (signal?.aborted || erro?.name === "AbortError") return "abortado";
@@ -293,7 +298,7 @@ let MODEL_LIST = [];
 export function setModelList(list) { MODEL_LIST = Array.isArray(list) ? list : []; }
 
 /** Chama streamChat e, se o modelo falhar sem produzir texto, tenta o proximo da reserva. */
-export async function streamChatAuto({ conversationId, content, model, continuar, signal }, handlers) {
+export async function streamChatAuto({ conversationId, content, model, modo, continuar, signal }, handlers) {
   const { fallbackChain } = await import("./models.js");
   if (!MODEL_LIST.length) {
     try { const d = await buscarModelos(); if (d?.ok && Array.isArray(d.models) && d.models.length) MODEL_LIST = d.models; } catch { /* segue com o escolhido */ }
@@ -305,11 +310,12 @@ export async function streamChatAuto({ conversationId, content, model, continuar
   let ultimoErro = "Nao foi possivel responder agora.";
   for (const tentativa of chain) {
     let recebeuTexto = false;
+    let modeloInformado = null; // modelo real que o servidor diz ter usado
     const r = await new Promise((resolve) => {
       if (signal?.aborted) { resolve({ ok: false, abortado: true }); return; }
       // chave por TENTATIVA de modelo: trocar de modelo é outro processamento legítimo,
       // mas dentro da mesma tentativa o retry de rede reutiliza a chave
-      streamChat({ conversationId, content, model: tentativa, continuar, signal, execucaoId: novaExecucaoId() }, {
+      streamChat({ conversationId, content, model: tentativa, modo, continuar, signal, execucaoId: novaExecucaoId() }, {
         onDuplicado: () => resolve({ ok: false, abortado: true }),
         onTool: (toolEv) => handlers.onTool?.(toolEv),
         onImage: (url) => handlers.onImage?.(url),
@@ -324,7 +330,7 @@ export async function streamChatAuto({ conversationId, content, model, continuar
         onEvento: (ev) => handlers.onEvento?.(ev),
         onIncompleto: (motivo) => handlers.onIncompleto?.(motivo),
         onReconectando: () => handlers.onReconectando?.(),
-        onModelo: (info) => handlers.onModelo?.(info),
+        onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; handlers.onModelo?.(info); },
         onPermissao: (perm) => handlers.onPermissao?.(perm),
         onDelta: (t) => { recebeuTexto = true; handlers.onDelta(t); },
         onDone: (info) => resolve({ ok: true, info: info ?? {} }),
@@ -332,8 +338,17 @@ export async function streamChatAuto({ conversationId, content, model, continuar
         onAbort: () => resolve({ ok: false, abortado: true }),
       });
     });
-    if (r.abortado) return;
-    if (r.ok) { handlers.onDone({ ...(r.info ?? {}), model: tentativa, switched: tentativa !== model }); return; }
+    if (r.abortado) { handlers.onAbort?.(); return; }
+    if (r.ok) {
+      // modelo usado de verdade (evento "modelo"/meta) vence o pedido
+      // (auto/melhor); sem informação do servidor, fica o pedido e a tela
+      // degrada honestamente em vez de inventar um modelo.
+      const real = [modeloInformado, r.info?.model].find(
+        (m) => m && !["auto", "melhor", "best"].includes(String(m).toLowerCase()),
+      );
+      handlers.onDone({ ...(r.info ?? {}), model: real ?? tentativa, modeloPedido: tentativa, switched: tentativa !== model });
+      return;
+    }
     ultimoErro = r.erro ?? ultimoErro;
     if (recebeuTexto || r.configured === false) break;   // ja respondeu algo, ou IA nem configurada
   }
@@ -394,6 +409,7 @@ export async function runTool(nome, args = {}) {
       headers: {
         "Content-Type": "application/json",
         apikey: SUPA_ANON,
+        "x-execucao-id": novaExecucaoId(),
         ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       },
       body: JSON.stringify({ tool: nome, payload: args ?? {} }),
@@ -407,14 +423,15 @@ export async function runTool(nome, args = {}) {
 /** Resposta completa (consome o SSE) para quando o texto ja esta pronto.
  *  Timeout de primeiro byte (60s) e de ociosidade (90s); sem retry, para não
  *  gerar a resposta duas vezes. Falha de rede vira { ok:false, erro }. */
-export async function askOnce({ conversationId, content, model }) {
+export async function askOnce({ conversationId, content, model, modo }) {
   const session = await getSession();
+  const execucaoId = novaExecucaoId();
   let res; let ctl = null; let desligar = () => {};
   try {
     ({ res, ctl, desligar } = await fetchStream(`${SUPA_URL}/functions/v1/chat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", apikey: SUPA_ANON, ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}) },
-      body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), content, model }),
+      headers: { "Content-Type": "application/json", apikey: SUPA_ANON, "x-execucao-id": execucaoId, ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}) },
+      body: JSON.stringify({ ...(conversationId ? { conversationId } : {}), ...(modo ? { modo } : {}), content, model, execucaoId }),
     }, null, 60000));
   } catch {
     return { ok: false, erro: "Sem conexão com o servidor." };

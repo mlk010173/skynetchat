@@ -88,7 +88,8 @@ export function aplicarEvento(traco = tracoVazio(), evento = {}) {
   if (evento.texto) {
     g.caracteres += String(evento.texto).length;
     if (chave === "gerando") t.resumo.caracteres += String(evento.texto).length;
-    if (chave === "pensando") g.detalhe = String(evento.texto).trim().slice(-140);
+    // raciocínio privado nunca vira detalhe visível: só a contagem de
+    // caracteres acima registra que houve análise, sem expor o conteúdo.
   }
 
   if (evento.tipo === "fechar" || evento.tipo === "concluido") {
