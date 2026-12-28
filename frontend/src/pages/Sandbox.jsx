@@ -20,8 +20,12 @@ export default function Sandbox() {
   const saidaRef = useRef(null);
   const inputRef = useRef(null);
 
+  const [erroCarga, setErroCarga] = useState("");
   const carregar = useCallback(async () => {
-    const d = await api("sandbox");
+    let d = null;
+    try { d = await api("sandbox"); } catch { d = null; }
+    if (!d?.ok) setErroCarga(d?.error || "não consegui carregar sua pasta (sem conexão?)");
+    else setErroCarga("");
     if (d?.ok) {
       setUso({ arquivos: d.arquivos ?? [], bytes: d.uso ?? 0, limite: d.limite ?? 0 });
       setHistorico((d.historico ?? []).map((h) => h.comando).filter(Boolean));
@@ -48,8 +52,10 @@ export default function Sandbox() {
       }
       setLinhas((prev) => [...prev, { tipo: "cmd", texto, cwd }]);
       setRodando(true);
-      const r = await api("sandbox?action=exec", { method: "POST", body: { cmd: texto, cwd } });
-      setRodando(false);
+      let r = null;
+      try { r = await api("sandbox?action=exec", { method: "POST", body: { cmd: texto, cwd } }); }
+      catch { r = null; }
+      finally { setRodando(false); }
       if (!r?.ok && !r?.saida) {
         setLinhas((prev) => [...prev, { tipo: "erro", texto: r?.error || "não consegui executar" }]);
         return;
@@ -113,7 +119,7 @@ export default function Sandbox() {
       ) : (
         <>
           <section className="sbx-palco" aria-label="Saída do terminal">
-            <div className="sbx-linhas" ref={saidaRef}>
+            <div className="sbx-linhas" ref={saidaRef} aria-live="polite">
               {linhas.map((l, i) => (
                 <div key={i} className={`sbx-linha sbx-${l.tipo}`}>
                   {l.tipo === "cmd" ? (
@@ -146,11 +152,12 @@ export default function Sandbox() {
 
           <div className="sbx-atalhos">
             {ATALHOS.map((a) => (
-              <button key={a} type="button" onClick={() => executar(a)} className="sbx-chip">{a}</button>
+              <button key={a} type="button" disabled={rodando} onClick={() => executar(a)} className="sbx-chip">{a}</button>
             ))}
             <button type="button" onClick={() => executar("clear")} className="sbx-chip sbx-chip-fraco">limpar tela</button>
           </div>
 
+          {erroCarga ? <p className="sbx-vazio" role="alert">{erroCarga} <button type="button" onClick={carregar}>tentar de novo</button></p> : null}
           <section className="sbx-arquivos">
             <h2>Arquivos da sua pasta</h2>
             {uso.arquivos.length ? (

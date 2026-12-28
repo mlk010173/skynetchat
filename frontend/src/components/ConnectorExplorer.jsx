@@ -17,6 +17,7 @@ export default function ConnectorExplorer({ onClose }) {
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("Todas as categorias");
   const [onlyWithDocs, setOnlyWithDocs] = useState(false);
+  const [limite, setLimite] = useState(60);
 
   const categories = useMemo(
     () => ["Todas as categorias", ...new Set(catalog.connectors.map((c) => c.category))].sort((a, b) => {
@@ -53,16 +54,16 @@ export default function ConnectorExplorer({ onClose }) {
       <div className="skynet-connector-filters">
         <label className="skynet-connector-search">
           <span className="sr-only">Pesquisar serviços</span>
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar serviço, categoria ou tipo…" />
+          <input value={query} onChange={(e) => { setQuery(e.target.value); setLimite(60); }} placeholder="Buscar serviço, categoria ou tipo…" />
         </label>
         <label className="skynet-connector-select-label">
           <span className="sr-only">Filtrar por categoria</span>
-          <select value={category} onChange={(e) => setCategory(e.target.value)}>
+          <select value={category} onChange={(e) => { setCategory(e.target.value); setLimite(60); }}>
             {categories.map((item) => <option key={item} value={item}>{item}</option>)}
           </select>
         </label>
         <label className="skynet-connector-check">
-          <input type="checkbox" checked={onlyWithDocs} onChange={(e) => setOnlyWithDocs(e.target.checked)} />
+          <input type="checkbox" checked={onlyWithDocs} onChange={(e) => { setOnlyWithDocs(e.target.checked); setLimite(60); }} />
           <span>Com documentação</span>
         </label>
       </div>
@@ -73,7 +74,7 @@ export default function ConnectorExplorer({ onClose }) {
       </div>
 
       <div className="skynet-connector-grid">
-        {filtered.map((item) => (
+        {filtered.slice(0, limite).map((item) => (
           <article className="skynet-connector-card" key={item.id}>
             <div className="skynet-connector-cardtop">
               <span className="skynet-connector-icon" aria-hidden="true">{item.name.slice(0, 1).toUpperCase()}</span>
@@ -90,6 +91,11 @@ export default function ConnectorExplorer({ onClose }) {
             </div>
           </article>
         ))}
+        {filtered.length > limite ? (
+          <button type="button" className="skynet-connector-empty" onClick={() => setLimite((n) => n + 60)}>
+            Mostrar mais ({filtered.length - limite} restantes de {filtered.length})
+          </button>
+        ) : null}
         {!filtered.length ? <div className="skynet-connector-empty">Nenhum serviço corresponde à pesquisa. Tente outro termo ou categoria.</div> : null}
       </div>
 

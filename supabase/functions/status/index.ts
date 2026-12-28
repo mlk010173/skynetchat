@@ -29,7 +29,7 @@ async function medirIntegracoes(): Promise<unknown[]> {
     const t0 = performance.now();
     try {
       const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-      const vivo = r.ok || r.status === 400 || r.status === 422;
+      const vivo = r.ok || r.status === 400 || r.status === 405 || r.status === 422;
       return { motor: nome, ok: vivo, status: r.status, ms: Math.round(performance.now() - t0) };
     } catch (e) {
       return { motor: nome, ok: false, erro: String(e).slice(0, 70), ms: Math.round(performance.now() - t0) };
@@ -93,6 +93,11 @@ async function montarStatus(): Promise<Record<string, unknown>> {
       modelo: m.model_id,
       // "ok" = fora de cooldown (não existe coluna ok booleana; ok/fail são contadores)
       ok: !(m.cooldown_until && new Date(m.cooldown_until).getTime() > agora),
+      // campos que a versão em produção já expunha (compatibilidade)
+      ms: m.avg_ms ?? 0,
+      falhas: m.fail ?? 0,
+      em_espera: Boolean(m.cooldown_until && new Date(m.cooldown_until).getTime() > agora),
+      visto: m.updated_at,
       latencia_ms: m.avg_ms ?? null,
       visto_em: m.updated_at,
     }))
@@ -140,5 +145,6 @@ Deno.serve(async (req) => {
     if (!cacheCorpo) return json({ ok: false, error: "status indisponível" }, 503, { "Cache-Control": "no-store" });
   }
 
-  return json(cacheCorpo.dados, 200, { "Cache-Control": CACHE });
+  // cache/ms_painel: campos que a versão em produção já expunha
+  return json({ ...cacheCorpo.dados, cache: true, ms_painel: 0 }, 200, { "Cache-Control": CACHE });
 });

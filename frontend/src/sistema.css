@@ -715,3 +715,25 @@ kbd, .sk-kbd {
   overflow-wrap: anywhere;
   min-width: 0;
 }
+
+/* painel de saúde ao vivo (Devtool) + avisos de login nas telas dev */
+.saude { border: 1px solid var(--sk-line); border-radius: 12px; padding: 14px; margin: 18px 0; background: var(--sk-surface); }
+.saude-topo { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.saude-topo h2 { font-size: 15px; margin: 0; }
+.saude-quando { font-size: 12px; color: var(--sk-fg-3); margin-right: auto; }
+.saude button { min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--sk-line); background: transparent; color: inherit; font: inherit; font-size: 12.5px; cursor: pointer; }
+.saude button:disabled { opacity: .5; cursor: wait; }
+.saude-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; margin-top: 12px; }
+.saude-cartao { border: 1px solid var(--sk-line); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.saude-nome { font-size: 12px; color: var(--sk-fg-3); }
+.saude-cartao b { font-size: 13.5px; }
+.saude-cartao small, .saude-modelos small { color: var(--sk-fg-3); overflow-wrap: anywhere; }
+.saude-ok b { color: #22c55e; } .saude-alerta b { color: #eab308; } .saude-falha b { color: #ef4444; }
+.saude-erro { color: #ef4444; font-size: 13px; }
+.saude-vazio, .saude-uso { color: var(--sk-fg-3); font-size: 12.5px; }
+.saude-modelos, .saude-erros { margin-top: 10px; font-size: 12.5px; }
+.saude-modelos ul, .saude-erros ul { margin: 8px 0; padding-left: 4px; list-style: none; display: grid; gap: 4px; }
+.saude-ponto { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #888; }
+.saude-ponto.saude-ok { background: #22c55e; } .saude-ponto.saude-alerta { background: #eab308; }
+.dev-login-aviso { border: 1px dashed var(--sk-line); border-radius: 10px; padding: 10px 12px; font-size: 13px; margin: 12px 0; }
+@media (max-width: 520px) { .saude-grade { grid-template-columns: 1fr 1fr; } }
