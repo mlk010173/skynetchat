@@ -56,6 +56,11 @@ Tabelas: `conversations`, `messages` (embedding vector 2048), `auth_codes`, `not
 | `/tools/terminal` | POST | `{cmd}` — exige `Authorization: Bearer $AGENT_TOKEN` (401 sem) |
 | `/tools/memoria_salvar` `/tools/memoria_buscar` | POST | memória de longo prazo (usa Supabase) |
 | `/tools/calcular` `/tools/moeda` `/tools/clima` `/tools/hora` `/tools/perguntar` | POST/GET | dia a dia + cérebro de IA (perguntar chama a função chat) |
+| `/engine/tools` `/engine/agents` `/engine/executions` | GET | Tool Engine: registry (12), 10 agentes, trilha (token) |
+| `/engine/agents/select` `/engine/tools/:id` | POST | seleção de agente/plano; execução estruturada (token) |
+| `/engine/tasks` `/engine/tasks/:id` `/engine/tasks/:id/cancel\|approve\|retry` | GET/POST | Task Engine: criar/consultar/cancelar/aprovar/retentar (token) |
+
+Detalhe do Tool Engine/agentes/Task Engine: `docs/tool-engine.md`.
 
 ### Frontend (Vercel e Pages)
 Rotas SPA: `/`, `/login`, `/sign-up`, `/chat`, `/voz`, `/monetize`, `/termos`. Rewrite catch-all para `index.html`.

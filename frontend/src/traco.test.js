@@ -83,3 +83,12 @@ describe("traco", () => {
     expect(duracao(t)).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe("privacidade do raciocínio", () => {
+  it("texto de raciocínio não vira detalhe visível do traço", () => {
+    let t = tracoVazio();
+    t = aplicarEvento(t, { tipo: "texto", chave: "pensando", texto: "plano interno secreto do modelo" });
+    expect(t.grupos.pensando.detalhe).not.toContain("secreto");
+    expect(JSON.stringify(listaTraco(t))).not.toContain("plano interno");
+  });
+});

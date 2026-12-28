@@ -8,6 +8,7 @@
 // A identidade do payload (email) é SEMPRE sobrescrita pela autenticada,
 // para ninguém ler/gravar memória de outra conta informando o e-mail dela.
 import { corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { AVISO_CONTEUDO_EXTERNO, contratoDa, validarPayload } from "../_shared/tool-engine.ts";
 
 const CORS = corsAutenticado("POST, OPTIONS");
 
@@ -32,12 +33,8 @@ const TOOLS_LIVRES = new Set([
 ]);
 const TOOLS_PRO = new Set(["terminal"]);
 
-// imagem pode levar o orçamento inteiro da função imagem (50s) no Render.
-const TIMEOUT_POR_TOOL: Record<string, number> = {
-  imagem: 55_000,
-  perguntar: 45_000,
-  terminal: 30_000,
-};
+// Timeout por ferramenta vem do contrato do Tool Engine
+// (_shared/tool-engine.ts, espelho do registry do Render).
 const TIMEOUT_PADRAO_MS = 25_000;
 const MAX_PAYLOAD_BYTES = 64 * 1024;
 
@@ -79,6 +76,10 @@ Deno.serve(async (req) => {
     ...payloadBruto,
     email: ident.emailVerificado && ident.email ? ident.email : ident.id,
   };
+  const errosEntrada = validarPayload(tool, payload);
+  if (errosEntrada.length) {
+    return json({ ok: false, error: errosEntrada.join("; "), codigo: "entrada_invalida", tool }, 400);
+  }
   const corpo = JSON.stringify(payload);
   if (corpo.length > MAX_PAYLOAD_BYTES) {
     return json({ ok: false, error: "Payload grande demais." }, 413);
@@ -94,11 +95,18 @@ Deno.serve(async (req) => {
         "X-Skynet-Tier": ident.tier,
       },
       body: corpo,
-      signal: AbortSignal.timeout(TIMEOUT_POR_TOOL[tool] ?? TIMEOUT_PADRAO_MS),
+      signal: AbortSignal.timeout(contratoDa(tool)?.timeoutMs ?? TIMEOUT_PADRAO_MS),
     });
     const dados = await r.json().catch(() => null);
     if (!r.ok) return json({ ok: false, error: `Agente respondeu HTTP ${r.status}.`, detalhe: dados }, 502);
-    return json({ ok: true, tool, resultado: dados });
+    const contrato = contratoDa(tool);
+    return json({
+      ok: true, tool, resultado: dados,
+      permissao: contrato?.permissao ?? null,
+      ...(contrato?.conteudoExterno
+        ? { conteudo_externo_nao_confiavel: true, aviso: AVISO_CONTEUDO_EXTERNO }
+        : {}),
+    });
   } catch (e) {
     const nome = (e as Error)?.name === "TimeoutError" || (e as Error)?.name === "AbortError"
       ? "timeout"

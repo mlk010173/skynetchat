@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import AuthShell from "../components/AuthShell.jsx";
 import { getSession, supabase } from "../lib.js";
+import { MODOS_INTELIGENCIA, lerModoInteligencia, salvarModoInteligencia } from "../inteligencia.js";
 
 /** /settings — preferências reais persistidas no servidor (user_settings). */
 export default function Settings() {
@@ -10,6 +11,7 @@ export default function Settings() {
   const [notifs, setNotifs] = useState(true);
   const [status, setStatus] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [inteligencia, setInteligencia] = useState(() => lerModoInteligencia());
 
   useEffect(() => {
     getSession().then(async (session) => {
@@ -54,6 +56,29 @@ export default function Settings() {
           <button type="button" className={theme === "black" ? "on" : ""} onClick={() => trocarTema("black")}>BLACK</button>
           <button type="button" className={theme === "white" ? "on" : ""} onClick={() => trocarTema("white")}>WHITE</button>
         </div>
+      </div>
+
+      <div className="form-block">
+        <div className="form-title">INTELIGÊNCIA</div>
+        <div className="theme-picker" role="group" aria-label="Modo de inteligência">
+          {MODOS_INTELIGENCIA.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={inteligencia === m.id ? "on" : ""}
+              aria-pressed={inteligencia === m.id}
+              title={m.desc}
+              onClick={() => setInteligencia(salvarModoInteligencia(m.id))}
+            >
+              {m.rotulo.toUpperCase()}
+            </button>
+          ))}
+        </div>
+        <p className="hint">
+          {MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.desc
+            || "Modelo fixado na área avançada do chat; escolha um modo para voltar ao roteamento."}
+          {" "}A preferência vale para o chat neste navegador e é enviada ao servidor a cada pedido.
+        </p>
       </div>
 
       <div className="form-block">

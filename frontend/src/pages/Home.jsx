@@ -26,6 +26,14 @@ import { resumoComportamento } from "../comportamento.js";
 import { agentGet, askOnce, runTool } from "../lib.js";
 import { ajudaComandos, parseCommand } from "../commands.js";
 import { chatModels, labelFor } from "../models.js";
+import {
+  MODOS_INTELIGENCIA, lerModoInteligencia, normalizarCatalogo,
+  payloadInteligencia, resumirModelosAvancado, salvarModoInteligencia,
+} from "../inteligencia.js";
+import {
+  cancelarPassos, ferramentasUsadas, mesclarFontes, modeloUsadoDe,
+  normalizarFontes, progressoExecucao, tentativasDe,
+} from "../execucao.js";
 import * as voz from "../voz.js";
 import RichText from "../rich.jsx";
 import { Artefato, montarArtefato, resumoDoArtefato, separarArtefatos } from "../artefatos.jsx";
@@ -180,11 +188,34 @@ export default function Home() {
     return () => { vivo = false; clearInterval(t); };
   }, [logged]);
   const [model, setModel] = useState("");
+  const [catalogo, setCatalogo] = useState([]); // objetos reais do /models
+  const [inteligencia, setInteligencia] = useState(() => lerModoInteligencia());
+  const inteligenciaRef = useRef(inteligencia);
+  const [avancado, setAvancado] = useState({ estado: "ocioso", dados: null, erro: "" });
+  const [notaInteligencia, setNotaInteligencia] = useState("");
   const [atrasados, setAtrasados] = useState(0);
   // 4.0 = roteamento rápido · 4.5 Pro = roteador pede o modelo mais forte
   const [modo, setModo] = useState(() => localStorage.getItem("skynet-modo") || "4.5");
   const trocarModo = (m) => { setModo(m); localStorage.setItem("skynet-modo", m); setModel(m === "4.5" ? "melhor" : "auto"); };
   useEffect(() => { if (!model) setModel((localStorage.getItem("skynet-modo") || "4.5") === "4.5" ? "melhor" : "auto"); }, [model]);
+  const rotuloInteligencia = inteligencia === "especifico"
+    ? labelFor(model)
+    : MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.rotulo || "Automático";
+  const trocarInteligencia = useCallback((novo) => {
+    const salvo = salvarModoInteligencia(novo);
+    inteligenciaRef.current = salvo;
+    setInteligencia(salvo);
+    const pref = payloadInteligencia(salvo, catalogo, model);
+    setModel(pref.model);
+    if (pref.nota) setNotaInteligencia(pref.nota); else setNotaInteligencia("");
+  }, [catalogo, model]);
+  const fixarModelo = useCallback((id) => {
+    if (id === "auto") { trocarInteligencia("automatico"); return; }
+    if (id === "melhor") { trocarInteligencia("maximo"); return; }
+    inteligenciaRef.current = "especifico";
+    setInteligencia(salvarModoInteligencia("especifico"));
+    setModel(id);
+  }, [trocarInteligencia]);
 
   // título curto da sessão para o topo (primeira pergunta, ou o nome do item ativo)
   const tituloSessao = (() => {
@@ -442,7 +473,17 @@ export default function Home() {
       const unicos = [...new Set(ids)];
       setModels(unicos);
       setModelList(unicos);
-      if (primeira) { setModel("auto"); primeira = false; } // o roteador do servidor escolhe o melhor modelo na hora
+      const objetos = normalizarCatalogo(d);
+      setCatalogo(objetos);
+      if (primeira) {
+        primeira = false;
+        // respeita a preferência salva: leve já nasce no modelo leve real
+        const pref = payloadInteligencia(inteligenciaRef.current, objetos, null);
+        if (inteligenciaRef.current !== "especifico") setModel(pref.model);
+        if (pref.nota) setNotaInteligencia(pref.nota);
+      } else if (inteligenciaRef.current === "leve") {
+        setModel(payloadInteligencia("leve", objetos, null).model);
+      }
     };
     buscarModelos(aplicarModelos).then(aplicarModelos).catch(() => {});
     return () => { vivo = false; };
@@ -490,6 +531,7 @@ export default function Home() {
     apagarRascunho();
     setRascunhoSalvo(null);
     const mid = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const pref = payloadInteligencia(inteligencia, catalogo, model);
     setMessages((prev) => [
       ...prev,
       { role: "user", text, anexos },
@@ -499,6 +541,9 @@ export default function Home() {
         text: "",
         started: Date.now(),
         passos: [],
+        inteligencia: pref.modo,
+        modeloPedido: pref.model,
+        notaInteligencia: pref.nota,
         traco: aplicarEvento(tracoVazio(), { tipo: "abrir", chave: "pensando", detalhe: "lendo o pedido" }),
       },
     ]);
@@ -667,7 +712,7 @@ export default function Home() {
         traco: aplicarEvento(tracoVazio(), { tipo: "abrir", chave: "fontes", detalhe: `${itens.length} fontes lidas` }),
       }]);
       setBusy(true);
-      await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model, signal: abortRef.current?.signal }, {
+      await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: abortRef.current?.signal }, {
         onDelta: (delta) => setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
@@ -697,7 +742,7 @@ export default function Home() {
       abortRef.current?.abort();
       abortRef.current = new AbortController();
     }
-    await streamChatAuto({ conversationId: convIdRef.current, content: conteudo, model, continuar: opcoes.continuar, signal: abortRef.current?.signal }, {
+    await streamChatAuto({ conversationId: convIdRef.current, content: conteudo, model: pref.model, modo: pref.modo, continuar: opcoes.continuar, signal: abortRef.current?.signal }, {
       onEvento: (ev) => {
         const g = gerenteRef.current;
         if (!g) return;
@@ -715,6 +760,7 @@ export default function Home() {
             atividades: est.atividades,
             resumoAtividades: resumoDasAtividades(est),
             fontes: est.fontes.length ? est.fontes : last.fontes,
+            modeloUsado: modeloUsadoDe(est.modelo) || last.modeloUsado || null,
             arquivosAnalisados: est.arquivos,
             blocosCodigo: est.codigo,
             erroStream: est.erro || null,
@@ -723,6 +769,31 @@ export default function Home() {
           return copy;
         });
       },
+      onModelo: (info) => setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid);
+        if (i < 0) return prev;
+        const copy = [...prev];
+        copy[i] = {
+          ...copy[i],
+          modeloUsado: modeloUsadoDe(info) || copy[i].modeloUsado || null,
+          tentativasModelo: tentativasDe(info),
+        };
+        return copy;
+      }),
+      onAbort: () => setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid);
+        if (i < 0) return prev;
+        const copy = [...prev];
+        copy[i] = {
+          ...copy[i],
+          cancelada: true,
+          incompleto: true,
+          erroStream: "Você interrompeu esta tarefa.",
+          passos: cancelarPassos(copy[i].passos || []),
+          traco: encerrarTraco(copy[i].traco || tracoVazio(), "incompleto"),
+        };
+        return copy;
+      }),
       onTool: (bruto) => setMessages((prev) => {
         // o backend às vezes manda o passo dentro de { tool: {...} }
         const toolEv = bruto && typeof bruto.tool === "object" && bruto.tool !== null ? bruto.tool : bruto || {};
@@ -751,17 +822,7 @@ export default function Home() {
         else if (idx >= 0) passos[idx] = { ...passos[idx], ...passo };
         else passos.push(passo);
 
-        const existingFontes = last.fontes || [];
-        const incomingFontes = Array.isArray(toolEv.fontes) ? toolEv.fontes : [];
-        const merged = [...existingFontes, ...incomingFontes];
-        const uniqueFontes = [];
-        const seen = new Set();
-        for (const f of merged) {
-          if (f?.url && !seen.has(f.url)) {
-            seen.add(f.url);
-            uniqueFontes.push(f);
-          }
-        }
+        const uniqueFontes = mesclarFontes(last.fontes || [], Array.isArray(toolEv.fontes) ? toolEv.fontes : []);
 
         let traco = last.traco || tracoVazio();
         const grupoDoPasso = grupoDoTool(toolEv.tool || toolEv.titulo || "");
@@ -887,10 +948,11 @@ export default function Home() {
         const copy = [...prev];
         const last = copy[copy.length - 1];
         if (!last || last.role !== "assistant" || !texto) return prev;
+        // só o fato de estar analisando vai para a tela; o conteúdo do
+        // raciocínio é privado e não é guardado nem exibido.
         copy[copy.length - 1] = {
           ...last,
-          raciocinio: ((last.raciocinio || "") + texto).slice(-4000),
-          traco: aplicarEvento(last.traco || tracoVazio(), { tipo: "texto", chave: "pensando", texto }),
+          traco: aplicarEvento(last.traco || tracoVazio(), { tipo: "abrir", chave: "pensando", detalhe: "analisando o pedido" }),
         };
         return copy;
       }),
@@ -920,6 +982,7 @@ export default function Home() {
             const est = gerenteRef.current?.ler();
             copy[i] = {
               ...last,
+              modeloUsado: modeloUsadoDe(info, last.modeloUsado, est?.modelo) || null,
               secs: Math.max(1, Math.round((Date.now() - (last.started ?? Date.now())) / 1000)),
               toolStatus: last.toolStatus === "executando" ? "concluida" : last.toolStatus,
               traco: encerrarTraco(traco),
@@ -1008,7 +1071,7 @@ export default function Home() {
       },
     });
     setBusy(false);
-  }, [draft, busy, model, say, prints]);
+  }, [draft, busy, model, inteligencia, catalogo, say, prints]);
 
   // Ditado: Whisper local (transformers.js) com o reconhecedor do navegador como reserva.
   const stopMic = useCallback(() => {
@@ -1226,7 +1289,8 @@ export default function Home() {
     setMessages((m) => [...m, { role: "user", text: `/${comando.nome} ${comando.args}`.trim() }]);
     const responder = async (contexto, aviso) => {
       if (aviso) setMessages((m) => [...m, { role: "assistant", text: aviso }]);
-      const r = await askOnce({ conversationId: convIdRef.current, content: contexto, model });
+      const prefCmd = payloadInteligencia(inteligenciaRef.current, catalogo, model);
+      const r = await askOnce({ conversationId: convIdRef.current, content: contexto, model: prefCmd.model, modo: prefCmd.modo });
       if (!r.ok) { setMessages((m) => [...m, { role: "assistant", text: r.erro }]); return; }
       if (r.conversationId) convIdRef.current = r.conversationId;
       setMessages((m) => [...m, { role: "assistant", text: r.texto || "(sem texto)" }]);
@@ -1254,7 +1318,7 @@ export default function Home() {
       return;
     }
     say(`Comando /${comando.nome} nao existe.\n${ajudaComandos()}`);
-  }, [model, say]);
+  }, [model, catalogo, say]);
 
   const enviar = useCallback((event) => {
     const comando = parseCommand(draft);
@@ -1265,6 +1329,36 @@ export default function Home() {
   }, [draft, send, rodarComando]);
 
   const fecharSheet = useCallback(() => setAcaoSheet(null), []);
+
+  const carregarAvancado = useCallback(async () => {
+    setAvancado((a) => ({ ...a, estado: "carregando", erro: "" }));
+    try {
+      const [respModels, respStatus] = await Promise.all([
+        buscarModelos().catch(() => null),
+        api("status", { timeoutMs: 20000 }).catch(() => null),
+      ]);
+      if (!respModels?.ok && !respStatus?.ok) {
+        setAvancado({ estado: "erro", dados: null, erro: "Não consegui consultar /models e /status agora." });
+        return;
+      }
+      if (respModels?.ok) setCatalogo(normalizarCatalogo(respModels));
+      setAvancado({ estado: "pronto", dados: resumirModelosAvancado(respModels, respStatus), erro: "" });
+    } catch {
+      setAvancado({ estado: "erro", dados: null, erro: "Sem conexão para consultar modelos e uso." });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (modelOpen && abaMotor === "inteligencia" && avancado.estado === "ocioso") carregarAvancado();
+  }, [modelOpen, abaMotor, avancado.estado, carregarAvancado]);
+
+  // Esc fecha o painel do motor (acessibilidade de teclado)
+  useEffect(() => {
+    if (!modelOpen) return undefined;
+    const aoTeclar = (ev) => { if (ev.key === "Escape") setModelOpen(false); };
+    window.addEventListener("keydown", aoTeclar);
+    return () => window.removeEventListener("keydown", aoTeclar);
+  }, [modelOpen]);
 
   useEffect(() => {
     if (!modelOpen || habilidades.length) return;
@@ -1281,10 +1375,13 @@ export default function Home() {
   }, [send]);
 
   const pararGeracao = useCallback(() => {
+    // cancela de verdade: aborta o fetch do stream (o onAbort marca a
+    // mensagem como interrompida e fecha as etapas em andamento).
     canceladoRef.current = true;
+    abortRef.current?.abort();
     setBusy(false);
     setFase("pensando");
-    say("Geração interrompida. O que já chegou continua na conversa.");
+    say("Tarefa cancelada. O que já chegou continua na conversa.");
   }, [say]);
 
   const continuarGeracao = useCallback(() => {
@@ -1442,6 +1539,7 @@ export default function Home() {
                 <button
                   key={v} type="button"
                   className={modo === v ? "ativo" : ""}
+                  aria-pressed={modo === v}
                   onClick={() => trocarModo(v)}
                   title={rotulo}
                 >
@@ -1501,6 +1599,16 @@ export default function Home() {
                       incompleto={message.incompleto}
                     />
                   )}
+                  {message.role === "assistant" && message.modeloUsado && (
+                    <span className="modelo-usado" title={`modelo usado: ${message.modeloUsado}`}>
+                      {labelFor(message.modeloUsado)}
+                    </span>
+                  )}
+                  {message.role === "assistant" && !message.modeloUsado && message.modeloPedido && !busy && message.secs && (
+                    <span className="modelo-usado sem-dado" title="o servidor não informou qual modelo respondeu">
+                      modelo não informado
+                    </span>
+                  )}
                   <time>{message.ts ? new Date(message.ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : ""}</time>
                 </div>
                 {editIdx === index ? (
@@ -1532,11 +1640,12 @@ export default function Home() {
                         aoVivo={busy && index === messages.length - 1 && !message.traco.fim}
                       />
                     )}
-                    {message.role === "assistant" && message.passos && message.passos.length > 0 && !(message.traco && message.traco.ordem && message.traco.ordem.length > 0) && (() => {
+                    {message.role === "assistant" && message.passos && message.passos.length > 0 && (() => {
                       const viva = message.passos.some((p) => p.estado === "executando");
-                      const feitas = message.passos.filter((p) => p.estado !== "executando").length;
-                      const total = message.passos.length;
-                      const pct = Math.round((feitas / total) * 100);
+                      const progresso = progressoExecucao(message.passos);
+                      const total = progresso.total;
+                      const pct = progresso.percentual ?? 0;
+                      const ferramentas = ferramentasUsadas(message.passos);
                       const segundos = message.passos.reduce((acc, p) => acc + (Number(p.ms) || 0), 0) / 1000;
                       const aberto = traceAberto[index] ?? viva;
                       return (
@@ -1551,13 +1660,22 @@ export default function Home() {
                               {viva ? <i className="trilha-pulso" /> : <b>{total}</b>}
                             </span>
                             <span className="trilha-resumo">
-                              <b>{viva ? "Raciocinando" : "Raciocínio"}</b>
+                              <b>{viva ? "Executando" : message.cancelada ? "Tarefa cancelada" : "Etapas e ferramentas"}</b>
                               <small>
-                                {viva ? `etapa ${Math.min(feitas + 1, total)} de ${total}` : `${total} etapa${total > 1 ? "s" : ""} · ${segundos.toFixed(1)}s`}
+                                {progresso.rotulo}
+                                {ferramentas.length ? ` · ${ferramentas.join(", ")}` : ""}
+                                {!viva && segundos > 0 ? ` · ${segundos.toFixed(1)}s` : ""}
                               </small>
                             </span>
-                            <span className="trilha-progresso" aria-hidden="true">
-                              <i style={{ width: `${viva ? Math.max(pct, 8) : 100}%` }} />
+                            <span
+                              className="trilha-progresso"
+                              role="progressbar"
+                              aria-label="Progresso da tarefa"
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuenow={pct}
+                            >
+                              <i style={{ width: `${viva ? Math.max(pct, 8) : pct}%` }} />
                             </span>
                             <span className="trilha-seta" aria-hidden="true">{aberto ? "▾" : "▸"}</span>
                           </button>
@@ -1576,9 +1694,11 @@ export default function Home() {
                                   <div className="trilha-corpo">
                                     <div className="trilha-linha">
                                       <b>{p.titulo}</b>
+                                      {p.ferramenta ? <code className="trilha-ferramenta">{p.ferramenta}</code> : null}
                                       {p.ms ? <em className="trilha-tempo">{(p.ms / 1000).toFixed(1)}s</em> : null}
                                       {p.estado === "executando" ? <em className="trilha-tempo vivo">agora</em> : null}
                                       {p.estado === "falhou" ? <em className="trilha-tempo erro">falhou</em> : null}
+                                      {p.estado === "cancelada" ? <em className="trilha-tempo erro">cancelada</em> : null}
                                     </div>
                                     {p.detalhe ? <p className="trilha-detalhe">{p.detalhe}</p> : null}
                                     {p.entrada ? <code className="trilha-codigo">{p.entrada}</code> : null}
@@ -1755,23 +1875,16 @@ export default function Home() {
                     {(message.artefatos || (message.artefato ? [message.artefato] : [])).map((spec, ai) => (
                       <Artefato key={"art" + ai} spec={spec} />
                     ))}
-                    {message.role === "assistant" && message.fontes && message.fontes.length > 0 && message.fontes[0].indice && (
-                      <SourcesPanel fontes={message.fontes} />
-                    )}
-                    {message.role === "assistant" && message.fontes && message.fontes.length > 0 && !message.fontes[0].indice && (
-                      <div className="tool-fontes">
-                        <div className="fontes-chips">
-                          {message.fontes.map((f, i) => (
-                            <a key={i} href={f.url} target="_blank" rel="noopener noreferrer" className="fonte-chip" title={f.titulo}>
-                              <FavReal url={f.url} titulo={f.titulo} size={13} />
-                              <span>{f.titulo || f.url}</span>
-                            </a>
-                          ))}
-                        </div>
+                    {message.role === "assistant" && message.fontes && message.fontes.length > 0 && (
+                      <>
+                        <SourcesPanel fontes={normalizarFontes(message.fontes)} />
                         {message.toolQuando && (
                           <span className="fontes-nota">dados obtidos em {formatHora(message.toolQuando)}</span>
                         )}
-                      </div>
+                      </>
+                    )}
+                    {message.role === "assistant" && message.notaInteligencia && (
+                      <p className="nota-inteligencia" role="note">{message.notaInteligencia}</p>
                     )}
                     {message.role === "assistant" && busy && index === messages.length - 1 && (
                       <GenerationControls gerando aoParar={pararGeracao} />
@@ -1838,7 +1951,7 @@ export default function Home() {
       )}
 
       {limitHit && !ehDev && (
-        <div className="limit-modal" role="dialog">
+        <div className="limit-modal" role="dialog" aria-modal="true" aria-label="Limite diário atingido">
           <div className="limit-card">
             <h3>Seu limite diário acabou</h3>
             <p>Continue exatamente de onde parou. Sem cortes. Sem limites. Do jeito que você quer.</p>
@@ -1990,7 +2103,7 @@ export default function Home() {
           </span>
           <span className="motor-nome"><Logotipo tamanho={20} /></span>
           <span className="motor-tag">{modo === "4.5" ? "agente" : "rápido"}</span>
-          <span className="motor-modelo">{labelFor(model)}</span>
+          <span className="motor-modelo">{rotuloInteligencia}</span>
           <IconChevron className="chev" width={15} height={15} />
         </button>
 
@@ -2005,7 +2118,7 @@ export default function Home() {
             </div>
 
             <div className="pm-abas" role="tablist">
-              {[["modo", "Modo"], ["modelo", "Modelo"], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
+              {[["modo", "Modo"], ["inteligencia", "Inteligência"], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
                 <button
                   key={id}
                   type="button"
@@ -2027,6 +2140,7 @@ export default function Home() {
                     key={v}
                     type="button"
                     className={`pm-modo${modo === v ? " on" : ""}`}
+                    aria-pressed={modo === v}
                     onClick={() => { trocarModo(v); setModelOpen(false); }}
                   >
                     <b>{v}</b>
@@ -2040,23 +2154,81 @@ export default function Home() {
               </div>
             )}
 
-            {abaMotor === "modelo" && (
-              <div className="pm-corpo pm-lista">
-                {models.slice(0, 10).map((m) => (
+            {abaMotor === "inteligencia" && (
+              <div className="pm-corpo">
+                {MODOS_INTELIGENCIA.map((m) => (
                   <button
-                    key={m}
+                    key={m.id}
                     type="button"
-                    className={`pm-item${m === model ? " on" : ""}`}
-                    onClick={() => { setModel(m); setModelOpen(false); }}
+                    className={`pm-modo${inteligencia === m.id ? " on" : ""}`}
+                    aria-pressed={inteligencia === m.id}
+                    onClick={() => trocarInteligencia(m.id)}
                   >
-                    <span className="pm-radio" aria-hidden="true" />
-                    <span className="pm-item-txt">
-                      <strong>{labelFor(m)}</strong>
-                      <small>{m === "auto" || m === "melhor" ? "o roteador escolhe o provedor por latência" : m}</small>
+                    <span>
+                      <strong>{m.rotulo}</strong>
+                      <small>{m.desc}</small>
                     </span>
-                    {m === model && <em>ativo</em>}
+                    {inteligencia === m.id && <em>ativo</em>}
                   </button>
                 ))}
+                {inteligencia === "especifico" && (
+                  <p className="pm-dica" role="note">
+                    Modelo fixado na área avançada: <b>{labelFor(model)}</b> ({model}).
+                    Escolha um modo acima para voltar ao roteamento.
+                  </p>
+                )}
+                {notaInteligencia && <p className="pm-dica" role="note">{notaInteligencia}</p>}
+
+                <details className="pm-avancado">
+                  <summary>Área avançada · modelos habilitados e uso</summary>
+                  {avancado.estado === "carregando" && (
+                    <p className="pm-vazio" aria-live="polite">Consultando /models e /status…</p>
+                  )}
+                  {avancado.estado === "erro" && (
+                    <p className="pm-vazio" role="alert">
+                      {avancado.erro}{" "}
+                      <button type="button" className="pm-retry" onClick={carregarAvancado}>Tentar de novo</button>
+                    </p>
+                  )}
+                  {avancado.estado === "pronto" && avancado.dados && (
+                    <>
+                      <p className="pm-dica">
+                        {avancado.dados.linhas.length} modelo(s) habilitado(s)
+                        {avancado.dados.medidos !== null ? ` · ${avancado.dados.saudaveis}/${avancado.dados.medidos} medidos saudáveis` : ""}
+                        {avancado.dados.uso24h ? ` · uso 24h: ${avancado.dados.uso24h.chamadas ?? "—"} chamada(s), ${avancado.dados.uso24h.erros ?? "—"} erro(s)` : " · uso 24h sem dado"}
+                      </p>
+                      <div className="pm-lista-modelos">
+                        {avancado.dados.linhas.map((linha) => (
+                          <div key={linha.id} className="pm-modelo-linha">
+                            <span className="pm-item-txt">
+                              <strong>{linha.label || labelFor(linha.id)}</strong>
+                              <small>
+                                {linha.id}
+                                {linha.tier ? ` · ${linha.tier}` : ""}
+                                {linha.emCooldown ? " · em cooldown" : linha.disponivel === true ? " · disponível" : linha.disponivel === false ? " · indisponível nas medições" : " · sem medição"}
+                                {linha.latenciaMs !== null ? ` · ${Math.round(linha.latenciaMs)} ms` : ""}
+                                {linha.taxaSucesso !== null ? ` · ${linha.taxaSucesso}% sucesso` : ""}
+                                {linha.falhas !== null ? ` · ${linha.falhas} falha(s)` : ""}
+                              </small>
+                            </span>
+                            <button
+                              type="button"
+                              className="pm-fixar"
+                              aria-pressed={inteligencia === "especifico" && model === linha.id}
+                              onClick={() => fixarModelo(linha.id)}
+                            >
+                              {inteligencia === "especifico" && model === linha.id ? "fixado" : "fixar"}
+                            </button>
+                          </div>
+                        ))}
+                        {!avancado.dados.linhas.length && (
+                          <p className="pm-vazio">Nenhum modelo habilitado retornado pelo /models agora.</p>
+                        )}
+                      </div>
+                      <button type="button" className="pm-retry" onClick={carregarAvancado}>Atualizar modelos e uso</button>
+                    </>
+                  )}
+                </details>
               </div>
             )}
 
@@ -2130,7 +2302,7 @@ export default function Home() {
             type="button"
             className="dock-send cancelar"
             aria-label="Cancelar o envio"
-            onClick={() => { canceladoRef.current = true; abortRef.current?.abort(); setBusy(false); setFase("pensando"); say("Geração interrompida."); }}
+            onClick={pararGeracao}
           >
             <IconStop width={14} height={14} />
           </button>
@@ -2163,7 +2335,7 @@ export default function Home() {
         aoEscolher={aoEscolherPaleta}
         conversa={messages.length}
       />
-      {toast && <div className="toast">{toast}</div>}
+      {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
     </div>
   );
 }

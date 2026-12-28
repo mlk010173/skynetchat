@@ -101,3 +101,71 @@
 }
 @keyframes pagina-pulso { 0%, 100% { opacity: .35; transform: scale(.85); } 50% { opacity: 1; transform: scale(1.1); } }
 @media (prefers-reduced-motion: reduce) { .pagina-carregando-pulso { animation: none; } }
+
+/* ============================================================================
+   EXECUÇÃO DO AGENTE + INTELIGÊNCIA (frente frontend/CI)
+   Chip do modelo usado, trilha de ferramentas, área avançada de modelos e
+   guardas de overflow nos pontos críticos (mobile primeiro).
+   ========================================================================== */
+
+/* meta da bolha quebra em vez de estourar a largura no mobile */
+.bubble-meta { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; }
+.modelo-usado {
+  font-size: 10.5px; letter-spacing: .02em; color: var(--sk-fg-3);
+  border: 1px solid rgba(127, 127, 127, .28); border-radius: 999px;
+  padding: 1px 7px; max-width: 46vw; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.modelo-usado.sem-dado { border-style: dashed; opacity: .75; }
+.nota-inteligencia { margin: 6px 0 0; font-size: 11.5px; color: var(--sk-fg-3); line-height: 1.45; }
+.fontes-nota { display: block; margin-top: 4px; font-size: 10.5px; color: var(--sk-fg-4); }
+
+/* trilha: nome da ferramenta e resumo sem overflow */
+.trilha-ferramenta {
+  font-family: var(--mono, monospace); font-size: 10.5px; color: var(--sk-fg-3);
+  border: 1px solid rgba(127, 127, 127, .22); border-radius: 6px; padding: 0 5px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.trilha-resumo, .trilha-resumo small { min-width: 0; overflow-wrap: anywhere; }
+.trilha-codigo, .trilha-saida, .trilha-detalhe { overflow-wrap: anywhere; }
+
+/* área avançada do painel do motor */
+.pm-avancado { border-top: 1px solid rgba(127, 127, 127, .18); padding-top: 8px; margin-top: 2px; }
+.pm-avancado > summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--sk-fg-2);
+  padding: 6px 2px; min-height: 32px; display: flex; align-items: center;
+}
+.pm-avancado > summary:focus-visible { outline: 2px solid var(--sk-acc, #dc2626); outline-offset: 2px; border-radius: 6px; }
+.pm-lista-modelos { display: flex; flex-direction: column; gap: 3px; max-height: 38vh; overflow-y: auto; }
+.pm-modelo-linha {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border-radius: 10px; border: 1px solid rgba(127, 127, 127, .16);
+  background: rgba(255, 255, 255, .02); min-width: 0;
+}
+.pm-modelo-linha .pm-item-txt { flex: 1; min-width: 0; }
+.pm-modelo-linha .pm-item-txt small {
+  white-space: normal; overflow-wrap: anywhere; max-width: none; line-height: 1.45;
+}
+.pm-fixar, .pm-retry {
+  flex: none; min-height: 32px; padding: 4px 10px; border-radius: 8px;
+  border: 1px solid rgba(127, 127, 127, .3); background: transparent;
+  color: var(--sk-fg-2); font-size: 11.5px; cursor: pointer;
+}
+.pm-fixar[aria-pressed="true"] { border-color: rgba(220, 38, 38, .5); background: rgba(220, 38, 38, .12); color: var(--sk-fg); }
+.pm-retry { margin-top: 6px; }
+.pm-fixar:focus-visible, .pm-retry:focus-visible, .pm-modo:focus-visible {
+  outline: 2px solid var(--sk-acc, #dc2626); outline-offset: 2px;
+}
+
+/* guardas de overflow: nada da conversa empurra a página para o lado */
+.stage, .thread, .bubble { min-width: 0; }
+.bubble { overflow-wrap: anywhere; }
+.bubble pre, .bubble table { max-width: 100%; overflow-x: auto; }
+.modo-barra { flex-wrap: wrap; }
+.modo-nota { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .modelo-usado { max-width: 38vw; }
+  .pm-lista-modelos { max-height: 42vh; }
+  .pm-modelo-linha { padding: 8px; gap: 8px; }
+  .pm-fixar { min-height: 40px; }
+}
