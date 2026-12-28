@@ -1,0 +1,67 @@
+# CI do SKYNETchat: testes, build e verificação de segredos no bundle.
+# Complementa (não substitui) pages.yml (publicação) e platform-smoke.yml.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (testes + build + segredos no bundle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Instalar dependências
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Testes do frontend
+        working-directory: frontend
+        run: npm test
+      - name: Verificar segredos no espelho commitado
+        run: node scripts/verificar-bundle.mjs site
+      - name: Build de produção
+        working-directory: frontend
+        env:
+          VITE_BASE: "./"
+        run: npm run build
+      - name: Espelho site/ atualizado com o build
+        run: |
+          if ! cmp -s frontend/dist/index.html site/index.html || ! cmp -s frontend/dist/index.html site/app/index.html; then
+            echo "Espelho site/ desatualizado. Regenere:"
+            echo '  cd frontend && VITE_BASE="./" npm run build -- --outDir ../site/app --emptyOutDir && rsync -a --delete --exclude app ../site/app/ ../site/'
+            exit 1
+          fi
+          echo "Espelho site/ confere com o build."
+      - name: Verificar segredos no build novo
+        run: node scripts/verificar-bundle.mjs frontend/dist
+
+  servidor:
+    name: Servidor e roteador (testes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # tests/*.mts importam TypeScript direto (type stripping do Node 24)
+          node-version: "24"
+      - name: Testes do agente/computer
+        run: node --test tests/agent.test.mjs tests/computer.test.mjs tests/agent-security.test.mjs
+      - name: Testes do roteador de modelos
+        run: node --test tests/router.test.mts tests/models.test.mts
