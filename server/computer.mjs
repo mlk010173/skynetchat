@@ -16,6 +16,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { timingSafeEqual } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { execFile } from "node:child_process";
 
 export const VERSAO = "1.0.0";
@@ -42,6 +44,107 @@ export function sanitizarTexto(valor) {
     .replace(/sk-[A-Za-z0-9_-]{8,}/g, "[removido]")
     .replace(/eyJ[A-Za-z0-9_.-]{20,}/g, "[removido]")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [removido]");
+}
+
+// ---------------------------------------------------------------- anti-SSRF
+// O Chromium roda dentro da rede do worker: sem trava, navegar/clique/redirect/
+// sub-recurso para localhost, IP privado ou metadata (169.254.169.254) viraria
+// SSRF com screenshot. Regra: só http(s)/ws(s) para host público — literal,
+// nome local e resolução DNS são conferidos; cada requisição da página passa
+// pela interceptação (Playwright route / Puppeteer request interception),
+// o que também cobre redirect para host privado e sub-recursos.
+// Residual conhecido: DNS rebinding entre a conferência e a conexão do
+// Chromium (TOCTOU) e WebSocket no motor Puppeteer (sem interceptação).
+function ipv4NaoPublico(ip) {
+  const p = ip.split(".").map(Number);
+  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = p;
+  return a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113);
+}
+
+export function ipNaoPublico(ip) {
+  const tipo = isIP(ip);
+  if (tipo === 4) return ipv4NaoPublico(ip);
+  if (tipo !== 6) return true;
+  const h = ip.toLowerCase().split("%")[0];
+  // loopback/indefinido, mapeado em IPv4, ULA, link-local, multicast,
+  // documentação, NAT64/Teredo/6to4 (embutem IPv4) ficam fora.
+  if (h === "::" || h === "::1" || h.startsWith("::ffff:") ||
+      h.startsWith("fc") || h.startsWith("fd") || /^fe[89ab]/.test(h) ||
+      h.startsWith("ff") || h.startsWith("2001:db8:") ||
+      h.startsWith("64:ff9b:") || h.startsWith("2001:0:") || h.startsWith("2002:")) return true;
+  // só unicast global 2000::/3
+  const primeiro = parseInt(h.split(":")[0] || "0", 16);
+  return !(primeiro >= 0x2000 && primeiro <= 0x3fff);
+}
+
+function hostnameLocal(host) {
+  const h = String(host ?? "").replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  return h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+    h.endsWith(".internal") || h.endsWith(".test") || h.endsWith(".invalid") ||
+    h === "metadata.google.internal" || h === "instance-data";
+}
+
+/** Validação síncrona (esquema/host literal). about:blank é a única exceção. */
+export function validarUrlComputador(valor) {
+  const bruto = String(valor ?? "").trim();
+  if (bruto === "about:blank") return { ok: true, url: "about:blank" };
+  let u;
+  try { u = new URL(bruto); } catch { return { ok: false, erro: "url inválida" }; }
+  if (!/^https?:$/.test(u.protocol)) return { ok: false, erro: "somente http(s) para host público" };
+  if (u.username || u.password) return { ok: false, erro: "credenciais na URL não permitidas" };
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || hostnameLocal(host) || (isIP(host) && ipNaoPublico(host))) {
+    return { ok: false, erro: "host não público bloqueado (anti-SSRF): " + host };
+  }
+  return { ok: true, url: u.toString() };
+}
+
+const _cacheDns = new Map(); // host -> { ok, expira }
+async function hostResolvePublico(host) {
+  if (isIP(host)) return !ipNaoPublico(host);
+  const agoraMs = Date.now();
+  const cache = _cacheDns.get(host);
+  if (cache && cache.expira > agoraMs) return cache.ok;
+  let ok = false;
+  try {
+    const enderecos = await lookup(host, { all: true, verbatim: true });
+    ok = enderecos.length > 0 && enderecos.every((e) => !ipNaoPublico(e.address));
+  } catch { ok = false; } // fail-closed: sem validar, não navega
+  if (_cacheDns.size > 500) _cacheDns.clear();
+  _cacheDns.set(host, { ok, expira: agoraMs + 60_000 });
+  return ok;
+}
+
+/** Validação completa: síncrona + resolução DNS do host. */
+export async function urlComputadorPermitida(valor) {
+  const v = validarUrlComputador(valor);
+  if (!v.ok || v.url === "about:blank") return v;
+  const host = new URL(v.url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!(await hostResolvePublico(host))) {
+    return { ok: false, erro: "host resolve para endereço não público (anti-SSRF): " + host };
+  }
+  return v;
+}
+
+/** Cada requisição da página (documento, sub-recurso, redirect, fetch, ws). */
+export async function requisicaoPermitida(urlBruta) {
+  let u;
+  try { u = new URL(String(urlBruta ?? "")); } catch { return false; }
+  if (u.protocol === "data:" || u.protocol === "blob:" || u.protocol === "about:") return true;
+  if (!/^(https?|wss?):$/.test(u.protocol)) return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || hostnameLocal(host)) return false;
+  return hostResolvePublico(host);
 }
 
 function erroDe(e) {
@@ -155,7 +258,12 @@ export function instalarChromium() {
  * Devolve { ok, motor, navegador, versao, executavel, erro, tentativas, libs_faltando }.
  * Nunca lança: falha é dado, não exceção.
  */
+let _abridor = null;
+/** Só para testes unitários: troca o abridor de navegador (null restaura). */
+export function _definirAbridorParaTeste(fn) { _abridor = fn; }
+
 export async function abrirNavegador() {
+  if (_abridor) return _abridor();
   const tentativas = [];
   const t0 = agora();
 
@@ -345,6 +453,18 @@ function instrumentar(sessao, page) {
     if (sessao.rede.length > MAX_REDE) sessao.rede.splice(0, sessao.rede.length - MAX_REDE);
   };
 
+  // Anti-SSRF por requisição no Puppeteer (Playwright usa contexto.route).
+  if (sessao.tipo === "puppeteer" && typeof page.setRequestInterception === "function") {
+    page.setRequestInterception(true).catch(() => null);
+    page.on("request", async (req) => {
+      try {
+        if (typeof req.isInterceptResolutionHandled === "function" && req.isInterceptResolutionHandled()) return;
+        if (await requisicaoPermitida(req.url())) await req.continue();
+        else await req.abort("blockedbyclient");
+      } catch { /* requisição já resolvida/fechada */ }
+    });
+  }
+
   try {
     page.on("console", (msg) => {
       const loc = typeof msg.location === "function" ? msg.location() : {};
@@ -462,15 +582,10 @@ function instrumentar(sessao, page) {
 function normalizarUrl(valor) {
   const bruto = String(valor ?? "").trim();
   if (!bruto) throw new Error("informe a url");
-  const comEsquema = /^[a-z][a-z0-9+.-]*:\/\//i.test(bruto) ? bruto : "https://" + bruto;
-  let u;
-  try {
-    u = new URL(comEsquema);
-  } catch {
-    throw new Error("url inválida: " + bruto.slice(0, 120));
-  }
-  if (!/^https?:$/.test(u.protocol) && u.protocol !== "about:") throw new Error("somente http(s)");
-  return u.toString();
+  const comEsquema = /^[a-z][a-z0-9+.-]*:\/\//i.test(bruto) || bruto === "about:blank" ? bruto : "https://" + bruto;
+  const v = validarUrlComputador(comEsquema);
+  if (!v.ok) throw new Error(v.erro);
+  return v.url;
 }
 
 async function esperarEstabilizar(sessao, page) {
@@ -487,9 +602,11 @@ async function esperarEstabilizar(sessao, page) {
 
 async function navegarPagina(sessao, page, url) {
   const alvo = normalizarUrl(url);
-  await page.goto(alvo, { waitUntil: "domcontentloaded", timeout: TIMEOUT_NAV });
+  const segura = await urlComputadorPermitida(alvo);
+  if (!segura.ok) throw new Error(segura.erro);
+  await page.goto(segura.url, { waitUntil: "domcontentloaded", timeout: TIMEOUT_NAV });
   await esperarEstabilizar(sessao, page);
-  return alvo;
+  return segura.url;
 }
 
 async function tituloDe(page) {
@@ -581,19 +698,34 @@ async function novaAba(sessao, url) {
   return page;
 }
 
+/** Sessão morta = browser desconectado, contexto fechado ou aba atual fechada. */
+export function sessaoViva(sessao) {
+  if (!sessao || !sessao.navegador) return false;
+  try {
+    if (typeof sessao.navegador.isConnected === "function" && !sessao.navegador.isConnected()) return false;
+  } catch { return false; }
+  const page = abaAtual(sessao);
+  if (!page) return false;
+  try {
+    if (typeof page.isClosed === "function" && page.isClosed()) return false;
+  } catch { return false; }
+  return true;
+}
+
+const comTimeout = (promessa, ms) =>
+  Promise.race([Promise.resolve(promessa).catch(() => null), new Promise((r) => setTimeout(r, ms))]);
+
 export async function encerrarSessao(id) {
   const s = sessoes.get(id);
   if (!s) return { ok: true, encerrada: false, motivo: "sessão inexistente" };
-  sessoes.delete(id);
-  try {
-    if (s.tipo === "playwright") {
-      if (s.contexto) await s.contexto.close().catch(() => null);
-      if (s.navegador) await s.navegador.close().catch(() => null);
-    } else if (s.navegador) {
-      await s.navegador.close().catch(() => null);
-    }
-  } catch {
-    /* browser já morto */
+  sessoes.delete(id); // sai do mapa antes de fechar: reiniciar nunca vaza a antiga
+  // Fechar com teto de tempo: browser travado não pode prender o reiniciar
+  // nem segurar a vaga do limite de sessões.
+  if (s.tipo === "playwright") {
+    if (s.contexto) await comTimeout(s.contexto.close(), 5000);
+    if (s.navegador) await comTimeout(s.navegador.close(), 5000);
+  } else if (s.navegador) {
+    await comTimeout(s.navegador.close(), 5000);
   }
   return { ok: true, encerrada: true, sessao: id };
 }
@@ -1047,6 +1179,16 @@ async function obterSessao(body) {
   if (id.length > 80 || !/^[\w.:-]+$/.test(id)) throw new Error("id de sessão inválido");
   const s = sessoes.get(id);
   if (!s) throw new Error("sessão não existe neste worker (" + id + ") — chame iniciar");
+  if (!sessaoViva(s)) {
+    // Browser caiu/fechou por fora: descarta a sessão morta e recria uma nova
+    // com o mesmo id, em vez de falhar para sempre nas próximas ações.
+    await encerrarSessao(id);
+    await acaoIniciar({ sessao: id });
+    const nova = sessoes.get(id);
+    if (!nova || !sessaoViva(nova)) throw new Error("sessão morta e a recriação falhou — chame iniciar");
+    nova.recriadaEm = new Date().toISOString();
+    return nova;
+  }
   s.ultimoUso = agora();
   return s;
 }
@@ -1058,10 +1200,12 @@ async function acaoIniciar(body) {
 
   const existente = sessoes.get(id);
   if (existente) {
-    existente.ultimoUso = agora();
-    const page = abaAtual(existente);
-    if (page) return await estado(existente, page, { sessao: id, reutilizada: true, motor: existente.tipo });
-    await encerrarSessao(id);
+    if (sessaoViva(existente)) {
+      existente.ultimoUso = agora();
+      const page = abaAtual(existente);
+      return await estado(existente, page, { sessao: id, reutilizada: true, motor: existente.tipo });
+    }
+    await encerrarSessao(id); // morta: fecha/limpa e cai para a criação abaixo
   }
 
   if (sessoes.size >= MAX_SESSOES) {
@@ -1099,7 +1243,22 @@ async function acaoIniciar(body) {
     sessao.contexto = await sessao.navegador.newContext({
       viewport: { width: LARGURA, height: ALTURA },
       deviceScaleFactor: 1,
+      serviceWorkers: "block", // service worker não pode furar a interceptação
     });
+    // Anti-SSRF em toda requisição do contexto: documento, sub-recurso,
+    // fetch/XHR e cada salto de redirect passam por aqui.
+    await sessao.contexto.route("**/*", async (route) => {
+      try {
+        if (await requisicaoPermitida(route.request().url())) await route.continue();
+        else await route.abort("blockedbyclient");
+      } catch { /* rota já resolvida */ }
+    }).catch(() => null);
+    if (typeof sessao.contexto.routeWebSocket === "function") {
+      await sessao.contexto.routeWebSocket("**/*", async (ws) => {
+        if (await requisicaoPermitida(ws.url())) ws.connectToServer();
+        else await ws.close({ code: 1008, reason: "host nao publico" }).catch(() => null);
+      }).catch(() => null);
+    }
     sessao.contexto.on("page", (p) => {
       // Página aberta pela própria página (window.open / target=_blank).
       // Durante context.newPage() o evento também dispara: novaAba trata essa página.
@@ -1114,7 +1273,14 @@ async function acaoIniciar(body) {
   sessoes.set(id, sessao);
   registrar(sessao, "iniciar", aberto.executavel, "navegador " + aberto.versao + " em " + aberto.ms + "ms", aberto.ms);
 
-  await novaAba(sessao, body?.url ?? null);
+  try {
+    await novaAba(sessao, body?.url ?? null);
+  } catch (e) {
+    // URL bloqueada (SSRF) ou navegação inicial falhou: não deixa browser
+    // órfão ocupando vaga de sessão.
+    await encerrarSessao(id);
+    throw e;
+  }
   const page = abaAtual(sessao);
   return await estado(sessao, page, { sessao: id, motor: sessao.tipo, versao: sessao.versaoNavegador });
 }
@@ -1221,6 +1387,17 @@ async function acaoRecarregar(body) {
   await page.reload({ timeout: TIMEOUT_NAV, waitUntil: "domcontentloaded" });
   await esperarEstabilizar(sessao, page);
   return await estado(sessao, page);
+}
+
+async function acaoEstado(body) {
+  const sessao = await obterSessao(body);
+  const page = abaAtual(sessao);
+  if (!page) throw new Error("sessão sem aba ativa");
+  return await estado(sessao, page, {
+    sessao: sessao.id,
+    motor: sessao.tipo,
+    ...(sessao.recriadaEm ? { recriada: true, recriada_em: sessao.recriadaEm } : {}),
+  });
 }
 
 async function acaoTela(body) {
@@ -1382,6 +1559,7 @@ const ACOES = {
   voltar: (b) => acaoHistorico(b, "voltar"),
   avancar: (b) => acaoHistorico(b, "avancar"),
   recarregar: acaoRecarregar,
+  estado: acaoEstado,
   tela: acaoTela,
   nova_aba: acaoNovaAba,
   trocar_aba: acaoTrocarAba,

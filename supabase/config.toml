@@ -22,6 +22,9 @@ verify_jwt = false
 [functions.imagem]
 verify_jwt = false
 
+[functions.video]
+verify_jwt = false
+
 [functions.diag]
 verify_jwt = false
 
@@ -36,3 +39,20 @@ verify_jwt = true
 
 [functions.agent-exec]
 verify_jwt = true
+
+# Preflight/CORS: estas quatro fazem a própria autenticação no código
+# (x-session ou JWT validado na função; x-tick-token no automations-tick).
+# Sem verify_jwt=false aqui, um redeploy pela CLI volta ao padrão
+# verify_jwt=true e o gateway rejeita o OPTIONS do navegador (que não
+# carrega Authorization) antes de a função responder o preflight.
+[functions.automations-tick]
+verify_jwt = false
+
+[functions.conversations]
+verify_jwt = false
+
+[functions.crm]
+verify_jwt = false
+
+[functions.permissoes]
+verify_jwt = false

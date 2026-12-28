@@ -9,6 +9,7 @@
 // quota nem pendurar. Se a RPC de quota falhar, degrada para o Pollinations
 // (grátis) em vez de 503 — a chave NVIDIA só é usada com quota confirmada.
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { corpoImagemNvidia, dimensoesFlux2, MODELOS_IMAGEM, prepararPrompt } from "../_shared/midia-geracao.ts";
 
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
 const SUPA_URL = Deno.env.get("SUPABASE_URL") ?? "";
@@ -52,16 +53,10 @@ async function quotaDeImagem(req: Request): Promise<Quota> {
   }
 }
 
-// Modelos NVIDIA genai. O default é o flux2: é o corpo mais seguro conhecido
-// neste repo (só { prompt }, confirmado por teste ao vivo) — ele ignora
-// aspecto/steps. Os demais recebem o payload oficial width/height/steps;
-// nada de mode/aspect_ratio, que esses endpoints não aceitam.
-const MODELOS: Record<string, string> = {
-  flux2: "black-forest-labs/flux.2-klein-4b",
-  flux3: "black-forest-labs/flux-3-image-klein",
-  fluxdev: "black-forest-labs/flux.1-dev",
-  fluxschnell: "black-forest-labs/flux.1-schnell",
-};
+// Modelos e payloads vivem em _shared/midia-geracao.ts (núcleo puro testado):
+// o flux2 recebe width/height do enum oficial da NVIDIA conforme o aspecto
+// (antes ia só {prompt} e saía sempre quadrado) e steps com teto 4.
+const MODELOS = MODELOS_IMAGEM;
 const MODELO_PADRAO = "flux2";
 
 const DIMENSOES: Record<string, [number, number]> = {
@@ -71,17 +66,6 @@ const DIMENSOES: Record<string, [number, number]> = {
   "4:3": [1024, 768],
   "3:4": [768, 1024],
 };
-
-function corpoDoModelo(id: string, prompt: string, aspecto: string, passosPedidos: unknown) {
-  if (id === MODELOS.flux2) return { prompt };
-  const [width, height] = DIMENSOES[aspecto] ?? DIMENSOES["1:1"];
-  const padrao = id === MODELOS.fluxschnell ? 4 : 30;
-  const pedidos = Number(passosPedidos);
-  const steps = Number.isFinite(pedidos) && pedidos > 0
-    ? Math.min(Math.max(Math.round(pedidos), 1), 50)
-    : padrao;
-  return { prompt, width, height, steps };
-}
 
 function base64De(buf: Uint8Array): string {
   let bin = "";
@@ -142,15 +126,20 @@ Deno.serve(async (req) => {
   const aspecto = aspectoPedido in DIMENSOES ? aspectoPedido : "1:1";
   // "hf"/"huggingface" caem no Pollinations: a etapa HF não existe mais.
   const pedido = String(body.provedor ?? body.provider ?? "auto").toLowerCase();
+  const qualidade = String(body.qualidade ?? body.quality ?? "padrao");
+  // Prompt enriquecido de verdade (_shared/prompt-imagem.ts via midia-geracao):
+  // contagens/cores/fundo/estilo viram reforços; se algo falhar, vai o cru.
+  const preparado = prepararPrompt(prompt, { aspecto, qualidade });
+  const promptFinal = preparado.final || prompt;
 
   const responderPollinations = async () => {
     const po = await porPollinations(
-      prompt,
+      promptFinal,
       aspecto,
       Math.min(TIMEOUT_POLLINATIONS_MS, restante()),
     );
     if (po.ok) {
-      return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", data_url: po.data_url });
+      return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", aspecto, atributos: preparado.atributos, data_url: po.data_url });
     }
     return null;
   };
@@ -178,7 +167,7 @@ Deno.serve(async (req) => {
     const r = await fetch(`https://ai.api.nvidia.com/v1/genai/${qual}`, {
       method: "POST",
       headers: { authorization: `Bearer ${K}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify(corpoDoModelo(qual, prompt, aspecto, body.steps)),
+      body: JSON.stringify(corpoImagemNvidia(qual, promptFinal, { aspecto, qualidade, steps: body.steps })),
       signal: AbortSignal.timeout(timeout),
     });
     const d: any = await r.json().catch(() => null);
@@ -193,6 +182,9 @@ Deno.serve(async (req) => {
         disponiveis: Object.keys(MODELOS),
         formato: "jpeg",
         seed: artefato.seed ?? null,
+        aspecto,
+        ...(qual === MODELOS.flux2 ? { dimensoes: dimensoesFlux2(aspecto) } : {}),
+        atributos: preparado.atributos,
         tamanho_base64: String(artefato.base64).length,
         data_url: `data:image/jpeg;base64,${artefato.base64}`,
       });

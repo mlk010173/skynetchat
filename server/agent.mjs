@@ -356,7 +356,7 @@ async function pesquisarWeb(consulta) {
 
 const SUPA_FN = "https://rkgwhhtenfozdwzpvxjj.supabase.co/functions/v1";
 
-async function gerarImagem(prompt, aspect) {
+export async function gerarImagem(prompt, aspect) {
   const p = String(prompt ?? "").trim().slice(0, 1200);
   if (!p) return { ok: false, erro: "prompt vazio" };
   try {
@@ -368,7 +368,14 @@ async function gerarImagem(prompt, aspect) {
     });
     const d = await r.json();
     if (!d?.ok) return { ok: false, erro: String(d?.error ?? d?.detalhe ?? "falha na geracao").slice(0, 200) };
-    return { ok: true, modelo: d.modelo, formato: d.formato, seed: d.seed, data_url: d.data_url, tamanho_base64: String(d.imagem_base64 ?? "").length };
+    // A edge /imagem não devolve mais imagem_base64 (duplicava o payload):
+    // usa tamanho_base64 quando vem e, no caminho Pollinations (sem o campo),
+    // mede a parte base64 do próprio data_url.
+    const dataUrl = typeof d.data_url === "string" ? d.data_url : "";
+    const tamanho = Number.isFinite(d.tamanho_base64)
+      ? d.tamanho_base64
+      : (dataUrl.includes(",") ? dataUrl.length - dataUrl.indexOf(",") - 1 : 0);
+    return { ok: true, modelo: d.modelo, formato: d.formato, seed: d.seed, data_url: dataUrl, tamanho_base64: tamanho };
   } catch (e) {
     return { ok: false, erro: sanitizar(e?.message ?? "falha ao gerar imagem") };
   }
@@ -516,18 +523,21 @@ async function perguntar(pergunta, email) {
   } catch { return { ok: false, erro: "falha ao consultar a IA" }; }
 }
 
-const FERRAMENTAS = [
-  { nome: "web_pesquisar", desc: "Pesquisa na web agora (Google News + Bing + Wikipedia) e devolve titulo, link e trecho", entrada: "consulta", endpoint: "POST /tools/web_pesquisar" },
-  { nome: "abrir", desc: "Abre uma pagina https e devolve o texto principal", entrada: "url", endpoint: "POST /tools/abrir" },
-  { nome: "imagem", desc: "Gera imagem (flux-3) e devolve a imagem em data URL", entrada: "prompt", endpoint: "POST /tools/imagem" },
-  { nome: "terminal", desc: "Executa um binario da whitelist (ls, cat, grep, node, python3, git, df...)", entrada: "cmd", endpoint: "POST /tools/terminal", protegida: true },
-  { nome: "memoria_salvar", desc: "Grava um fato na memoria de longo prazo do agente (Supabase)", entrada: "texto", endpoint: "POST /tools/memoria_salvar" },
-  { nome: "memoria_buscar", desc: "Busca fatos na memoria de longo prazo do agente (Supabase)", entrada: "consulta", endpoint: "POST /tools/memoria_buscar" },
-  { nome: "calcular", desc: "Faz contas com seguranca (+ - * / ( ) % ^)", entrada: "expressao", endpoint: "POST /tools/calcular" },
-  { nome: "moeda", desc: "Cotacao de moedas ao vivo (ex: de USD para BRL)", entrada: "de", endpoint: "POST /tools/moeda" },
-  { nome: "clima", desc: "Clima agora de uma cidade", entrada: "cidade", endpoint: "POST /tools/clima" },
-  { nome: "hora", desc: "Data e hora atuais (Sao Paulo e UTC)", entrada: "nada", endpoint: "GET /tools/hora" },
-  { nome: "perguntar", desc: "Pede ao cerebro de IA do SKYNET uma resposta em linguagem natural (raciocinio, resumo, traducao, texto)", entrada: "pergunta", endpoint: "POST /tools/perguntar" },
+// Catálogo público (/tools e MCP tools/list): lista as 11 ferramentas.
+// Todas as rotas de execução exigem Authorization: Bearer $AGENT_TOKEN
+// (401 sem token, fail-closed) — "protegida" marca isso na vitrine.
+export const FERRAMENTAS = [
+  { nome: "web_pesquisar", desc: "Pesquisa agora: notícias RSS (Agência Brasil, G1, Poder360, Folha), Bing RSS e Wikipédia, com DuckDuckGo de reserva; devolve título, link, trecho e data quando há", entrada: "consulta", endpoint: "POST /tools/web_pesquisar", protegida: true },
+  { nome: "abrir", desc: "Abre uma página https pública (anti-SSRF: bloqueia localhost/IP privado e redirect para host privado) e devolve título e texto principal", entrada: "url", endpoint: "POST /tools/abrir", protegida: true },
+  { nome: "imagem", desc: "Gera imagem pela edge /imagem (NVIDIA flux, Pollinations de reserva) e devolve data_url + tamanho_base64", entrada: "prompt", endpoint: "POST /tools/imagem", protegida: true },
+  { nome: "terminal", desc: "Diagnóstico somente-leitura do servidor: binário de whitelist fixa (ls, cat, head, tail, grep, wc, df, free, uptime, hostname, uname, id, whoami, nproc, date, pwd, tree, lsb_release); sem shell, sem node/python/git e sem ler segredos", entrada: "cmd", endpoint: "POST /tools/terminal", protegida: true },
+  { nome: "memoria_salvar", desc: "Grava um fato na tabela agent_memory do Supabase (exige SUPABASE_URL/chave no servidor; sem isso responde indisponível)", entrada: "texto", endpoint: "POST /tools/memoria_salvar", protegida: true },
+  { nome: "memoria_buscar", desc: "Busca fatos na tabela agent_memory do Supabase por trecho de texto (exige SUPABASE_URL/chave no servidor)", entrada: "consulta", endpoint: "POST /tools/memoria_buscar", protegida: true },
+  { nome: "calcular", desc: "Calculadora própria com parser seguro (+ - * / ( ) % ^), sem eval", entrada: "expressao", endpoint: "POST /tools/calcular", protegida: true },
+  { nome: "moeda", desc: "Cotação de moedas via open.er-api.com (ex.: de USD para BRL)", entrada: "de", endpoint: "POST /tools/moeda", protegida: true },
+  { nome: "clima", desc: "Clima atual de uma cidade via wttr.in (temperatura, sensação, umidade, vento)", entrada: "cidade", endpoint: "POST /tools/clima", protegida: true },
+  { nome: "hora", desc: "Data e hora atuais do servidor (America/Sao_Paulo e UTC); sem entrada", entrada: null, endpoint: "GET /tools/hora", protegida: true },
+  { nome: "perguntar", desc: "Pergunta em linguagem natural ao cérebro de IA do SKYNET (edge /chat do Supabase) e devolve a resposta em texto", entrada: "pergunta", endpoint: "POST /tools/perguntar", protegida: true },
 ];
 
 const json = (res, code, body) => {
@@ -579,13 +589,13 @@ export const handler = async (req, res) => {
     await computador.atender(req, res, url);
     return;
   }
-  if (url.pathname === "/tools") return json(res, 200, { ok: true, ferramentas: FERRAMENTAS.filter((f) => !f.protegida && !["memoria_salvar", "memoria_buscar", "perguntar"].includes(f.nome)) });
+  if (url.pathname === "/tools") return json(res, 200, { ok: true, total: FERRAMENTAS.length, ferramentas: FERRAMENTAS });
 
   if (url.pathname === "/mcp" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { jsonrpc: "2.0", error: { code: -32001, message: "nao autorizado" } });
     const msg = await lerCorpo(req);
     if (!msg) return json(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: "JSON invalido" } });
-    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: { type: "object", properties: { [f.entrada]: { type: "string" } }, required: [f.entrada] } })) } });
+    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: f.entrada ? { type: "object", properties: { [f.entrada]: { type: "string" } }, required: [f.entrada] } : { type: "object", properties: {} } })) } });
     if (msg.method === "tools/call") {
       const nome = msg.params?.name;
       const args = msg.params?.arguments ?? {};

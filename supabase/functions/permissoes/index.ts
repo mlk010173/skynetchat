@@ -29,7 +29,7 @@ const db = () =>
 const POLITICAS = new Set(["livre", "leve", "critico", "bloqueado"]);
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
   // identidade: sessão do login por código (x-session) ou JWT do Supabase Auth
   const conta = await contaDaSessao(req);

@@ -252,6 +252,7 @@ button { font-family: inherit; color: inherit; }
 .edit-row .guardar { background: #fff; color: #000; border: 0; border-radius: 999px; padding: 5px 14px; font-weight: 700; cursor: pointer; }
 .edit-area { width: 100%; background: #111; color: var(--sk-fg); border: 1px solid #2d2d2d; border-radius: 10px; padding: 8px; font: inherit; }
 .gen-img { max-width: 100%; border-radius: 12px; display: block; }
+.gen-video { max-width: 100%; border-radius: 12px; display: block; background: #000; }
 .bubble.with-img { display: inline-block; }
 .rec-ui { display: flex; align-items: center; gap: 8px; }
 .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #ff2e2e; animation: pulse 1.2s infinite; }

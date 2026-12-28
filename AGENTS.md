@@ -39,6 +39,7 @@ vercel.json                       rewrite SPA + outputDirectory site/
 | `/functions/v1/conversations` | GET/POST | listar/criar conversas |
 | `/functions/v1/auth-code` | POST | `{action: signup\|login\|recover\|newcode}` — devolve `code` + `session` |
 | `/functions/v1/imagem` | POST | `{prompt, aspect_ratio, modelo}` |
+| `/functions/v1/video` | POST | `{prompt, aspect_ratio}` — Cosmos3 Nano text2video; 503 honesto se a conta não tiver o endpoint provisionado |
 | `/rest/v1/<tabela>` | CRUD | PostgREST com RLS (anon key respeita RLS; service_role ignora) |
 
 Tabelas: `conversations`, `messages` (embedding vector 2048), `auth_codes`, `notifications`, `user_settings`, `anon_requests`, `agent_memory`.

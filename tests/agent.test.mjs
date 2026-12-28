@@ -46,7 +46,8 @@ test("rota /tools devolve o catalogo real", async () => {
   const d = JSON.parse(res.body);
   assert.equal(res.code, 200);
   assert.equal(d.ok, true);
-  assert.equal(d.ferramentas.length, 7);
+  assert.equal(d.ferramentas.length, 11);
+  assert.equal(d.total, 11);
   assert.ok(d.ferramentas.some((f) => f.nome === "web_pesquisar"));
 });
 
@@ -82,4 +83,34 @@ test("ferramenta de imagem existe no catalogo", async () => {
   const img = d.ferramentas.find((f) => f.nome === "imagem");
   assert.ok(img, "ferramenta imagem ausente");
   assert.equal(img.endpoint, "POST /tools/imagem");
+});
+
+test("vitrine /tools: descrições fiéis e tudo protegido por token", async () => {
+  const res = { code: 0, body: "", writeHead(c){ this.code = c; }, end(b){ this.body = b; } };
+  await A.handler({ method: "GET", url: "/tools" }, res);
+  const d = JSON.parse(res.body);
+  const porNome = Object.fromEntries(d.ferramentas.map((f) => [f.nome, f]));
+  assert.deepEqual(Object.keys(porNome).sort(), ["abrir","calcular","clima","hora","imagem","memoria_buscar","memoria_salvar","moeda","perguntar","terminal","web_pesquisar"]);
+  assert.ok(d.ferramentas.every((f) => f.protegida === true));
+  assert.doesNotMatch(porNome.web_pesquisar.desc, /Google News/);
+  assert.doesNotMatch(porNome.imagem.desc, /flux-3/);
+  assert.match(porNome.terminal.desc, /somente-leitura/);
+  assert.doesNotMatch(porNome.terminal.desc, /node, python3, git/);
+  assert.equal(porNome.hora.entrada, null);
+});
+
+test("imagem usa data_url/tamanho_base64 (campo imagem_base64 removido)", async () => {
+  const fetchOriginal = globalThis.fetch;
+  try {
+    // caminho NVIDIA: vem tamanho_base64
+    globalThis.fetch = async () => ({ json: async () => ({ ok: true, modelo: "flux", formato: "jpeg", data_url: "data:image/jpeg;base64,AAAA", tamanho_base64: 4 }) });
+    let r = await A.gerarImagem("um gato");
+    assert.equal(r.ok, true);
+    assert.equal(r.tamanho_base64, 4);
+    assert.equal(r.data_url, "data:image/jpeg;base64,AAAA");
+    // caminho Pollinations: sem tamanho_base64, mede pelo data_url
+    globalThis.fetch = async () => ({ json: async () => ({ ok: true, modelo: "pollinations/turbo", formato: "jpeg", data_url: "data:image/jpeg;base64,AAAAAA" }) });
+    r = await A.gerarImagem("um gato");
+    assert.equal(r.tamanho_base64, 6);
+  } finally { globalThis.fetch = fetchOriginal; }
 });

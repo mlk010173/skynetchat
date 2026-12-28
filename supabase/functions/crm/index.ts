@@ -100,7 +100,7 @@ async function painel(db: ReturnType<typeof svc>, id: string) {
 }
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   const id = await dono(req);
   if (!id) return json({ ok: false, error: "Entre na sua conta para usar o CRM." }, 401);
   const db = svc();
@@ -175,7 +175,7 @@ Deno.serve(async (req) => {
         atualizado_em: new Date().toISOString(),
       };
       if (!campos.nome) return json({ ok: false, error: "Informe o nome do contato." }, 400);
-      if (Array.isArray(body.tags)) campos.tags = body.tags.slice(0, 10).map((t) => String(t).slice(0, 30));
+      if (Array.isArray(body.tags)) campos.tags = body.tags.slice(0, 10).map((t: unknown) => String(t).slice(0, 30));
       if (body.ultimo_contato) campos.ultimo_contato = dataOuNull(body.ultimo_contato);
       if (body.id) {
         const { data, error } = await db.from("crm_contatos").update(campos).eq("id", String(body.id)).eq("dono", id).select().maybeSingle();
