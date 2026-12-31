@@ -131,7 +131,10 @@
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 85;
+  /* abaixo de sheets (40/41), menus do composer (60), drawer (70),
+     toasts (80) e modais (95+); com a reserva abaixo, nunca cobre
+     composer/widget. */
+  z-index: 35;
   padding: 10px;
   padding-bottom: max(10px, env(safe-area-inset-bottom));
   pointer-events: none;
@@ -248,6 +251,16 @@
     width: auto;
     min-width: 132px;
   }
+}
+
+/* Reserva: com o banner aberto, o .app (flex column 100dvh; stage rola,
+   composer no fluxo embaixo) ganha padding inferior = altura medida do
+   banner (--ck-banner-altura, BannerCookies.jsx). Composer e widget de
+   clima sobem; o banner ocupa so a faixa reservada. Sem JS de medicao,
+   o fallback de 220px ainda evita a sobreposicao na maioria dos casos. */
+html.ck-banner-aberto .app {
+  padding-bottom: var(--ck-banner-altura, 220px);
+  box-sizing: border-box;
 }
 
 /* --------------------------------------------------------------- painel */

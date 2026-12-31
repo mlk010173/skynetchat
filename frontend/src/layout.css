@@ -182,3 +182,134 @@
 .aa-feed-resumo{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .aa-feed-titulo{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:640px){.crm-acoes-topo{order:3;width:100%}.aa-feed-resumo{display:none}}
+
+
+/* ============================================================================
+   RECONSTRUCAO VISUAL frente (b): cabecalho por estado + sidebar recolhivel
+   Aditivo: nao redefine layout existente. Estado vem de sinais reais da Home
+   (busy/imgBusy/vidBusy, permissao pendente, erro/incompleto da ultima
+   resposta); sem sinal, "pronto" -- nunca simula operacao.
+   ========================================================================== */
+.topbar-estado {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  font-size: 11.5px; font-weight: 550; color: var(--sk-state-ready);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.topbar-estado i {
+  flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: currentColor;
+}
+.topbar-estado.processando { color: var(--sk-state-processing); }
+.topbar-estado.processando i { animation: topbar-pulso 1.1s ease-in-out infinite; }
+.topbar-estado.aguardando { color: var(--sk-state-waiting); }
+.topbar-estado.concluida { color: var(--sk-state-done); }
+.topbar-estado.falha { color: var(--sk-state-error); }
+@keyframes topbar-pulso { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+/* mobile: o estado continua visivel ao lado da marca (topbar-ctx e >=900px) */
+.topbar-estado-movel { display: none; }
+@media (max-width: 899px) {
+  .topbar-estado-movel { display: inline-flex; max-width: 34vw; }
+  .topbar-estado-movel span { overflow: hidden; text-overflow: ellipsis; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .topbar-estado.processando i { animation: none; }
+  .drawer, .scrim { transition: none; }
+}
+
+/* recolher/expandir: so faz sentido no rail fixo de desktop (>=1080px,
+   mesmo breakpoint de sistema.css); no mobile o drawer ja e o modo compacto */
+.dl-recolher { display: none; }
+@media (min-width: 1080px) {
+  .drawer-head > .icon-btn.dl-recolher { display: grid; }
+  /* margem acompanha a largura real: painel interno (historico/e-mail)
+     volta a 272px mesmo com a preferencia compacta ligada */
+  .app:has(.drawer.compacta) { margin-left: var(--sk-rail-compact); }
+  .app.sidebar-compacta .drawer { width: var(--sk-rail-compact); }
+  .drawer.compacta .brand > span,
+  .drawer.compacta .brand::after,
+  .drawer.compacta .dl-busca-wrap,
+  .drawer.compacta .dl-grupo-btn,
+  .drawer.compacta .di-text,
+  .drawer.compacta .di-title,
+  .drawer.compacta .dl-cta span,
+  .drawer.compacta .dl-cta kbd,
+  .drawer.compacta .account-line { display: none; }
+  .drawer.compacta .drawer-head { justify-content: center; padding-inline: 8px; }
+  .drawer.compacta .brand-logo { display: none; }
+  .drawer.compacta .drawer-list { padding-inline: 10px; }
+  .drawer.compacta .drawer-item,
+  .drawer.compacta .dl-cta {
+    justify-content: center; padding-inline: 0; min-height: 40px; position: relative;
+  }
+  .drawer.compacta .drawer-foot { padding-inline: 10px; }
+  /* tooltip real do rotulo (data-rotulo = mesmo texto do aria-label) */
+  .drawer.compacta [data-rotulo]::after {
+    content: attr(data-rotulo);
+    position: absolute; left: calc(100% + 10px); top: 50%; translate: 0 -50%;
+    z-index: 80; padding: 5px 9px; border-radius: 7px; white-space: nowrap;
+    background: var(--sk-surface-3); color: var(--sk-fg);
+    border: 1px solid var(--sk-line-2); box-shadow: var(--sk-shadow-sm);
+    font-size: 12px; font-weight: 550; pointer-events: none;
+    opacity: 0; transition: opacity var(--sk-fast);
+  }
+  .drawer.compacta [data-rotulo]:hover::after,
+  .drawer.compacta [data-rotulo]:focus-visible::after { opacity: 1; }
+}
+
+/* ============================================================================
+   Frente (g) mobile/a11y — acréscimo seguro (append em layout.css, última
+   camada da cascata). Só amplia alvos de toque em pointer:coarse, evita o
+   zoom automático do iOS em campo <16px, restaura safe-area do topo que
+   refino.css sobrescreveu e usa a largura do tablet nos hero-cards.
+   Não muda layout em pointer:fine/desktop. NÃO provado em aparelho real.
+   ========================================================================== */
+
+/* safe-area: refino.css (.topbar.m-top{height/padding}) venceu a regra de
+   design-ui.css com env(safe-area-inset-top); aqui ela volta. */
+.topbar.m-top {
+  height: calc(54px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+}
+@media (min-width: 900px) {
+  .topbar.m-top { height: calc(62px + env(safe-area-inset-top, 0px)); }
+}
+.m-sheet { top: calc(58px + env(safe-area-inset-top, 0px)); }
+.drawer { padding-left: env(safe-area-inset-left, 0px); }
+.drawer-head {
+  height: calc(56px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* tablet (720–899px): hero-cards em 2 colunas em vez de 1 (refino.css
+   forçava 1fr até 899px, desperdiçando 768px). */
+@media (min-width: 720px) and (max-width: 899px) {
+  .hero-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* desktop: coluna é 760px (layout.css), auto-fit minmax(248px) só cabia
+   2 cards e deixava órfão; 3 colunas explícitas cabem (~247px cada). */
+@media (min-width: 900px) {
+  .hero-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (pointer: coarse) {
+  /* iOS Safari dá zoom ao focar campo com font-size < 16px: o input
+     padrão do composer estava em 15px (o textarea já era 16px). */
+  .m-campo input, .m-campo textarea,
+  .dl-busca, .hist-busca input { font-size: 16px; }
+
+  /* alvos de toque >= 44px nos controles primários do chat/drawer.
+     layout.css já fazia isso só dentro de <main> (páginas internas) e
+     deixava composer/menu/topbar de fora de propósito. */
+  .topbar.m-top { grid-template-columns: 44px minmax(0, 1fr) auto; }
+  .m-top .icon-btn, .m-barra .icon-btn,
+  .m-barra .dock-plus, .m-barra .dock-send,
+  .drawer-head .icon-btn { width: 44px; height: 44px; }
+  .m-barra .dock-send.cancelar { width: auto; min-width: 76px; height: 44px; }
+  .m-tool, .m-barra .motor, .dl-cta { min-height: 44px; }
+  .drawer-item { min-height: 44px; }
+  .m-sheet-item { min-height: 44px; }
+  .m-sheet-x { min-width: 44px; min-height: 44px; }
+  .bubble-actions button, .bubble-actions a,
+  .st-ctrl, .st-controles button { min-height: 40px; }
+  .barra-agente button { min-height: 40px; padding-block: 8px; }
+}

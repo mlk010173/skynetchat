@@ -21,6 +21,7 @@ export default function Login() {
   const [erro, setErro] = useState("");
   const [aviso, setAviso] = useState("");
   const [naoConfirmado, setNaoConfirmado] = useState(false);
+  const [codigoNovo, setCodigoNovo] = useState(""); // rotação pós-recuperação
 
   const digits = codigo.replace(/\D/g, "");
   const confirmado = new URLSearchParams(local.search).get("confirmado") === "1";
@@ -45,7 +46,11 @@ export default function Login() {
     setBusy(true); setErro(""); setAviso("");
     const data = await codeAuth("login", { code: digits });
     setBusy(false);
-    if (data.ok && data.session) navigate(destino, { replace: true });
+    if (data.ok && data.session && data.newCode) {
+      // Entrou com código de recuperação: ele morreu e este é o novo.
+      // Não navega sozinho — a pessoa precisa guardar antes de seguir.
+      setCodigoNovo(data.newCode);
+    } else if (data.ok && data.session) navigate(destino, { replace: true });
     else setErro(data.error || "Não foi possível entrar. Verifique o código.");
   }
 
@@ -102,6 +107,15 @@ export default function Login() {
             {busy ? "VERIFICANDO…" : "ENTRAR COM CÓDIGO"}
           </button>
           <p className="hint">O código é o mesmo usado antes. Nada mudou para quem já tem conta.</p>
+          {codigoNovo && (
+            <div className="code-box" role="alert">
+              <b>Seu código de recuperação deixou de valer.</b>
+              <small>Você entrou com ele, então um código novo foi gerado. Guarde agora — é este que entra da próxima vez:</small>
+              <b className="code-digits">{codigoNovo}</b>
+              <button type="button" onClick={() => navigator.clipboard?.writeText(codigoNovo)}>⧉ Copiar código novo</button>
+              <button type="button" onClick={() => navigate(destino, { replace: true })}>GUARDEI, ENTRAR</button>
+            </div>
+          )}
         </div>
       )}
 

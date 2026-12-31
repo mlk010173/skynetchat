@@ -49,7 +49,7 @@ function IconeItem({ item }) {
 }
 
 export function formatarHora(timestamp) {
-  if (timestamp == null) return null;
+  if (timestamp == null || !Number.isFinite(new Date(timestamp).getTime())) return null;
   return new Date(timestamp).toLocaleTimeString("pt-BR", {
     hour: "2-digit", minute: "2-digit", second: "2-digit",
   });
@@ -100,8 +100,16 @@ export function DynamicStatusText({ estado = null, status = null, compacto = fal
   if (!atual) return null;
   const esperando = atual.status === "waiting" || atual.status === "retrying" ||
     atual.status === "pending";
+  const conhecido = ROTULOS_STATUS[atual.status] ? atual.status : "pending";
+  const hora = formatarHora(atual.inicio);
   return (
-    <div className="aa-status" role="status" aria-live="polite">
+    <div className={`aa-status aa-${conhecido}`} role="status" aria-live="polite">
+      {/* ícone da operação real (icone/categoria do evento), animado
+          enquanto ativo; status montado à mão sem icone/categoria cai
+          no ícone genérico, nunca numa operação inventada */}
+      <span className="aa-status-icone" aria-hidden="true">
+        <IconeItem item={{ status: atual.status, icone: atual.icone, categoria: atual.categoria }} />
+      </span>
       {atual.ativo
         ? <ThinkingIndicator ativo esperando={esperando} decorativo />
         : <StatusBadge status={atual.status} />}
@@ -118,6 +126,9 @@ export function DynamicStatusText({ estado = null, status = null, compacto = fal
           ? <span className="aa-status-mensagem">{atual.mensagem}</span>
           : null}
       </span>
+      {hora
+        ? <time className="aa-status-hora" dateTime={new Date(atual.inicio).toISOString()}>{hora}</time>
+        : null}
       {atual.ativo ? <StatusBadge status={atual.status} /> : null}
     </div>
   );

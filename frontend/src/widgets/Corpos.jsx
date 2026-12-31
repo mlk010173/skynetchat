@@ -119,10 +119,17 @@ export function ClimaBody({ config, tick }) {
   const cidade = config?.cidade || "São Paulo";
   const [dados, setDados] = useState(null);
   const [erro, setErro] = useState("");
+  const [tentando, setTentando] = useState(false);
   const carregar = useCallback(async () => {
     setErro("");
-    // 1) open-meteo: dado aberto, com horas para o gráfico
-    const aberto = await climaAberto(cidade).catch(() => null);
+    setTentando(true);
+    try {
+    // 1) open-meteo: dado aberto, com horas para o gráfico (1 repeticao em falha)
+    let aberto = await climaAberto(cidade).catch(() => null);
+    if (!aberto) {
+      await new Promise((r) => setTimeout(r, 400));
+      aberto = await climaAberto(cidade).catch(() => null);
+    }
     if (aberto) { setDados(aberto); return; }
     // 2) plano B: a ponte do agente (sem horas, só o resumo)
     const r = await api("agent", { method: "POST", body: { tool: "clima", payload: { cidade } } }).catch(() => null);
@@ -138,10 +145,16 @@ export function ClimaBody({ config, tick }) {
       });
       return;
     }
-    setErro(b?.error || "não consegui consultar o clima agora");
+    setErro(b?.error || "não consegui consultar o clima agora: Open-Meteo (2 tentativas) e a ponte do agente não responderam.");
+    } finally { setTentando(false); }
   }, [cidade]);
   useEffect(() => { carregar(); }, [carregar, tick]);
-  if (erro) return <p className="wg-erro">{erro}</p>;
+  if (erro) return (
+    <div className="wg-erro" role="alert">
+      <p>{erro}</p>
+      <button type="button" className="wx-btn" disabled={tentando} onClick={carregar}>{tentando ? "Tentando de novo…" : "Tentar de novo"}</button>
+    </div>
+  );
   if (!dados) return <Skeleton linhas={3} />;
   return (
     <>

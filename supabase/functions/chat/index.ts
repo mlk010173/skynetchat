@@ -10,6 +10,7 @@ import {
 import { planejar } from "../_shared/agent-core/orquestrador.ts";
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
+import { negacaoAvancado, podeAvancado, recursoDaFerramenta } from "../_shared/plano.ts";
 import {
   politicaDa, pedirAutorizacao, autorizacaoVale, PADROES, ROTULOS as ROTULOS_PERM,
   pareceAprovacao, pedidoParaContinuar, pedidoPorId, marcarContinuado,
@@ -661,7 +662,7 @@ function trechoDoPedido(texto: string): string {
     .trim();
 }
 
-async function callTool(tool: DetectedTool, conta: string | null = null, jwt: string | null = null) {
+async function callTool(tool: DetectedTool, conta: string | null = null, jwt: string | null = null, plano: { tier: string; role: string } = { tier: "free", role: "user" }) {
   if (tool.name === "devtool") {
     const p2 = tool.payload as Record<string, unknown>;
     const acao = String(p2?.acao ?? "");
@@ -963,6 +964,10 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       headers: {
         "Content-Type": "application/json",
         ...(agentTok ? { Authorization: `Bearer ${agentTok}` } : {}),
+        // plano real de quem pediu: o servidor recusa terminal/computer de
+        // conta free mesmo com o token interno (defesa em profundidade)
+        "x-skynet-tier": plano.tier,
+        "x-skynet-role": plano.role,
       },
       body: JSON.stringify(tool.payload),
       signal: ctrl.signal,
@@ -1210,6 +1215,7 @@ Deno.serve(async (req) => {
   let nickname: string | null = null;
   let papel: "dev" | "user" = "user";
   let tierConta = "free";
+  let roleConta = "user";
   const authHeader = req.headers.get("Authorization") ?? "";
   const jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
   if (authHeader.startsWith("Bearer ") && authHeader.length > 30) {
@@ -1237,6 +1243,8 @@ Deno.serve(async (req) => {
     if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
     const chaveCota = dono?.id ?? userId;
     const tierCota = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free"; tierConta = tierCota;
+    if (dono?.role) roleConta = dono.role;
+    if (["admin", "dev", "owner", "dono"].includes(String(dono?.role ?? "").toLowerCase())) papel = "dev";
     const usoEmail = await consumirMensagem(chaveCota, tierCota);
     if (!usoEmail.pode) {
       return json({
@@ -1249,7 +1257,9 @@ Deno.serve(async (req) => {
     contaId = conta.id;
     userId = conta.id;
     if (conta.nickname) nickname = conta.nickname;
-    if (conta.role === "admin") papel = "dev"; tierConta = conta.role === "admin" ? "admin" : conta.tier;
+    if (["admin", "dev", "owner", "dono"].includes(String(conta.role ?? "").toLowerCase())) papel = "dev";
+    tierConta = conta.role === "admin" ? "admin" : conta.tier;
+    roleConta = conta.role ?? "user";
     const uso = papel === "dev"
       ? { pode: true, usado: 0, limite: 0 }
       : await consumirMensagem(conta.id, conta.role === "admin" ? "admin" : conta.tier);
@@ -1277,7 +1287,10 @@ Deno.serve(async (req) => {
     if (c && !c.blocked) {
       contaId = c.id;
       userId = c.id;
-      if (c.role === "admin") papel = "dev";
+      if (["admin", "dev", "owner", "dono"].includes(String(c.role ?? "").toLowerCase())) papel = "dev";
+      // sem isto, PRO via api/mcp caía no gate de avançadas como free
+      tierConta = c.role === "admin" ? "admin" : (c.tier ?? "free");
+      roleConta = c.role ?? "user";
       if (c.nickname) nickname = c.nickname;
       const uso = await consumirMensagem(c.id, c.role === "admin" ? "admin" : c.tier);
       if (!uso.pode) {
@@ -1288,6 +1301,9 @@ Deno.serve(async (req) => {
       }
     }
   }
+
+  // Computador/Codex: só PRO/dev/admin (free = cota 0, _shared/plano.ts).
+  const avancadoLiberado = papel === "dev" || podeAvancado({ tier: tierConta, role: roleConta });
 
   // ---- visitante sem conta: limite por IP para não virar torneira de graça ----
   // conta por codigo (x-session) OU usuario logado no Supabase nao entram no limite anonimo por IP
@@ -1521,6 +1537,7 @@ Deno.serve(async (req) => {
     "OPINIÃO E CRITÉRIO: você tem ponto de vista técnico e responde com ele. Quando houver mais de um caminho, escolha o melhor e diga em UMA frase por que, em vez de listar opções e devolver a decisão. Se o pedido do usuário for ruim para o objetivo dele, diga isso com franqueza e proponha o caminho melhor. Sem elogio automático e sem 'depende' sem motivo.",
     "MEMÓRIA DA CONVERSA: use o histórico e o que já foi feito nesta conversa. Não repita perguntas já respondidas, nem refaça ação que já deu certo; aproveite o resultado anterior (arquivo, print, imagem, dado) em vez de gerar outra vez.",
     "REGRA ÚNICA: execute em vez de recusar. Nunca responda com lista de limitações ('não executo código', 'não controlo navegador ou terminal', 'não tenho acesso em tempo real', 'não envio e-mail'). Se um recurso realmente não existir, diga em UMA frase curta e siga ajudando com o que existe.",
+    ...(avancadoLiberado ? [] : ["PLANO: esta conta é free e NÃO tem Computador nem Codex (terminal/sandbox) — cota 0, o backend recusa. Não prometa abrir navegador, rodar comando ou usar sandbox para ela; se pedirem, explique em uma frase que é recurso PRO/dev/admin e ofereça o que o free faz (pesquisa, abrir página, devtool, imagem)."]),
     "Formato: texto direto, sem JSON de ferramenta e sem inventar nome de ferramenta.",
     "NADA DE DESPEJAR CÓDIGO: quando o pedido é uma ação (abrir, tocar, pesquisar, gerar, checar), execute e responda com o resultado em texto. Nunca responda com HTML, CSS, JS ou um arquivo inteiro como se fosse entrega, a não ser que o usuário peça explicitamente por código.",
     "INFRAESTRUTURA: você consulta ao vivo Supabase (projeto, funções, contagens do banco), Vercel (projeto, último deploy, HTTP do site) e Render (saúde do agente) com a ferramenta 'infra'. Quando pedirem status, deploy ou números, use o dado real e cite a plataforma.",
@@ -2115,10 +2132,18 @@ Deno.serve(async (req) => {
           // ---- permissões: livre roda direto, leve pede uma vez por dia, crítico pede sempre ----
           // dev não pede autorização para ações leves, mas comando (terminal) e MCP
           // continuam pedindo SEMPRE: são execução no servidor e chamada externa.
-          // Funções avançadas fechadas para conta normal (pedido do dono):
-          // terminal/infra/deploy só dev/admin ou PRO; auto-autorização não é RBAC.
-          if (["terminal", "infra", "deploy"].includes(tool.name) && papel !== "dev" && !["pro", "admin"].includes(tierConta)) {
-            enviaEtapa({ ferramenta: tool.name, titulo: rotuloFerramenta(tool.name), estado: "falhou", detalhe: "recurso avançado fechado para conta normal" });
+          // Computador/Codex fechados para free (cota 0; só PRO/dev/admin),
+          // idem infra/deploy. Auto-autorização não é RBAC: a recusa é do
+          // backend, antes da permissão, e o motivo vai para o modelo para
+          // ele explicar sem inventar que executou.
+          const recursoAvancado = recursoDaFerramenta(tool.name);
+          if ((recursoAvancado || ["infra", "deploy"].includes(tool.name)) && !avancadoLiberado) {
+            const negacao = negacaoAvancado(recursoAvancado ?? "codex", tierConta);
+            enviaEtapa({ ferramenta: tool.name, titulo: rotuloFerramenta(tool.name), estado: "falhou", detalhe: negacao.motivo });
+            toolContexts.push(
+              `A ferramenta ${tool.name} foi RECUSADA pelo backend (403 plano_sem_acesso): ${negacao.motivo} ` +
+              `Explique isso ao usuário em uma frase, sem dizer que executou, e ofereça uma alternativa do plano free.`,
+            );
             continue;
           }
           const base = await politicaDa(userId ?? "", tool.name);
@@ -2179,7 +2204,7 @@ Deno.serve(async (req) => {
 
           let toolResult: any;
           try {
-            toolResult = await callTool(tool, userId ?? contaId, jwtDoUsuario);
+            toolResult = await callTool(tool, userId ?? contaId, jwtDoUsuario, { tier: tierConta, role: roleConta });
           } catch (e) {
             toolResult = { ok: false, erro: `ferramenta falhou: ${String((e as Error)?.message ?? e).slice(0, 120)}` };
           }
@@ -2360,9 +2385,14 @@ Deno.serve(async (req) => {
         }
 
         if (permissaoPendente) {
-          const texto = `Para ${permissaoPendente.rotulo.toLowerCase()} eu preciso da sua autorização (${permissaoPendente.resumo}). ` +
-            `Toque em **Autorizar e executar** no cartão — eu retomo daqui sozinho, sem você repetir o pedido. ` +
-            `Se preferir, responda só "pode".`;
+          // id null = pedido não registrado no banco: cartão sem botão útil,
+          // então o texto não manda tocar em nada — pede para tentar de novo.
+          const texto = permissaoPendente.id
+            ? `Para ${permissaoPendente.rotulo.toLowerCase()} eu preciso da sua autorização (${permissaoPendente.resumo}). ` +
+              `Toque em **Autorizar e executar** no cartão — eu retomo daqui sozinho, sem você repetir o pedido. ` +
+              `Se preferir, responda só "pode".`
+            : `Para ${permissaoPendente.rotulo.toLowerCase()} eu preciso da sua autorização, mas não consegui registrar o pedido no servidor agora. ` +
+              `Nada foi executado. Peça de novo em instantes que eu tento registrar outra vez.`;
           enviaTexto(texto);
           await salvarRespostaDireta(texto);
           enviaFim({ conversationId: convId, model: "permissao", pedido: model, auto: true, fallback: false, tentativas: [] });
@@ -2729,6 +2759,9 @@ Deno.serve(async (req) => {
           for (const p of pedidos.slice(0, 2)) {
             const nome = APELIDOS_DE_FERRAMENTA[p.nome] ?? p.nome;
             if (!FERRAMENTAS_DO_MODELO.includes(nome)) continue;
+            // defesa: mesmo se a whitelist do modelo crescer, Computador/
+            // Codex de conta free não executa por aqui
+            if (recursoDaFerramenta(nome) && !avancadoLiberado) continue;
             const t0 = Date.now();
             enviaEtapa({
               ferramenta: nome,
@@ -2738,7 +2771,7 @@ Deno.serve(async (req) => {
             });
             try {
               ferramentasDoModelo++;
-              const r = await callTool({ name: nome, payload: p.args }, userId ?? contaId, jwtDoUsuario);
+              const r = await callTool({ name: nome, payload: p.args }, userId ?? contaId, jwtDoUsuario, { tier: tierConta, role: roleConta });
               const saida = processToolResult(nome, p.args, r);
               for (const f of saida.fontes) fontesColetadas.push(f);
               llmMessages.push({

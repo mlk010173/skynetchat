@@ -34,6 +34,19 @@
   --sk-ok: #3dd68c;
   --sk-warn: #f2b03d;
   --sk-info: #6ba6ff;
+  /* estados do agente (missao 1/3): vermelho identidade/falha, laranja
+     processamento, verde concluido, azul informacao, cinza inativo */
+  --sk-process: #ff8a3d;
+  --sk-process-soft: rgba(255, 138, 61, 0.14);
+  --sk-process-line: rgba(255, 138, 61, 0.42);
+  --sk-state-idle: var(--sk-fg-3);
+  --sk-state-ready: var(--sk-fg-2);
+  --sk-state-processing: var(--sk-process);
+  --sk-state-waiting: var(--sk-warn);
+  --sk-state-done: var(--sk-ok);
+  --sk-state-error: var(--sk-acc);
+  --sk-state-info: var(--sk-info);
+  --sk-rail-compact: 72px;
 
   /* tipografia */
   --sk-font: var(--sans);
@@ -106,6 +119,9 @@
   --sk-ok: #128a5b;
   --sk-warn: #a06b00;
   --sk-info: #1f66d0;
+  --sk-process: #b45309;
+  --sk-process-soft: rgba(180, 83, 9, 0.1);
+  --sk-process-line: rgba(180, 83, 9, 0.38);
   --sk-shadow: 0 1px 2px rgba(16, 18, 20, 0.06), 0 16px 36px rgba(16, 18, 20, 0.08);
   --sk-shadow-sm: 0 1px 2px rgba(16, 18, 20, 0.06), 0 4px 14px rgba(16, 18, 20, 0.06);
   --sk-grid-line: rgba(16, 18, 20, 0.035);
@@ -553,7 +569,7 @@ kbd, .sk-kbd {
   .scrim { display: none; }
   .drawer-head { padding: 16px 12px 10px 16px; }
   .drawer-head > .icon-btn { display: none; }
-  .topbar > .icon-btn[aria-label="Abrir menu"] { display: none; }
+  .topbar > .icon-btn[aria-label="Histórico e menu"] { display: none; }
   .topbar { justify-content: space-between; }
 }
 @media (min-width: 1180px) {

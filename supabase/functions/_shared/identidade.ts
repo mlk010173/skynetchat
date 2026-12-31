@@ -11,6 +11,7 @@
 // função chamadora responde 401. A chave anon NÃO autentica ninguém aqui:
 // auth.getUser a recusa, como deve ser.
 import { contaDaSessao, contaPorAuthUserId, svc } from "./sessao.ts";
+import { podeAvancado } from "./plano.ts";
 
 export type Identidade = {
   /** Id estável para chavear dados do dono (conta, ou uid do Auth). */
@@ -25,6 +26,8 @@ export type Identidade = {
   admin: boolean;
   /** PRO de verdade: tier pro/admin ou role admin. */
   pro: boolean;
+  /** Computador/Codex liberados: PRO/admin ou role dev/admin/owner/dono. */
+  avancado: boolean;
   interno: boolean;
 };
 
@@ -51,6 +54,7 @@ const montar = (p: Partial<Identidade> & { id: string }): Identidade => {
     role,
     admin,
     pro: admin || tier === "pro",
+    avancado: podeAvancado({ tier, role, admin }),
   };
 };
 
@@ -162,4 +166,12 @@ export function segredoConfere(recebido: string, esperado: string): boolean {
     dif |= recebido.charCodeAt(i) ^ esperado.charCodeAt(i);
   }
   return dif === 0;
+}
+
+/**
+ * Portão Computador/Codex: avancado (PRO/dev/admin) ou admin por e-mail
+ * verificado em ADMIN_EMAILS. Free/user/anon nunca passa.
+ */
+export function acessoAvancado(ident: Identidade): boolean {
+  return ident.avancado || ehAdmin(ident);
 }

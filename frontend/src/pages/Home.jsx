@@ -1,11 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import MediaPlayer from "../media.jsx";
 import { FavReal, Marca, marcaDe } from "../marcas.jsx";
-import ClimaCard from "../clima.jsx";
 import ClimaHome, { RestaurarClima, useClimaHome } from "../widgets/ClimaHome.jsx";
-import BannerCookies from "../components/BannerCookies.jsx";
-import { NavegadorAoVivo } from "../artefato.jsx";
 import { chaveStorage, criarWidget, carregarWidgets, daSpec, porPalavras, salvarWidgets } from "../widgets/registry.js";
 import { IconBell, IconBrain, IconChatPlus, IconChevron, IconCode, IconEdit, IconGlobe, IconImage, IconMenu, IconMic, IconMoon, IconPlus, IconSearch, IconSpark, IconStop, IconSun, IconTheme, IconTools, IconWave } from "../components/Icons.jsx";
 import Sidebar from "../components/Sidebar.jsx";
@@ -28,7 +24,7 @@ import { ajudaComandos, parseCommand } from "../commands.js";
 import { chatModels, labelFor } from "../models.js";
 import {
   MODOS_INTELIGENCIA, lerModoInteligencia, normalizarCatalogo,
-  payloadInteligencia, resumirModelosAvancado, salvarModoInteligencia,
+  payloadInteligencia, resumoFallback, resumirModelosAvancado, salvarModoInteligencia,
 } from "../inteligencia.js";
 import {
   cancelarPassos, ferramentasUsadas, mesclarFontes, modeloUsadoDe,
@@ -38,13 +34,11 @@ import * as voz from "../voz.js";
 import RichText from "../rich.jsx";
 import { Artefato, montarArtefato, resumoDoArtefato, separarArtefatos } from "../artefatos.jsx";
 import { lerConfig, assinarConfig } from "../agente-config.js";
-import Paleta from "../components/Paleta.jsx";
 import { Logotipo, Simbolo, aplicarFavicon } from "../components/Marca.jsx";
 import AcoesMensagem from "../components/AcoesMensagem.jsx";
 import AnexosSheet from "../components/AnexosSheet.jsx";
 import PreviaAnexos from "../components/PreviaAnexos.jsx";
 import IndicadorProcesso from "../components/IndicadorProcesso.jsx";
-import { Lightbox } from "../widgets/avancado.jsx";
 import Traco from "../components/Traco.jsx";
 import { ActivityTimeline, SourcesPanel, StreamingStatus, GenerationControls, ResponseStream } from "../components/Streaming.jsx";
 import { criarGerenciador, resumoSeguro as resumoDasAtividades } from "../eventos.js";
@@ -66,6 +60,18 @@ import {
   buscarMensagensConversa, criarControleGeracao, deveRestaurarConversa,
   guardarConversaAtiva, lerConversaAtiva,
 } from "../conversas.js";
+import { aplicarTransicao, destinoRetomada, estadoCartao, podeDecidir } from "../permissao-fluxo.js";
+import { criarCoalescedor } from "../coalescer.js";
+
+// Pesados e fora do caminho inicial: só baixam quando aparecem na tela
+// (banner de cookies, paleta Ctrl+K, player, clima, print ao vivo, zoom).
+// Antes iam todos no chunk inicial do chat (~453KB), mesmo sem uso.
+const BannerCookies = lazy(() => import("../components/BannerCookies.jsx"));
+const Paleta = lazy(() => import("../components/Paleta.jsx"));
+const MediaPlayer = lazy(() => import("../media.jsx"));
+const ClimaCard = lazy(() => import("../clima.jsx"));
+const NavegadorAoVivo = lazy(() => import("../artefato.jsx").then((m) => ({ default: m.NavegadorAoVivo })));
+const Lightbox = lazy(() => import("../widgets/avancado.jsx").then((m) => ({ default: m.Lightbox })));
 
 const actions = [
   { label: "Pesquisar na web agora", icon: IconGlobe, color: "#60a5fa", desc: "fontes primárias e notícias ao vivo" },
@@ -147,6 +153,15 @@ const tamanhoLegivel = (bytes = 0) => {
 export default function Home() {
   const [climaHome] = useClimaHome();
   const [open, setOpen] = useState(false);
+  const [sidebarCompacta, setSidebarCompacta] = useState(() => {
+    try { return localStorage.getItem("skynet-sidebar-compacta") === "1"; } catch { return false; }
+  });
+  const alternarSidebarCompacta = useCallback(() => {
+    setSidebarCompacta((v) => {
+      try { localStorage.setItem("skynet-sidebar-compacta", v ? "0" : "1"); } catch { /* sem storage */ }
+      return !v;
+    });
+  }, []);
   const [active, setActive] = useState("Novo chat");
   const [draft, setDraft] = useState("");
   const [prints, setPrints] = useState([]);
@@ -267,6 +282,26 @@ export default function Home() {
   const [imgBusy, setImgBusy] = useState(false);
   const [vidPrompt, setVidPrompt] = useState(null);
   const [vidBusy, setVidBusy] = useState(false);
+
+  // estado do cabecalho (missao 3): derivado apenas de sinais reais --
+  // permissao pendente, geracao em curso, erro/incompleto da ultima
+  // resposta, ou pronto. Nao inventa "pesquisando/analisando" sem evento.
+  const estadoCabecalho = (() => {
+    const ultima = [...messages].reverse().find((m) => m.role === "assistant");
+    if (ultima?.permissao && !ultima.permissao.resolvido) {
+      return { classe: "aguardando", rotulo: "aguardando autorização" };
+    }
+    if (busy || imgBusy || vidBusy) {
+      const rotulo = imgBusy ? "gerando imagem" : vidBusy ? "gerando vídeo" : "executando agora";
+      return { classe: "processando", rotulo };
+    }
+    if (ultima && (ultima.erroStream || ultima.incompleto)) {
+      return { classe: "falha", rotulo: "última tarefa não concluída" };
+    }
+    if (ultima) return { classe: "concluida", rotulo: "pronto" };
+    return { classe: "pronto", rotulo: "pronto para executar" };
+  })();
+
   const [traceAberto, setTraceAberto] = useState({});
   const [editIdx, setEditIdx] = useState(-1);
   const [editText, setEditText] = useState("");
@@ -279,6 +314,8 @@ export default function Home() {
   const geracaoRef = useRef(criarControleGeracao());
   const midiaAbortRef = useRef(null); // imagem/vídeo em curso (cancelável)
   const busyRef = useRef(false);
+  // retomada autorizada enquanto o stream ainda fechava: sai quando busy cair
+  const retomadaPendenteRef = useRef(null);
   const totalMensagensRef = useRef(0);
   const aberturaSeqRef = useRef(0); // ignora abertura antiga que chega tarde
   const tentouRestaurarRef = useRef(false);
@@ -518,6 +555,11 @@ export default function Home() {
       // nunca chamar o Render direto (ele exige AGENT_TOKEN); usa o backend, que tem fila de provedores
       let d = await api("imagem", { method: "POST", body: { prompt: imgPrompt.trim() }, signal: ctl.signal }).catch(() => null);
       if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
+      // bloqueado nas Permissões é decisão do dono: não tenta a ponte por trás
+      if (d?.codigo === "permissao_bloqueada") {
+        setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: "> " + (d.error || "Geração de imagem bloqueada nas suas Permissões."), imgBusy: false }; return copy; });
+        setImgPrompt(null); setImgBusy(false); return;
+      }
       if (!d || !d.ok) {
         const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: imgPrompt.trim() } }, signal: ctl.signal }).catch(() => null);
         if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
@@ -660,7 +702,7 @@ export default function Home() {
     if (event) event.preventDefault();
     const text = (typeof textoDireto === "string" ? textoDireto : draft).trim();
     const anexos = prints.slice();
-    if ((!text && !anexos.length) || busy) return;
+    if ((!text && !anexos.length) || busy) return false;
     setDraft("");
     setPrints([]);
     apagarRascunho();
@@ -857,6 +899,13 @@ export default function Home() {
         traco: aplicarEvento(tracoVazio(), { tipo: "abrir", chave: "fontes", detalhe: `${itens.length} fontes lidas` }),
       }]);
       if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = true; setBusy(true); }
+      const coalescedorFund = criarCoalescedor({ intervaloMs: 50, aoEntregar: (delta) => setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid2);
+        if (i < 0) return prev;
+        const copy = [...prev];
+        copy[i] = { ...copy[i], text: copy[i].text + delta };
+        return copy;
+      }) });
       await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: abortRef.current?.signal }, {
         // a resposta fundamentada é uma execução real: sem onAtividade os
         // eventos dela eram descartados e só apareciam (talvez) no replay
@@ -870,27 +919,21 @@ export default function Home() {
           copy[i] = { ...copy[i], atividadeEventos: proximo };
           return copy;
         }),
-        onDelta: (delta) => setMessages((prev) => {
-          const i = prev.findIndex((m) => m.mid === mid2);
-          if (i < 0) return prev;
-          const copy = [...prev];
-          copy[i] = { ...copy[i], text: copy[i].text + delta };
-          return copy;
-        }),
-        onDone: () => setMessages((prev) => {
+        onDelta: (delta) => coalescedorFund.empurrar(delta),
+        onDone: () => { coalescedorFund.flush(); setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
           const copy = [...prev];
           copy[i] = { ...copy[i], secs: Math.max(1, Math.round((Date.now() - copy[i].started) / 1000)) };
           return copy;
-        }),
-        onError: () => setMessages((prev) => {
+        }); },
+        onError: () => { coalescedorFund.flush(); setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
           const copy = [...prev];
           copy[i] = { ...copy[i], text: copy[i].text || "Não consegui responder com as fontes agora." };
           return copy;
-        }),
+        }); },
       }).catch(() => {});
       if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
     };
@@ -899,6 +942,24 @@ export default function Home() {
       abortRef.current?.abort();
       abortRef.current = new AbortController();
     }
+    // Deltas coalescidos (50ms): token a token re-renderizava a conversa
+    // inteira; agora a tela atualiza no máximo 20x/s e o flush nos fins
+    // (done/erro/incompleto/abort) entrega o resto sem perder texto.
+    const aplicarDelta = (delta) => {
+      textoResposta += delta;
+      setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid);
+        if (i < 0) return prev;
+        const copy = [...prev];
+        const last = copy[i];
+        let traco = last.traco || tracoVazio();
+        traco = aplicarEvento(traco, { tipo: "texto", chave: "gerando", texto: delta });
+        traco = codigoNoDelta(traco, delta);
+        copy[i] = { ...last, text: last.text + delta, traco };
+        return copy;
+      });
+    };
+    const coalescedor = criarCoalescedor({ intervaloMs: 50, aoEntregar: aplicarDelta });
     await streamChatAuto({ conversationId: convIdRef.current, content: conteudo, model: pref.model, modo: pref.modo, continuar: opcoes.continuar, signal: abortRef.current?.signal }, {
       onEvento: (ev) => {
         const g = gerenteRef.current;
@@ -947,7 +1008,7 @@ export default function Home() {
         };
         return copy;
       }),
-      onAbort: () => setMessages((prev) => {
+      onAbort: () => { coalescedor.flush(); setMessages((prev) => {
         const i = prev.findIndex((m) => m.mid === mid);
         if (i < 0) return prev;
         const copy = [...prev];
@@ -973,7 +1034,7 @@ export default function Home() {
           traco: encerrarTraco(copy[i].traco || tracoVazio(), "incompleto"),
         };
         return copy;
-      }),
+      }); },
       onTool: (bruto) => setMessages((prev) => {
         // o backend às vezes manda o passo dentro de { tool: {...} }
         const toolEv = bruto && typeof bruto.tool === "object" && bruto.tool !== null ? bruto.tool : bruto || {};
@@ -1139,19 +1200,9 @@ export default function Home() {
         };
         return copy;
       }),
-      onDelta: (delta) => setMessages((prev) => {
-        const i = prev.findIndex((m) => m.mid === mid);
-        if (i < 0) return prev;
-        const copy = [...prev];
-        const last = copy[i];
-        let traco = last.traco || tracoVazio();
-        traco = aplicarEvento(traco, { tipo: "texto", chave: "gerando", texto: delta });
-        traco = codigoNoDelta(traco, delta);
-        textoResposta += delta;
-        copy[i] = { ...last, text: last.text + delta, traco };
-        return copy;
-      }),
+      onDelta: (delta) => coalescedor.empurrar(delta),
       onDone: (info) => {
+        coalescedor.flush();
         if (info.conversationId) definirConvId(info.conversationId);
         stream1Ativo = false;
         setMessages((prev) => {
@@ -1209,6 +1260,7 @@ export default function Home() {
         void replayAtividade(convIdRef.current);
       },
       onIncompleto: (motivo) => {
+        coalescedor.flush();
         if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
         setMessages((prev) => {
           const copy = [...prev];
@@ -1239,6 +1291,7 @@ export default function Home() {
         void replayAtividade(convIdRef.current);
       },
       onError: async (message) => {
+        coalescedor.flush();
         const aviso = `> O servidor do chat não respondeu (${String(message || "erro").slice(0, 60)}). Montando a resposta aqui no navegador com as fontes reais…`;
         setMessages((prev) => {
           const copy = [...prev];
@@ -1307,7 +1360,17 @@ export default function Home() {
       },
     });
     if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
+    return true;
   }, [draft, busy, model, inteligencia, catalogo, say, prints, definirConvId]);
+
+  // Autorização dada no meio do stream: a retomada espera o busy cair e
+  // dispara sozinha (antes caía no guard do send e o clique parecia morto).
+  useEffect(() => {
+    if (busy || !retomadaPendenteRef.current) return;
+    const pedidoId = retomadaPendenteRef.current;
+    retomadaPendenteRef.current = null;
+    send(null, "continuar", { continuar: pedidoId });
+  }, [busy, send]);
 
   // Ditado: Whisper local (transformers.js) com o reconhecedor do navegador como reserva.
   const stopMic = useCallback(() => {
@@ -1611,9 +1674,15 @@ export default function Home() {
   }, [modelOpen, habilidades.length]);
 
   const enviarTexto = useCallback((texto) => {
+    // Ocupado: NÃO fecha a folha nem perde o texto em silêncio (antes o
+    // clique em "Enviar" fechava a folha e o send descartava sem avisar).
+    if (busyRef.current) {
+      say("Estou executando a tarefa anterior. Aguarde terminar ou toque em parar, depois envie.");
+      return false;
+    }
     setAcaoSheet(null);
     return send(null, texto);
-  }, [send]);
+  }, [send, say]);
 
   const pararGeracao = useCallback(() => {
     // cancela de verdade: aborta o stream do chat (o onAbort marca a
@@ -1634,26 +1703,72 @@ export default function Home() {
   }, [say]);
 
   const continuarGeracao = useCallback(() => {
+    if (busyRef.current) { say("Já estou executando. Aguarde ou toque em parar."); return; }
     say("Retomando de onde parou…");
     send(null, "Continue a resposta anterior exatamente de onde parou, sem repetir o que já foi dito.");
   }, [say, send]);
 
   const autorizarPermissao = useCallback(async (perm, autorizar) => {
-    if (!perm?.id) return;
-    const r = await api("permissoes?action=decidir", { method: "POST", body: { id: perm.id, autorizar } });
-    if (!r?.ok) { say(r?.error || "Não consegui registrar a decisão."); return; }
-    if (!autorizar) { say("Pedido negado."); return; }
-    // retomada: o agente continua exatamente do ponto onde parou, sem repetir o pedido
-    setMessages((prev) => prev.map((m) => (m.permissao?.id === perm.id ? { ...m, permissao: { ...m.permissao, resolvido: true } } : m)));
+    // Sem id o backend não registrou o pedido: avisar, nunca botão morto.
+    if (!perm?.id) {
+      say("Não consegui registrar esse pedido de autorização no servidor. Peça de novo no chat ou veja em Permissões.");
+      return;
+    }
+    if (!podeDecidir(perm)) return; // já decidindo/resolvido: duplo clique não repete
+    setMessages((prev) => aplicarTransicao(prev, perm.id, "decidindo"));
+    let r;
+    try {
+      r = await api("permissoes?action=decidir", { method: "POST", body: { id: perm.id, autorizar } });
+    } catch (e) {
+      // api() lança em falha de rede/timeout: sem este catch o clique sumia
+      const msg = "Sem conexão para registrar a decisão. Toque de novo para tentar.";
+      setMessages((prev) => aplicarTransicao(prev, perm.id, "erro", msg));
+      say(msg);
+      return;
+    }
+    if (!r?.ok) {
+      const msg = r?.error || r?.erro || "Não consegui registrar a decisão.";
+      setMessages((prev) => aplicarTransicao(prev, perm.id, "erro", msg));
+      say(msg);
+      return;
+    }
+    if (!autorizar) {
+      setMessages((prev) => aplicarTransicao(prev, perm.id, "negado"));
+      say("Pedido negado. Nada foi executado.");
+      return;
+    }
+    // retomada: o agente continua exatamente do ponto onde parou, sem repetir
+    // o pedido. Se o stream ainda está fechando (busy), enfileira: o efeito
+    // do busy dispara a retomada assim que liberar, sem novo clique.
+    setMessages((prev) => aplicarTransicao(prev, perm.id, "autorizado"));
+    if (destinoRetomada({ ocupado: busyRef.current }) === "enfileirar") {
+      retomadaPendenteRef.current = perm.id;
+      say("Autorizado. Retomo assim que a etapa atual fechar…");
+      return;
+    }
     say("Autorizado. Retomando de onde parei…");
-    send(null, "continuar", { continuar: perm.id });
+    const aceito = send(null, "continuar", { continuar: perm.id });
+    if (aceito === false) retomadaPendenteRef.current = perm.id;
   }, [say, send]);
 
   const [opcoesOpen, setOpcoesOpen] = useState(false);
 
+  // Resumo da barra: relê o armazenamento só quando a conversa muda de
+  // tamanho ou o busy vira — antes lia config+memória+arquivo (parse de
+  // localStorage) em TODO render, inclusive a cada delta do stream.
+  const barraAgente = useMemo(() => {
+    const cfg = lerConfig();
+    return {
+      resumo: resumoComportamento(cfg),
+      memoria: cfg.memoriaAtiva ? `${lerMemoria().length} memórias` : "memória off",
+      arquivo: lerArquivo().length,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages.length, busy]);
+
   return (
-    <div className="app">
-      <BannerCookies />
+    <div className={`app${sidebarCompacta ? " sidebar-compacta" : ""}`}>
+      <Suspense fallback={null}><BannerCookies /></Suspense>
       <Sidebar
         open={open} onClose={() => setOpen(false)} active={active} onSelect={pick}
         logged={logged} onLogout={async () => { await supabase.auth.signOut(); definirConvId(null); setMessages([]); setLogged(false); setActive("Novo chat"); say("Sessão encerrada."); }}
@@ -1676,10 +1791,12 @@ export default function Home() {
           say("Conversa excluída.");
         }}
         draftFill={(text) => { setDraft(text); setOpen(false); }}
+        compacta={sidebarCompacta}
+        onAlternarCompacta={alternarSidebarCompacta}
       />
 
       <header className="topbar m-top">
-        <button type="button" className="icon-btn" onClick={() => setOpen(true)} aria-label="Histórico e menu">
+        <button type="button" className="icon-btn" onClick={() => setOpen(true)} aria-label="Histórico e menu" aria-expanded={open} aria-controls="skynet-sidebar">
           <IconMenu />
         </button>
 
@@ -1687,11 +1804,17 @@ export default function Home() {
           <Simbolo tamanho={17} cor="var(--red)" />
           <Logotipo tamanho={17} />
           <span className="m-brand-tag">{modo === "4.5" ? "agente" : "rápido"}</span>
+          <span className={`topbar-estado topbar-estado-movel ${estadoCabecalho.classe}`} role="status">
+            <i aria-hidden="true" /><span>{estadoCabecalho.rotulo}</span>
+          </span>
         </div>
 
         <div className="topbar-ctx">
           <strong>{tituloSessao}</strong>
-          <small>{busy ? "executando agora" : messages.length ? `${messages.length} mensagens nesta sessão` : "pronto para executar"}</small>
+          <small className={`topbar-estado ${estadoCabecalho.classe}`} role="status">
+            <i aria-hidden="true" />
+            <span>{estadoCabecalho.rotulo}{messages.length ? ` · ${messages.length} mensagens nesta sessão` : ""}</span>
+          </small>
         </div>
 
         <div className="topbar-acoes">
@@ -1859,6 +1982,15 @@ export default function Home() {
                       {labelFor(message.modeloUsado)}
                     </span>
                   )}
+                  {message.role === "assistant" && (() => {
+                    const fb = resumoFallback({ modeloPedido: message.modeloPedido, modeloUsado: message.modeloUsado, tentativas: message.tentativasModelo });
+                    return fb ? (
+                      <span className="modelo-usado fallback" role="note"
+                        title={`fallback do roteador: ${fb.falharam.join(", ") || "tentativa anterior"} não respondeu; quem respondeu foi ${fb.usado}`}>
+                        fallback · {fb.total} tentativas
+                      </span>
+                    ) : null;
+                  })()}
                   {message.role === "assistant" && !message.modeloUsado && message.modeloPedido && !busy && message.secs && (
                     <span className="modelo-usado sem-dado" title="o servidor não informou qual modelo respondeu">
                       modelo não informado
@@ -1890,7 +2022,12 @@ export default function Home() {
                         }}
                       />
                     )}
-                    {message.role === "assistant" && !(message.atividades && message.atividades.length) && message.traco && message.traco.ordem.length > 0 && (
+                    {/* trilha única: com eventos estruturados o Manager é a
+                        trilha; o Traco (fases do streaming) duplicaria a
+                        mesma atividade. Fontes seguem no SourcesPanel. */}
+                    {message.role === "assistant" && !(message.atividades && message.atividades.length) &&
+                      !(message.atividadeEventos?.eventos?.length > 0) &&
+                      message.traco && message.traco.ordem.length > 0 && (
                       <Traco
                         traco={message.traco}
                         aoVivo={busy && index === messages.length - 1 && !message.traco.fim}
@@ -2019,26 +2156,39 @@ export default function Home() {
                         })}
                       </div>
                     )}
-                    {message.clima && <ClimaCard dados={message.clima} />}
-                    {message.permissao && (
-                      <div className="perm-card">
+                    {message.clima && <Suspense fallback={null}><ClimaCard dados={message.clima} /></Suspense>}
+                    {message.permissao && (() => {
+                      const estadoPerm = estadoCartao(message.permissao);
+                      return (
+                      <div className="perm-card" data-estado={estadoPerm}>
                         <div className="perm-card-topo">
-                          <strong>Autorização necessária</strong>
+                          <strong>{estadoPerm === "autorizado" ? "Autorizado" : estadoPerm === "negado" ? "Pedido negado" : "Autorização necessária"}</strong>
                           <span>{message.permissao.rotulo || message.permissao.ferramenta}</span>
                         </div>
                         <p>{message.permissao.resumo || "o SKYNET quer executar esta ação"}</p>
+                        {estadoPerm === "sem-id" && (
+                          <p className="perm-erro" role="alert">Não consegui registrar este pedido no servidor, então não há o que autorizar aqui. Peça de novo no chat.</p>
+                        )}
+                        {estadoPerm === "erro" && (
+                          <p className="perm-erro" role="alert">{message.permissao.erroDecisao}</p>
+                        )}
+                        {(estadoPerm === "pendente" || estadoPerm === "erro" || estadoPerm === "decidindo") && (
                         <div className="perm-card-acoes">
-                          <button type="button" className="perm-ok" onClick={() => autorizarPermissao(message.permissao, true)}>
-                            Autorizar e executar
+                          <button type="button" className="perm-ok" disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, true)}>
+                            {estadoPerm === "decidindo" ? "Registrando…" : "Autorizar e executar"}
                           </button>
-                          <button type="button" className="perm-no" onClick={() => autorizarPermissao(message.permissao, false)}>
+                          <button type="button" className="perm-no" disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, false)}>
                             Negar
                           </button>
                           <a className="perm-link" href="#/permissoes">Permissões</a>
                         </div>
+                        )}
+                        {estadoPerm === "autorizado" && <p className="perm-resolvido">Retomando a execução…</p>}
+                        {estadoPerm === "negado" && <p className="perm-resolvido">Nada foi executado.</p>}
                       </div>
-                    )}
-                    {message.print && <NavegadorAoVivo alvo={message.print.alvo} inicial={message.print.url} provedor={message.print.provedor} />}
+                      );
+                    })()}
+                    {message.print && <Suspense fallback={null}><NavegadorAoVivo alvo={message.print.alvo} inicial={message.print.url} provedor={message.print.provedor} /></Suspense>}
                     {message.devtool && (
                       <div className="dev-mini">
                         <div className="dev-mini-topo">
@@ -2112,14 +2262,14 @@ export default function Home() {
                       </div>
                     )}
                     {message.midia && message.midia.embed && (
-                      <MediaPlayer
+                      <Suspense fallback={null}><MediaPlayer
                         compacto
                         provedor={message.midia.provedor}
                         url={message.midia.url}
                         embed={message.midia.embed}
                         titulo={message.midia.titulo}
                         aviso={message.midia.aviso}
-                      />
+                      /></Suspense>
                     )}
                     {message.image && !message.text ? null : (
                       separarArtefatos(message.text || "").map((parte, pi) =>
@@ -2233,12 +2383,12 @@ export default function Home() {
 
       <div className="barra-agente">
         <button type="button" onClick={() => { window.location.hash = "#/ferramentas"; }}>
-          {resumoComportamento(lerConfig())}
+          {barraAgente.resumo}
         </button>
         <span className="barra-sep">·</span>
-        <span>{lerConfig().memoriaAtiva ? `${lerMemoria().length} memórias` : "memória off"}</span>
+        <span>{barraAgente.memoria}</span>
         <span className="barra-sep">·</span>
-        <span>{lerArquivo().length} no arquivo</span>
+        <span>{barraAgente.arquivo} no arquivo</span>
         <button
           type="button"
           className="barra-densidade"
@@ -2450,7 +2600,10 @@ export default function Home() {
                 <details className="pm-avancado">
                   <summary>Área avançada · modelos habilitados e uso</summary>
                   {avancado.estado === "carregando" && (
-                    <p className="pm-vazio" aria-live="polite">Consultando /models e /status…</p>
+                    <>
+                      <p className="pm-vazio" aria-live="polite">Consultando /models e /status…</p>
+                      <SkeletonLoader linhas={2} rotulo="Consultando modelos e uso…" />
+                    </>
                   )}
                   {avancado.estado === "erro" && (
                     <p className="pm-vazio" role="alert">
@@ -2590,7 +2743,7 @@ export default function Home() {
         </div>
       </form>
 
-      <Lightbox url={zoom?.url} alt={zoom?.alt} nome={zoom?.nome} onFechar={() => setZoom(null)} />
+      {zoom && <Suspense fallback={null}><Lightbox url={zoom?.url} alt={zoom?.alt} nome={zoom?.nome} onFechar={() => setZoom(null)} /></Suspense>}
 
       <AnexosSheet
         aberta={anexosOpen}
@@ -2599,12 +2752,12 @@ export default function Home() {
         say={say}
       />
 
-      <Paleta
+      {paleta && <Suspense fallback={null}><Paleta
         aberta={paleta}
         aoFechar={() => setPaleta(false)}
         aoEscolher={aoEscolherPaleta}
         conversa={messages.length}
-      />
+      /></Suspense>}
       <Toasts toasts={toasts} aoFechar={(id) => setToasts((t) => removerToast(t, id))} />
     </div>
   );

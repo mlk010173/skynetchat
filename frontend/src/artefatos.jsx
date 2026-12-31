@@ -1066,7 +1066,20 @@ export async function montarArtefato(pedido, opcoes = {}) {
 }
 
 /** Quebra o texto em partes de texto e blocos ```artefato``` prontos para render. */
+// Cache por texto: o Home chama isto para TODAS as mensagens a cada render
+// (inclusive cada delta do stream); texto igual devolve as mesmas partes.
+const cacheSeparar = new Map();
 export function separarArtefatos(texto) {
+  const chave = String(texto ?? "");
+  const guardado = cacheSeparar.get(chave);
+  if (guardado) return guardado;
+  const partes = separarArtefatosSemCache(chave);
+  if (cacheSeparar.size >= 200) cacheSeparar.clear();
+  cacheSeparar.set(chave, partes);
+  return partes;
+}
+
+function separarArtefatosSemCache(texto) {
   const partes = [];
   const re = /```(?:artefato|artifact)\s*\n([\s\S]*?)```/gi;
   let ultimo = 0;

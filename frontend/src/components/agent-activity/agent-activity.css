@@ -64,7 +64,7 @@
   min-width: 0;
   color: var(--aa-text);
 }
-.aa-status-texto { display: flex; flex-direction: column; min-width: 0; }
+.aa-status-texto { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .aa-status-titulo {
   font-weight: 600;
   white-space: nowrap;
@@ -72,6 +72,25 @@
   text-overflow: ellipsis;
   animation: aa-slide-in 0.25s ease both;
 }
+/* ícone da operação: círculo como o do feed, pulso só enquanto ativo */
+.aa-status-icone {
+  flex: none; width: 26px; height: 26px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--aa-border); color: var(--aa-inactive);
+}
+.aa-status.aa-running .aa-status-icone { color: var(--aa-processing); animation: aa-pulse 1.2s ease-in-out infinite; }
+.aa-status.aa-waiting .aa-status-icone, .aa-status.aa-retrying .aa-status-icone,
+.aa-status.aa-pending .aa-status-icone { color: var(--aa-waiting); }
+.aa-status.aa-completed .aa-status-icone { color: var(--aa-success); }
+.aa-status.aa-failed .aa-status-icone { color: var(--aa-error); }
+/* cor semântica no texto do status (tokens já ajustados p/ tema claro) */
+.aa-status.aa-running .aa-status-titulo { color: var(--aa-processing); }
+.aa-status.aa-waiting .aa-status-titulo, .aa-status.aa-retrying .aa-status-titulo,
+.aa-status.aa-pending .aa-status-titulo { color: var(--aa-waiting); }
+.aa-status.aa-completed .aa-status-titulo { color: var(--aa-success); }
+.aa-status.aa-failed .aa-status-titulo { color: var(--aa-error); }
+.aa-status.aa-cancelled .aa-status-titulo { color: var(--aa-inactive); }
+.aa-status-hora { color: var(--aa-muted); font-size: 0.75rem; white-space: nowrap; margin-left: auto; }
 .aa-status-mensagem {
   color: var(--aa-muted);
   font-size: 0.85em;
@@ -257,13 +276,16 @@
 @media (max-width: 640px) {
   .aa-manager { gap: 6px; }
   .aa-feed-lista { max-height: 240px; padding: 4px 10px 8px; }
-  .aa-item-hora { display: none; }
+  /* horário continua visível no mobile: quebra para a linha de baixo
+     em vez de sumir (missão §4: horário quando relevante) */
+  .aa-item-linha { flex-wrap: wrap; }
+  .aa-item-hora { margin-left: 0; }
   .aa-toasts { left: 12px; right: 12px; bottom: 12px; max-width: none; }
 }
 
 /* --- movimento reduzido: sem animação, estado continua legível --- */
 @media (prefers-reduced-motion: reduce) {
-  .aa-manager, .aa-status-titulo, .aa-feed-lista, .aa-item, .aa-toast,
+  .aa-manager, .aa-status-titulo, .aa-status-icone, .aa-feed-lista, .aa-item, .aa-toast,
   .aa-thinking i, .aa-spinner, .aa-badge.aa-running::before,
   .aa-skeleton-linha, .aa-progresso.aa-indeterminado .aa-progresso-barra {
     animation: none;

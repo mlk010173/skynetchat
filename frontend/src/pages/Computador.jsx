@@ -62,6 +62,9 @@ export default function Computador() {
   useEffect(() => {
     let vivo = true;
     api("computer").then((r) => {
+      // plano free: backend recusa com 403 plano_sem_acesso — mostrar o
+      // motivo já na abertura, sem prometer ligar o navegador
+      if (vivo && r?.codigo === "plano_sem_acesso") setErro(r.motivo || r.erro || "Computador não incluído no seu plano.");
       if (!vivo || !r?.ok || !r.sessao) return;
       setSessao(true);
       if (r.sessao.url) setUrl(r.sessao.url);

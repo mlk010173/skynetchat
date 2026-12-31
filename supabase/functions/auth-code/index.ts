@@ -6,6 +6,7 @@ import bcrypt from "npm:bcryptjs@2.4.3";
 import { ipDe } from "../_shared/limite.ts";
 import { turnstileValidar } from "../_shared/firebase.ts";
 import { senhaInterna } from "../_shared/senha-interna.ts";
+import { formatarCodigo12, rotacaoPendente } from "../_shared/recuperacao-adm.ts";
 
 const SUPA_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -43,6 +44,91 @@ async function aesEncrypt(plain: string): Promise<string> {
 function genCode(): string {
   const d = crypto.getRandomValues(new Uint32Array(12));
   return Array.from(d, (n) => String(n % 10)).join("");
+}
+
+// accounts.code_enc usa outro formato (v1:iv:ct, chave CODE_ENC_KEY —
+// ver functions/auth). Para rotacionar sincronizado é preciso cifrar
+// nos dois formatos; sem CODE_ENC_KEY a rotação é pulada (login segue).
+async function cifrarCodigoConta(codigo12: string): Promise<string | null> {
+  const raw = Deno.env.get("CODE_ENC_KEY") ?? "";
+  if (!raw) return null;
+  try {
+    const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt"]);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(codigo12));
+    const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));
+    return `v1:${b64(iv)}:${b64(new Uint8Array(ct))}`;
+  } catch {
+    return null;
+  }
+}
+
+async function gravarCodigoAuthCodes(userId: string, codigo12: string): Promise<boolean> {
+  const { data: alt, error } = await admin.from("auth_codes").update({
+    code_hash: bcrypt.hashSync(codigo12, 10),
+    code_lookup: await hmacHex(codigo12),
+    code_enc: await aesEncrypt(codigo12),
+  }).eq("user_id", userId).select("id");
+  return !error && !!alt?.length;
+}
+
+/**
+ * Rotação pós-uso da recuperação neste login: se accounts marca
+ * code_recovery_pending_at para este usuário, reivindica (claim
+ * atômico), gera código novo e sincroniza auth_codes + accounts.
+ * Retorna o código novo formatado ou null. Falha em qualquer passo
+ * restaura a pendência e retorna null — o login NUNCA quebra por isso
+ * e o código usado continua valendo até uma rotação dar certo.
+ */
+async function rotacionarSeRecuperacaoPendente(userId: string, codigoUsado: string): Promise<string | null> {
+  try {
+    const { data: conta } = await admin.from("accounts")
+      .select("id, code_recovery_pending_at").eq("auth_user_id", userId).maybeSingle();
+    if (!conta || !rotacaoPendente(conta.code_recovery_pending_at)) return null;
+    const { data: reivindicado, error: erroClaim } = await admin
+      .rpc("reivindicar_rotacao_recuperacao", { p_account_id: conta.id });
+    if (erroClaim || !reivindicado) return null;
+
+    const restaurar = async () => {
+      await admin.from("accounts")
+        .update({ code_recovery_pending_at: String(reivindicado) })
+        .eq("id", conta.id).is("code_recovery_pending_at", null)
+        .then(() => {}, () => {});
+    };
+
+    for (let tentativa = 0; tentativa < 3; tentativa++) {
+      const novo = genCode();
+      if (novo === codigoUsado) continue;
+      const encConta = await cifrarCodigoConta(novo);
+      if (!encConta) { await restaurar(); return null; }
+      if (!(await gravarCodigoAuthCodes(userId, novo))) continue;
+      const dadosConta: Record<string, unknown> = {
+        code_enc: encConta,
+        code_hint: novo.slice(-4),
+        code_recovery_pending_at: null,
+        updated_at: new Date().toISOString(),
+      };
+      let { data: alt, error } = await admin.from("accounts").update(dadosConta).eq("id", conta.id).select("id");
+      if (error && /code_recovery_pending_at/.test(error.message)) {
+        delete dadosConta.code_recovery_pending_at;
+        ({ data: alt, error } = await admin.from("accounts").update(dadosConta).eq("id", conta.id).select("id"));
+      }
+      if (!error && alt?.length) {
+        await admin.from("acc_sessions").update({ revoked: true }).eq("account_id", conta.id);
+        return formatarCodigo12(novo);
+      }
+      // accounts não trocou: volta auth_codes ao código usado.
+      await gravarCodigoAuthCodes(userId, codigoUsado).catch(() => false);
+      await restaurar();
+      return null;
+    }
+    await restaurar();
+    return null;
+  } catch (e) {
+    console.error("auth-code rotacao recuperacao", (e as Error).message);
+    return null;
+  }
 }
 
 async function mintSession(email: string) {
@@ -161,18 +247,16 @@ Deno.serve(async (req) => {
     return json(200, { ok: true, code: await aesDecrypt(row.code_enc) });
   }
 
+  // Desligado: gravava e-mail de recuperação SEM verificação. O caminho
+  // seguro é functions/auth?action=recovery-email (+ recovery-email-verify):
+  // o novo só troca/desverifica depois que o código de 8 dígitos confirma,
+  // e a confirmação sincroniza auth_codes.recovery_email.
   if (action === "set_recovery_email") {
-    const bearer = req.headers.get("authorization") ?? "";
-    const token = bearer.replace(/^Bearer\s+/i, "");
-    if (!token) return json(401, { ok: false, error: "sem sessao" });
-    const anon = createClient(SUPA_URL, Deno.env.get("SUPABASE_ANON_KEY") ?? "", { auth: { persistSession: false, autoRefreshToken: false } });
-    const { data: u, error: uerr } = await anon.auth.getUser(token);
-    if (uerr || !u?.user) return json(401, { ok: false, error: "sessao invalida" });
-    const email = typeof body.email === "string" && /.+@.+\..+/.test(body.email) ? body.email.trim() : null;
-    if (!email) return json(400, { ok: false, error: "email invalido" });
-    const { error: upderr } = await admin.from("auth_codes").update({ recovery_email: email }).eq("user_id", u.user.id);
-    if (upderr) return json(500, { ok: false, error: "falha ao salvar" });
-    return json(200, { ok: true, email });
+    return json(410, {
+      ok: false,
+      error: "use_verified_flow",
+      message: "Use a verificação por código de 8 dígitos na aba Conta para trocar o e-mail de recuperação.",
+    });
   }
 
   if (action === "login") {
@@ -184,11 +268,22 @@ Deno.serve(async (req) => {
     const code = String(body.code || "").replace(/\D/g, "");
     if (code.length !== 12) return json(400, { ok: false, error: "codigo invalido" });
     const lookup = await hmacHex(code);
-    const { data: row } = await admin.from("auth_codes").select("email, code_hash").eq("code_lookup", lookup).maybeSingle();
+    const { data: row } = await admin.from("auth_codes").select("user_id, email, code_hash").eq("code_lookup", lookup).maybeSingle();
     if (!row || !bcrypt.compareSync(code, row.code_hash)) return json(401, { ok: false, error: "codigo invalido" });
+    // Sessão primeiro: se a rotação abaixo falhar, o login já está de pé.
     const mint = await mintSession(row.email);
     if (mint.error) return json(500, { ok: false, error: mint.error });
-    return json(200, { ok: true, session: mint.session });
+    // Código vindo de recuperação por e-mail morre neste uso.
+    const novoCodigo = row.user_id
+      ? await rotacionarSeRecuperacaoPendente(String(row.user_id), code)
+      : null;
+    return json(200, {
+      ok: true,
+      session: mint.session,
+      ...(novoCodigo
+        ? { codeRotated: true, newCode: novoCodigo, aviso: "O código de recuperação deixou de valer. Guarde o código novo." }
+        : {}),
+    });
   }
 
   if (action === "recover") {

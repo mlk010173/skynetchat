@@ -4,7 +4,7 @@ import {
   modeloLeve,
   normalizarCatalogo,
   normalizarModo,
-  payloadInteligencia,
+  payloadInteligencia, resumoFallback,
   resumirModelosAvancado,
   salvarModoInteligencia,
 } from "./inteligencia.js";
@@ -115,5 +115,22 @@ describe("área avançada (/models + /status)", () => {
       null,
     );
     expect(resumo.linhas[0].disponivel).toBe(false);
+  });
+});
+
+describe("resumoFallback (fallback exibido, sem inventar)", () => {
+  it("sem modelo informado pelo servidor, não exibe nada", () => {
+    expect(resumoFallback({ modeloPedido: "auto", modeloUsado: null, tentativas: [] })).toBeNull();
+    expect(resumoFallback({ modeloPedido: "a/b", modeloUsado: "auto", tentativas: ["a/b!"] })).toBeNull();
+  });
+  it("auto/melhor virando id real não é fallback", () => {
+    expect(resumoFallback({ modeloPedido: "melhor", modeloUsado: "x/y", tentativas: ["x/y"] })).toBeNull();
+  });
+  it("tentativa que falhou vira fallback com total", () => {
+    expect(resumoFallback({ modeloPedido: "auto", modeloUsado: "x/y", tentativas: ["a/b!", "x/y"] }))
+      .toEqual({ usado: "x/y", falharam: ["a/b"], total: 2 });
+  });
+  it("pedido específico trocado pelo roteador é fallback mesmo sem lista", () => {
+    expect(resumoFallback({ modeloPedido: "a/b", modeloUsado: "x/y", tentativas: [] })?.usado).toBe("x/y");
   });
 });

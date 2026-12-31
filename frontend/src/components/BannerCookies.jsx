@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { precisaDecidir, salvarConsentimento, categoriasPadrao, aoMudarConsentimento } from "../consentimento.js";
 import PainelCookies from "./PainelCookies.jsx";
@@ -22,6 +22,30 @@ export default function BannerCookies() {
   const [painel, setPainel] = useState(false);
   const [saindo, setSaindo] = useState(false);
   const [focoVolta, setFocoVolta] = useState(null);
+  const bannerRef = useRef(null);
+
+  // Reserva real: enquanto o banner esta aberto, a altura MEDIDA dele vira
+  // padding inferior do .app (consentimento.css), entao composer e widget
+  // sobem em vez de ficarem cobertos pelo banner fixo.
+  useEffect(() => {
+    const el = bannerRef.current;
+    if (!visivel || !el) return undefined;
+    const raiz = document.documentElement;
+    const medir = () => {
+      raiz.style.setProperty("--ck-banner-altura", `${Math.ceil(el.getBoundingClientRect().height)}px`);
+      raiz.classList.add("ck-banner-aberto");
+    };
+    medir();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(medir) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", medir);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", medir);
+      raiz.classList.remove("ck-banner-aberto");
+      raiz.style.removeProperty("--ck-banner-altura");
+    };
+  }, [visivel]);
 
   const fechar = useCallback((comAnimacao = true) => {
     if (comAnimacao) setSaindo(true);
@@ -85,7 +109,7 @@ export default function BannerCookies() {
   return (
     <>
       {visivel && !saindo && (
-        <div className="ck-banner" role="region" aria-label="Aviso de cookies">
+        <div className="ck-banner" role="region" aria-label="Aviso de cookies" ref={bannerRef}>
           <div
             className="ck-banner-caixa"
             role="dialog"

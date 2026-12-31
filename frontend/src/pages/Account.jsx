@@ -11,10 +11,30 @@ export default function Account() {
   const [erro, setErro] = useState("");
   const [busy, setBusy] = useState(false);
   const [proMsg, setProMsg] = useState("");
+  const [plano, setPlano] = useState(null); // {tier, role} vindos do backend
+  const [planoErro, setPlanoErro] = useState("");
   const [params] = useSearchParams();
   const navigate = useNavigate();
 
   useEffect(() => { const t=params.get("tab"); if (["conta","seguranca","api","assinatura"].includes(t)) setTab(t); }, [params]);
+
+  useEffect(() => {
+    if (tab !== "assinatura") return undefined;
+    let vivo = true;
+    (async () => {
+      const s = await getSession();
+      if (!s?.access_token) { if (vivo) setPlanoErro("Entre na sua conta para ver o plano atual."); return; }
+      const d = await contaAuth("session", {}, s.access_token);
+      if (!vivo) return;
+      if (d?.ok && d.user) {
+        setPlano({ tier: String(d.user.tier ?? "free"), role: String(d.user.role ?? "user") });
+        setPlanoErro("");
+      } else {
+        setPlanoErro(d?.error || "Não consegui confirmar seu plano agora.");
+      }
+    })();
+    return () => { vivo = false; };
+  }, [tab]);
   const [guest, setGuest] = useState(false);
   const [nick, setNick] = useState("");
   const [nickBusy, setNickBusy] = useState(false);
@@ -23,7 +43,11 @@ export default function Account() {
   const [codeBusy, setCodeBusy] = useState(false);
 
   // --- e-mail de recuperacao com verificacao por codigo de 8 digitos ---
+  // Troca segura: `emailAtual`/`verificado` só mudam após confirmar o
+  // código; o e-mail novo fica em `pendenteEmail` até lá.
   const [email, setEmail] = useState("");
+  const [emailAtual, setEmailAtual] = useState("");
+  const [pendenteEmail, setPendenteEmail] = useState("");
   const [verificado, setVerificado] = useState(null); // null = desconhecido
   const [codigoEnviado, setCodigoEnviado] = useState(false);
   const [code8, setCode8] = useState("");
@@ -57,8 +81,14 @@ export default function Account() {
       if (!s?.access_token) return;
       const d = await contaAuth("session", {}, s.access_token);
       if (!vivo || !d?.ok || !d.user) return;
-      setEmail(String(d.user.recoveryEmail ?? ""));
+      setEmailAtual(String(d.user.recoveryEmail ?? ""));
+      setEmail(String(d.user.pendingRecoveryEmail ?? d.user.recoveryEmail ?? ""));
+      if (d.user.pendingRecoveryEmail) {
+        setPendenteEmail(String(d.user.pendingRecoveryEmail));
+        setCodigoEnviado(true);
+      }
       if (typeof d.user.recoveryEmailVerified === "boolean") setVerificado(d.user.recoveryEmailVerified);
+      setPlano({ tier: String(d.user.tier ?? "free"), role: String(d.user.role ?? "user") });
     })();
     return () => { vivo = false; };
   }, [user]);
@@ -93,10 +123,19 @@ export default function Account() {
     const s = await getSession();
     const d = await contaAuth("recovery-email", { email: email.trim().toLowerCase() }, s?.access_token ?? null);
     setBusy(false);
-    if (d?.ok) {
-      setVerificado(false);
+    if (d?.ok && d.alreadyVerified) {
+      setEmailAtual(d.currentEmail || email.trim().toLowerCase());
+      setVerificado(true);
+      setPendenteEmail("");
+      setCodigoEnviado(false);
+      setSaved(d.aviso || "Este e-mail já está verificado.");
+    } else if (d?.ok) {
+      // NÃO desverifica o atual: ele continua valendo até a confirmação.
+      setPendenteEmail(d.pendingEmail || email.trim().toLowerCase());
+      if (typeof d.currentVerified === "boolean") setVerificado(d.currentVerified);
+      if (d.currentEmail !== undefined) setEmailAtual(d.currentEmail || "");
       setCodigoEnviado(true);
-      setSaved(d.aviso || "Codigo enviado. Verifique sua caixa de entrada.");
+      setSaved(d.aviso || "Codigo enviado ao e-mail novo. O atual continua valendo até confirmar.");
     } else {
       setErro(d?.error || "Nao foi possivel salvar o e-mail.");
     }
@@ -107,10 +146,13 @@ export default function Account() {
     if (verificando || code8.length !== 8) return;
     setVerificando(true); setErro(""); setSaved("");
     const s = await getSession();
-    const d = await contaAuth("recovery-email-verify", { code: code8 }, s?.access_token ?? null);
+    const d = await contaAuth("recovery-email-verify", { code: code8, email: pendenteEmail || email.trim().toLowerCase() }, s?.access_token ?? null);
     setVerificando(false);
     if (d?.ok && d.verified) {
       setVerificado(true);
+      setEmailAtual(d.email || pendenteEmail);
+      setEmail(d.email || pendenteEmail);
+      setPendenteEmail("");
       setCodigoEnviado(false);
       setCode8("");
       setSaved("e-mail verificado — recuperacao por e-mail liberada");
@@ -240,8 +282,9 @@ export default function Account() {
                 <button type="button" className="pro-btn" onClick={salvarEmail} disabled={busy}>{busy ? "ENVIANDO…" : "SALVAR E ENVIAR CÓDIGO"}</button>
               </div>
             )}
-            {user && verificado === true && <p className="aviso-ok" role="status">✓ e-mail verificado — recuperação por e-mail ativa</p>}
-            {user && verificado === false && !codigoEnviado && <p className="hint">e-mail salvo, aguardando verificação</p>}
+            {user && verificado === true && <p className="aviso-ok" role="status">✓ {emailAtual || "e-mail"} verificado — recuperação por e-mail ativa</p>}
+            {user && pendenteEmail && <p className="hint">troca pendente para {pendenteEmail}: o e-mail atual continua valendo até você confirmar o código</p>}
+            {user && verificado === false && !codigoEnviado && emailAtual && <p className="hint">e-mail atual aguardando verificação</p>}
             {user && codigoEnviado && (
               <div className="code-box">
                 <small>Digite o código de 8 dígitos que chegou no e-mail</small>
@@ -377,16 +420,26 @@ export default function Account() {
         {tab === "assinatura" && (
           <div className="pro-body">
             <div className="pro-cta">
-              <b>Seja PRO</b>
-              <small>Desbloqueie todo o potencial</small>
+              {plano?.role === "admin" || plano?.tier === "admin" ? (
+                <><b>Conta ADM</b><small>Sem limite de mensagens e com as ferramentas avançadas liberadas</small></>
+              ) : plano?.tier === "pro" ? (
+                <><b>Você é PRO</b><small>Plano ativo na sua conta — até 400 mensagens por dia</small></>
+              ) : (
+                <><b>Seja PRO</b><small>{plano ? "Você está no plano gratuito (40 mensagens por dia)" : "Desbloqueie todo o potencial"}</small></>
+              )}
             </div>
+            {planoErro && <p className="hint" role="alert">{planoErro}</p>}
             <ul className="pro-list">
               <li><span className="check">✓</span> Até 400 mensagens por dia</li>
               <li><span className="check">✓</span> Geração de imagens com IA</li>
               <li><span className="check">✓</span> 4.5 MAX com pesquisa profunda</li>
               <li><span className="check">✓</span> Memória da IA</li>
             </ul>
-            <button className="pro-btn green" onClick={() => setProMsg("Pagamentos ainda não configurados neste projeto. Enquanto isso, tudo o que está na lista que já funciona (memória da IA, histórico) está ativo na sua conta.")}>ASSINAR PRO</button>
+            {plano?.tier === "pro" || plano?.role === "admin" || plano?.tier === "admin" ? (
+              <button className="pro-btn green" disabled>PLANO ATIVO</button>
+            ) : (
+              <button className="pro-btn green" onClick={() => setProMsg("Pagamentos ainda não configurados neste projeto. Enquanto isso, tudo o que está na lista que já funciona (memória da IA, histórico) está ativo na sua conta.")}>ASSINAR PRO</button>
+            )}
             {proMsg && <p className="hint">{proMsg}</p>}
           </div>
         )}

@@ -2,7 +2,9 @@
 // É execução de comando: exige autenticação (x-session do login por código
 // ou JWT do Supabase) E tier PRO (pro/admin), igual ao terminal da função
 // agent. Antes, qualquer usuário logado (free) executava.
-import { corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { acessoAvancado, corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { negacaoAvancado } from "../_shared/plano.ts";
+import { ipDe, liberar } from "../_shared/limite.ts";
 
 const AGENT_TOKEN = Deno.env.get("AGENT_TOKEN") || "";
 const AGENT_URL = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
@@ -44,8 +46,11 @@ Deno.serve(async (req: Request) => {
   if (!ident) {
     return jsonRes(401, { ok: false, error: "sem sessao" });
   }
-  if (!ident.pro) {
-    return jsonRes(403, { ok: false, error: "terminal disponivel so para o plano PRO" });
+  if (!acessoAvancado(ident)) {
+    return jsonRes(403, negacaoAvancado("codex", ident.tier));
+  }
+  if (!(await liberar(`agent-exec:${ident.id}:${ipDe(req)}`, 30, "minute"))) {
+    return jsonRes(429, { ok: false, error: "muitas execucoes em pouco tempo", retry_after: 60 });
   }
   if (!AGENT_TOKEN) {
     return jsonRes(503, { ok: false, error: "AGENT_TOKEN nao configurado" });
@@ -88,6 +93,7 @@ Deno.serve(async (req: Request) => {
         "Content-Type": "application/json",
         "X-Skynet-User": ident.id,
         "X-Skynet-Tier": ident.tier,
+        "X-Skynet-Role": ident.role,
       },
       body: JSON.stringify({ cmd: command }),
       signal: AbortSignal.timeout(20_000),

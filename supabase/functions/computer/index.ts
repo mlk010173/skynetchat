@@ -5,8 +5,10 @@
 //
 // Regra de honestidade: se o worker estiver fora do ar ou sem browser, a resposta
 // é 503 com motivo "browser_indisponivel" e o erro real. Nunca uma tela inventada.
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { svc } from "../_shared/sessao.ts";
 import { ipDe, liberar } from "../_shared/limite.ts";
+import { acessoAvancado, resolverIdentidade, type Identidade } from "../_shared/identidade.ts";
+import { negacaoAvancado, podeAvancado } from "../_shared/plano.ts";
 
 const AGENTE = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
 const TOKEN = Deno.env.get("AGENT_TOKEN") ?? "";
@@ -31,23 +33,31 @@ const ACOES = new Set([
 // ações de leitura/navegação que podem ser refeitas numa sessão recriada
 const RECRIAVEIS = new Set(["estado", "tela", "navegar", "abas"]);
 
-async function dono(req: Request): Promise<{ contaId: string; uid: string | null } | null> {
-  const auth = req.headers.get("authorization") ?? "";
-  const bearer = auth.replace(/^Bearer\s+/i, "").trim();
-  if (bearer.startsWith("eyJ")) {
-    const { data } = await svc().auth.getUser(bearer);
-    const uid = data?.user?.id ?? null;
-    if (!uid) return null;
-    const { data: conta } = await svc().from("accounts").select("id").eq("auth_user_id", uid).maybeSingle();
-    return { contaId: (conta as any)?.id ?? uid, uid };
+type Dono = { contaId: string; tier: string; role: string; liberado: boolean };
+
+async function dono(req: Request): Promise<Dono | null> {
+  const ident: Identidade | null = await resolverIdentidade(req).catch(() => null);
+  if (ident) {
+    return {
+      contaId: ident.contaId ?? ident.id,
+      tier: ident.tier, role: ident.role,
+      liberado: acessoAvancado(ident),
+    };
   }
-  const conta = await contaDaSessao(req);
-  if (conta) return { contaId: conta.id, uid: null };
-  // chamada interna do próprio backend (chat/agent): x-conta-id com a service key
-  const interna = req.headers.get("x-conta-id");
+  // chamada interna legada do próprio backend: x-conta-id com a service key
+  // no header apikey (o resolverIdentidade só aceita Authorization). O plano
+  // continua sendo o da conta indicada — service key não libera conta free.
+  const interna = (req.headers.get("x-conta-id") ?? "").trim();
   const chave = req.headers.get("apikey") ?? "";
   const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  if (interna && chave && service && chave === service) return { contaId: interna, uid: null };
+  if (interna && chave && service && chave === service) {
+    const { data: c } = await svc().from("accounts")
+      .select("id, tier, role, blocked").eq("id", interna).maybeSingle();
+    if (!c || (c as any).blocked) return null;
+    const tier = (c as any).tier ?? "free";
+    const role = (c as any).role ?? "user";
+    return { contaId: String((c as any).id), tier, role, liberado: podeAvancado({ tier, role }) };
+  }
   return null;
 }
 
@@ -63,10 +73,13 @@ async function sessaoDaConta(contaId: string) {
   return data as { id: string; worker_id: string; estado: string; url_atual: string | null } | null;
 }
 
-async function falarWorker(acao: string, corpo: Record<string, unknown>) {
+async function falarWorker(acao: string, corpo: Record<string, unknown>, plano?: { tier: string; role: string }) {
   const r = await fetch(`${AGENTE}/compute/${acao}`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}` },
+    headers: {
+        "content-type": "application/json", authorization: `Bearer ${TOKEN}`,
+        ...(plano ? { "x-skynet-tier": plano.tier, "x-skynet-role": plano.role } : {}),
+      },
     body: JSON.stringify(corpo),
     signal: AbortSignal.timeout(acao === "iniciar" || acao === "navegar" || acao === "diagnostico" ? 45_000 : 30_000),
   }).catch((e) => ({ ok: false, status: 0, erro: String(e) }) as any);
@@ -82,9 +95,9 @@ async function falarWorker(acao: string, corpo: Record<string, unknown>) {
 }
 
 /** Cria sessão nova no worker e registra no banco, encerrando a anterior. */
-async function criarSessao(contaId: string, url: unknown, atual: { id: string } | null) {
+async function criarSessao(contaId: string, url: unknown, atual: { id: string } | null, plano?: { tier: string; role: string }) {
   const workerId = `${contaId}:${crypto.randomUUID().slice(0, 8)}`;
-  const r = await falarWorker("iniciar", { sessao: workerId, url: url ?? "https://example.com" });
+  const r = await falarWorker("iniciar", { sessao: workerId, url: url ?? "https://example.com" }, plano);
   const db = svc();
   if (!r?.ok) {
     await db.from("computer_sessions").update({ estado: "falhou", ultimo_uso: new Date().toISOString() }).eq("account_id", contaId).eq("estado", "ativa");
@@ -118,6 +131,9 @@ Deno.serve(async (req) => {
   const donoDaChamada = await dono(req);
   if (!donoDaChamada) return json(401, { ok: false, erro: "não autorizado" });
   const { contaId } = donoDaChamada;
+  // Computador fechado para free (cota 0): 403 antes de tocar no worker,
+  // inclusive no GET de catálogo/sessão — a UI não promete o que não abre.
+  if (!donoDaChamada.liberado) return json(403, negacaoAvancado("computador", donoDaChamada.tier));
 
   // -------- catálogo (GET) --------
   if (req.method === "GET") {
@@ -144,7 +160,7 @@ Deno.serve(async (req) => {
 
   // -------- diagnóstico: não precisa de sessão --------
   if (acao === "diagnostico") {
-    const r = await falarWorker("diagnostico", {});
+    const r = await falarWorker("diagnostico", {}, donoDaChamada);
     return json(200, r);
   }
 
@@ -153,14 +169,14 @@ Deno.serve(async (req) => {
     const atual = await sessaoDaConta(contaId);
     if (atual && acao === "iniciar") {
       // já existe no banco: confirma se está viva no worker
-      const tela = await falarWorker("tela", { sessao: atual.worker_id });
+      const tela = await falarWorker("tela", { sessao: atual.worker_id }, donoDaChamada);
       if (tela?.ok) {
         return json(200, { ...tela, sessao: { id: atual.id, url: atual.url_atual }, reaproveitada: true });
       }
       // Sessão morta (worker reiniciou/caiu): encerra o resto no worker e
       // recria, em vez de devolver o erro da tela para sempre.
-      await falarWorker("encerrar", { sessao: atual.worker_id }).catch(() => null);
-      const criada = await criarSessao(contaId, body.url ?? atual.url_atual ?? "https://example.com", atual);
+      await falarWorker("encerrar", { sessao: atual.worker_id }, donoDaChamada).catch(() => null);
+      const criada = await criarSessao(contaId, body.url ?? atual.url_atual ?? "https://example.com", atual, donoDaChamada);
       if (!criada.ok) return respostaFalhaWorker(criada.r);
       return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url }, recriada: true });
     }
@@ -168,9 +184,9 @@ Deno.serve(async (req) => {
       // Fecha a sessão antiga NO WORKER antes de criar a nova: sem isso o
       // Chromium antigo vazava (o banco marcava encerrada, o browser ficava
       // vivo ocupando uma das vagas do worker).
-      await falarWorker("encerrar", { sessao: atual.worker_id }).catch(() => null);
+      await falarWorker("encerrar", { sessao: atual.worker_id }, donoDaChamada).catch(() => null);
     }
-    const criada = await criarSessao(contaId, body.url ?? "https://example.com", atual);
+    const criada = await criarSessao(contaId, body.url ?? "https://example.com", atual, donoDaChamada);
     if (!criada.ok) return respostaFalhaWorker(criada.r);
     return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url } });
   }
@@ -179,11 +195,11 @@ Deno.serve(async (req) => {
   const sessao = await sessaoDaConta(contaId);
   if (!sessao) return json(409, { ok: false, erro: "nenhuma sessão ativa: chame iniciar primeiro", motivo: "sem_sessao" });
 
-  let r = await falarWorker(acao, { ...body, sessao: sessao.worker_id });
+  let r = await falarWorker(acao, { ...body, sessao: sessao.worker_id }, donoDaChamada);
   if (!r?.ok && RECRIAVEIS.has(acao) && /sessão não existe|sessao nao existe/i.test(String(r?.erro ?? ""))) {
     // Worker perdeu a sessão (restart): recria na última URL conhecida (ou no
     // destino do navegar) e devolve o estado novo, em vez de travar no erro.
-    const criada = await criarSessao(contaId, body.url ?? sessao.url_atual ?? "https://example.com", sessao);
+    const criada = await criarSessao(contaId, body.url ?? sessao.url_atual ?? "https://example.com", sessao, donoDaChamada);
     if (!criada.ok) return respostaFalhaWorker(criada.r);
     return json(200, { ...criada.r, sessao: { id: criada.sessaoId, url: (criada.r as any)?.url }, recriada: true });
   }
