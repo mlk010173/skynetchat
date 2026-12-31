@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { getSession, supabase, contaAuth } from "../lib.js";
+import { getSession, supabase, contaAuth, excluirConta } from "../lib.js";
+import { CONFIRMACAO_EXCLUIR, podeExcluir } from "../excluir-conta.js";
 
 /** /account — modal de conta: abas Conta/Segurança/Assinatura. */
 export default function Account() {
@@ -35,6 +36,12 @@ export default function Account() {
   const [chaveBusy, setChaveBusy] = useState(false);
   const [chaveMsg, setChaveMsg] = useState("");
   const [chaveErro, setChaveErro] = useState("");
+
+  // --- zona de perigo: excluir a própria conta ---
+  const [excluirAberto, setExcluirAberto] = useState(false);
+  const [excluirTexto, setExcluirTexto] = useState("");
+  const [excluirBusy, setExcluirBusy] = useState(false);
+  const [excluirErro, setExcluirErro] = useState("");
 
   useEffect(() => {
     getSession().then((s) => {
@@ -151,6 +158,20 @@ export default function Account() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, user]);
 
+  async function excluirMinhaConta() {
+    if (!podeExcluir({ logado: Boolean(user), confirmacao: excluirTexto, ocupado: excluirBusy })) return;
+    setExcluirBusy(true); setExcluirErro("");
+    const d = await excluirConta(excluirTexto.trim());
+    if (d?.ok && d.excluido) {
+      // conta apagada no servidor: encerra a sessão local e volta ao início
+      try { await supabase.auth.signOut(); } catch { /* sessão já não existe */ }
+      navigate("/", { replace: true });
+      return;
+    }
+    setExcluirBusy(false);
+    setExcluirErro(d?.error || "Não consegui excluir a conta agora. Nada foi apagado.");
+  }
+
   async function sair() {
     try { await contaAuth("logout"); } catch { /* sessão por JWT não usa token opaco */ }
     await supabase.auth.signOut();
@@ -259,9 +280,51 @@ export default function Account() {
             {user && (
               <p className="hint">
                 Excluir uma conversa: abra o Histórico no menu do chat e toque no ✕ da conversa.
-                Excluir a conta inteira ainda não é um botão aqui — peça pelo menu Suporte do chat
-                e a exclusão é feita no servidor, com confirmação. Não fingimos um botão que não apaga.
               </p>
+            )}
+            {user && (
+              <div className="code-box" style={{ borderColor: "rgba(255,107,107,.45)" }}>
+                <b style={{ color: "#ff6b6b" }}>ZONA DE PERIGO — EXCLUIR MINHA CONTA</b>
+                <small>
+                  Apaga a conta e os dados dela no servidor (conversas, memórias,
+                  lembretes, CRM, arquivos do sandbox e chaves de API). É irreversível:
+                  não há como recuperar depois.
+                </small>
+                {!excluirAberto ? (
+                  <button type="button" className="pro-btn danger" onClick={() => { setExcluirAberto(true); setExcluirErro(""); }}>
+                    EXCLUIR MINHA CONTA
+                  </button>
+                ) : (
+                  <>
+                    <small>Para confirmar, digite <b>{CONFIRMACAO_EXCLUIR}</b> abaixo:</small>
+                    <input
+                      value={excluirTexto}
+                      onChange={(e) => setExcluirTexto(e.target.value)}
+                      placeholder={CONFIRMACAO_EXCLUIR}
+                      aria-label={`Digite ${CONFIRMACAO_EXCLUIR} para confirmar a exclusão da conta`}
+                      autoComplete="off"
+                      style={{ textAlign: "center", letterSpacing: "3px" }}
+                    />
+                    <button
+                      type="button"
+                      className="pro-btn danger"
+                      onClick={excluirMinhaConta}
+                      disabled={!podeExcluir({ logado: Boolean(user), confirmacao: excluirTexto, ocupado: excluirBusy })}
+                    >
+                      {excluirBusy ? "EXCLUINDO…" : "EXCLUIR PARA SEMPRE"}
+                    </button>
+                    <button
+                      type="button"
+                      className="pro-btn"
+                      onClick={() => { setExcluirAberto(false); setExcluirTexto(""); setExcluirErro(""); }}
+                      disabled={excluirBusy}
+                    >
+                      CANCELAR
+                    </button>
+                  </>
+                )}
+                {excluirErro && <p className="erro" role="alert">{excluirErro}</p>}
+              </div>
             )}
             {user && <button className="pro-btn danger" onClick={sair}>ENCERRAR SESSÃO</button>}
           </div>

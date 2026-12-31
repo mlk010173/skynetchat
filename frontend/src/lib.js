@@ -339,6 +339,12 @@ export async function contaAuth(action, payload = {}, token = null) {
   return data;
 }
 
+/** Exclui a PRÓPRIA conta (irreversível). Só a confirmação vai no corpo:
+ *  a conta é a da sessão — o servidor recusa qualquer id informado. */
+export async function excluirConta(confirmacao) {
+  return api("conta-excluir", { method: "POST", body: { confirmacao } });
+}
+
 let MODEL_LIST = [];
 export function setModelList(list) { MODEL_LIST = Array.isArray(list) ? list : []; }
 

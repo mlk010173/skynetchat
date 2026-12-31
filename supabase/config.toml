@@ -41,6 +41,11 @@ verify_jwt = true
 [functions.computer]
 verify_jwt = false
 
+[functions.conta-excluir]
+# verify_jwt=false: a função faz a própria autenticação (JWT do Auth ou
+# x-session do login por código) e recusa chamada interna/admin/id no corpo.
+verify_jwt = false
+
 [functions.conversations]
 verify_jwt = false
 
