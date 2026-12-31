@@ -102,3 +102,25 @@ VITE_BASE="./" npm run build -- --outDir ../site/app --emptyOutDir
 rsync -a --delete --exclude app ../site/app/ ../site/
 node ../scripts/verificar-bundle.mjs ../site
 ```
+
+## Atualização 2026-12-31 (frente widgets + modos)
+
+- **Só três modos na UI**: o seletor legado 4.0/4.5 saiu da barra do topo e
+  do painel do motor; restam Automático/Leve/Máximo (barra + aba
+  Inteligência, que abre primeiro) e o modelo fixado só na área avançada.
+  Migração honesta: quem tinha `skynet-modo` = `4.0` cai em **Leve**,
+  `4.5`/`4.5pro` em **Máximo** (`lerModoInteligencia` grava a chave nova e
+  mantém a antiga intacta); preferência nova já salva sempre vence. O
+  backend também normaliza `modo:"4.0"|"4.5"|"4.5pro"` para leve/máximo
+  (`agent-core/modos.ts`). Modelo efetivo e fallback já apareciam na bolha
+  (evento `modelo` + `resumoFallback`) e continuam.
+- **Widgets na conversa**: além do quadro `clima` (Open-Meteo), o chat agora
+  entrega quadros estruturados `conversor` (ferramenta moeda real; pedido
+  "converter 100 dólares para reais" leva valor/par) e `relogio` (ferramenta
+  hora do servidor), persistidos no payload da mensagem e redesenhados na
+  abertura do histórico (`conversas.js`). Na tela
+  (`frontend/src/widgets/chat-widgets.jsx`): conversor editável com taxa ao
+  vivo (open.er-api.com, mesma fonte do agente), relógio andando a partir do
+  instante do servidor, clima com "Atualizar" real (Open-Meteo) — todos com
+  carregando/erro honesto/"Tentar de novo", sem número inventado. Lógica
+  pura em `_shared/widget-chat.ts` (backend) e `widgets/chat-widgets.js`.

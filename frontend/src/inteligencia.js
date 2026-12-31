@@ -15,6 +15,17 @@
 // degrada para "auto" com nota explícita, nunca finge um modelo.
 
 export const CHAVE_INTELIGENCIA = "skynet-inteligencia";
+// Seletor antigo 4.0/4.5 (removido da UI): a chave fica só para migrar quem
+// já tinha escolhido — 4.0 era chat rápido (→ Leve), 4.5/4.5pro era o
+// modelo forte com agente (→ Máximo). A chave antiga NÃO é apagada.
+export const CHAVE_MODO_LEGADO = "skynet-modo";
+
+export function modoDeLegado(valor) {
+  const v = String(valor ?? "").trim().toLowerCase();
+  if (v === "4.0") return "leve";
+  if (v === "4.5" || v === "4.5pro") return "maximo";
+  return null;
+}
 
 export const MODOS_INTELIGENCIA = [
   {
@@ -43,7 +54,16 @@ export function normalizarModo(valor) {
 
 export function lerModoInteligencia(storage = globalThis.localStorage) {
   try {
-    return normalizarModo(storage?.getItem(CHAVE_INTELIGENCIA));
+    const salvo = String(storage?.getItem(CHAVE_INTELIGENCIA) ?? "").trim().toLowerCase();
+    if (IDS.has(salvo)) return salvo; // preferência atual sempre vence o legado
+    // migração honesta: sem preferência nova, o 4.0/4.5 antigo vira o modo
+    // equivalente e fica gravado na chave nova (a antiga permanece intacta).
+    const migrado = modoDeLegado(storage?.getItem(CHAVE_MODO_LEGADO));
+    if (migrado) {
+      try { storage?.setItem(CHAVE_INTELIGENCIA, migrado); } catch { /* segue em memória */ }
+      return migrado;
+    }
+    return "automatico";
   } catch {
     return "automatico"; // modo privado/sem storage: padrão honesto
   }

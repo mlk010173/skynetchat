@@ -73,7 +73,7 @@ import {
 const BannerCookies = lazy(() => import("../components/BannerCookies.jsx"));
 const Paleta = lazy(() => import("../components/Paleta.jsx"));
 const MediaPlayer = lazy(() => import("../media.jsx"));
-const ClimaCard = lazy(() => import("../clima.jsx"));
+const WidgetChat = lazy(() => import("../widgets/chat-widgets.jsx"));
 const NavegadorAoVivo = lazy(() => import("../artefato.jsx").then((m) => ({ default: m.NavegadorAoVivo })));
 const Lightbox = lazy(() => import("../widgets/avancado.jsx").then((m) => ({ default: m.Lightbox })));
 // Painel de artefato e logos das marcas: só quando uma resposta os mostra.
@@ -231,10 +231,11 @@ export default function Home() {
   const [avancado, setAvancado] = useState({ estado: "ocioso", dados: null, erro: "" });
   const [notaInteligencia, setNotaInteligencia] = useState("");
   const [atrasados, setAtrasados] = useState(0);
-  // 4.0 = roteamento rápido · 4.5 Pro = roteador pede o modelo mais forte
-  const [modo, setModo] = useState(() => localStorage.getItem("skynet-modo") || "4.5");
-  const trocarModo = (m) => { setModo(m); localStorage.setItem("skynet-modo", m); setModel(m === "4.5" ? "melhor" : "auto"); };
-  useEffect(() => { if (!model) setModel((localStorage.getItem("skynet-modo") || "4.5") === "4.5" ? "melhor" : "auto"); }, [model]);
+  // Só três modos de inteligência na UI (Automático/Leve/Máximo, aba abaixo
+  // e barra do topo); o legado 4.0/4.5 migra em lerModoInteligencia.
+  useEffect(() => {
+    if (!model) setModel(payloadInteligencia(inteligenciaRef.current, [], null).model);
+  }, [model]);
   const rotuloInteligencia = inteligencia === "especifico"
     ? labelFor(model)
     : MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.rotulo || "Automático";
@@ -275,7 +276,7 @@ export default function Home() {
   const [bellOpen, setBellOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
-  const [abaMotor, setAbaMotor] = useState("modo");
+  const [abaMotor, setAbaMotor] = useState("inteligencia");
   // agente especialista selecionado (vai no corpo do chat; auto = backend
   // classifica) e ferramenta armada pelo atalho do composer p/ o próximo envio
   const [agenteSelecionado, setAgenteSelecionado] = useState(() => lerAgenteSelecionado());
@@ -289,7 +290,6 @@ export default function Home() {
   const [plusOpen, setPlusOpen] = useState(false);
   const [limitHit, setLimitHit] = useState(false);
   const [tools, setTools] = useState([]);
-  const [modoPro, setModoPro] = useState(() => localStorage.getItem("skynet-modo") === "4.5pro");
   const [agenteAberto, setAgenteAberto] = useState(null); // "terminal" | "ferramentas" | null
   const [cmd, setCmd] = useState("");
   const [saida, setSaida] = useState([]);
@@ -682,15 +682,6 @@ export default function Home() {
     return () => { vivo = false; };
   }, []);
 
-  const alternarModo = useCallback(() => {
-    setModoPro((v) => {
-      const novo = !v;
-      localStorage.setItem("skynet-modo", novo ? "4.5pro" : "4.0");
-      if (!novo) setAgenteAberto(null);
-      say(novo ? "Modo agente 4.5 PRO ativado: ferramentas liberadas." : "Voltou para o 4.0 (só chat).");
-      return novo;
-    });
-  }, [say]);
 
 
   const pertoDoFim = () => {
@@ -1155,6 +1146,13 @@ export default function Home() {
         const last = copy[copy.length - 1];
         if (!last || last.role !== "assistant") { copy.push({ role: "assistant", text: "", clima: dados }); return copy; }
         copy[copy.length - 1] = { ...last, clima: dados };
+        return copy;
+      }),
+      onWidgetChat: (quadro) => setMessages((prev) => {
+        const copy = [...prev];
+        const last = copy[copy.length - 1];
+        if (!last || last.role !== "assistant") { copy.push({ role: "assistant", text: "", widgetChat: quadro }); return copy; }
+        copy[copy.length - 1] = { ...last, widgetChat: quadro };
         return copy;
       }),
       onDevtool: (dados) => setMessages((prev) => {
@@ -1835,7 +1833,7 @@ export default function Home() {
         <div className="m-brand">
           <Simbolo tamanho={17} cor="var(--red)" />
           <Logotipo tamanho={17} />
-          <span className="m-brand-tag">{modo === "4.5" ? "agente" : "rápido"}</span>
+          <span className="m-brand-tag">{rotuloInteligencia}</span>
           <span className={`topbar-estado topbar-estado-movel ${estadoCabecalho.classe}`} role="status">
             <i aria-hidden="true" /><span>{estadoCabecalho.rotulo}</span>
           </span>
@@ -1888,7 +1886,7 @@ export default function Home() {
               </div>
               <button type="button" className="m-sheet-item" onClick={() => { setOpcoesOpen(false); setModelOpen(true); }}>
                 <span>Motor e modelo</span>
-                <small>{labelFor(model)} · {modo === "4.5" ? "Pro · agente" : "chat simples"}</small>
+                <small>{labelFor(model)} · {rotuloInteligencia}</small>
               </button>
               <button type="button" className="m-sheet-item" onClick={() => { setOpcoesOpen(false); exportarConversa(); }}>
                 <span>Exportar conversa</span>
@@ -1938,21 +1936,25 @@ export default function Home() {
         onDragLeave={(e) => { if (e.currentTarget === e.target) setArrastando(false); }}
         onDrop={aoSoltar}
       >
-          <section className="modo-barra" aria-label="Modo de operação">
-            <div className="modo-switch">
-              {[["4.0", "Chat simples"], ["4.5", "Pro · agente"]].map(([v, rotulo]) => (
+          <section className="modo-barra" aria-label="Modo de inteligência">
+            <div className="modo-switch" role="group" aria-label="Automático, Leve ou Máximo">
+              {MODOS_INTELIGENCIA.map((m) => (
                 <button
-                  key={v} type="button"
-                  className={modo === v ? "ativo" : ""}
-                  aria-pressed={modo === v}
-                  onClick={() => trocarModo(v)}
-                  title={rotulo}
+                  key={m.id} type="button"
+                  className={inteligencia === m.id ? "ativo" : ""}
+                  aria-pressed={inteligencia === m.id}
+                  onClick={() => trocarInteligencia(m.id)}
+                  title={m.desc}
                 >
-                  <b>{v}</b><span>{rotulo}</span>
+                  <b>{m.rotulo}</b>
                 </button>
               ))}
             </div>
-            <span className="modo-nota">{modo === "4.5" ? "ferramentas e navegação liberadas" : "respostas rápidas, sem agente"}</span>
+            <span className="modo-nota">
+              {inteligencia === "especifico"
+                ? `modelo fixado: ${labelFor(model)} (área avançada)`
+                : MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.desc}
+            </span>
           </section>
         {carregandoConversa ? (
           <section className="thread" aria-label="Carregando conversa">
@@ -2188,7 +2190,12 @@ export default function Home() {
                         })}
                       </div>
                     )}
-                    {message.clima && <Suspense fallback={null}><ClimaCard dados={message.clima} /></Suspense>}
+                    {message.clima && <Suspense fallback={null}><WidgetChat quadro={{ tipo: "clima", dados: message.clima }} /></Suspense>}
+                    {message.widgetChat && (
+                      <Suspense fallback={null}>
+                        <WidgetChat quadro={message.widgetChat} aoPedirDeNovo={(texto) => send(null, texto)} />
+                      </Suspense>
+                    )}
                     {message.permissao && (() => {
                       const estadoPerm = estadoCartao(message.permissao);
                       return (
@@ -2592,7 +2599,6 @@ export default function Home() {
             <Simbolo tamanho={17} cor="var(--red)" />
           </span>
           <span className="motor-nome"><Logotipo tamanho={20} /></span>
-          <span className="motor-tag">{modo === "4.5" ? "agente" : "rápido"}</span>
           <span className="motor-modelo">{rotuloInteligencia}</span>
           <IconChevron className="chev" width={15} height={15} />
         </button>
@@ -2608,7 +2614,7 @@ export default function Home() {
             </div>
 
             <div className="pm-abas" role="tablist">
-              {[["modo", "Modo"], ["agentes", `Agente: ${agentePorId(agenteSelecionado).rotulo}`], ["inteligencia", "Inteligência"], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
+              {[["inteligencia", "Inteligência"], ["agentes", `Agente: ${agentePorId(agenteSelecionado).rotulo}`], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
                 <button
                   key={id}
                   type="button"
@@ -2621,28 +2627,6 @@ export default function Home() {
                 </button>
               ))}
             </div>
-
-            {abaMotor === "modo" && (
-              <div className="pm-corpo">
-                {[["4.0", "Chat simples", "Responde direto, sem ferramentas nem navegação."],
-                  ["4.5", "Pro · agente", "Pesquisa, abre sites, gera imagem, clima e habilidades."]].map(([v, titulo, texto]) => (
-                  <button
-                    key={v}
-                    type="button"
-                    className={`pm-modo${modo === v ? " on" : ""}`}
-                    aria-pressed={modo === v}
-                    onClick={() => { trocarModo(v); setModelOpen(false); }}
-                  >
-                    <b>{v}</b>
-                    <span>
-                      <strong>{titulo}</strong>
-                      <small>{texto}</small>
-                    </span>
-                    {modo === v && <em>ativo</em>}
-                  </button>
-                ))}
-              </div>
-            )}
 
             {abaMotor === "agentes" && (
               <div className="pm-corpo">

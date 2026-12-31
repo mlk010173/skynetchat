@@ -297,3 +297,16 @@ describe("organização de conversas (fixar/arquivar/pastas/renomear)", () => {
     expect(msgs[0].anexos).toEqual([{ nome: "p.png", tipo: "image/png", tamanho: 3, url: "data:image/png;base64,AA==" }]);
   });
 });
+
+describe("mensagensDoHistorico: widgets no chat", () => {
+  it("quadro conversor/relógio persistido volta como widgetChat na abertura", () => {
+    const msgs = mensagensDoHistorico([
+      { role: "assistant", content: "cotação", payload: { quadro: { tipo: "conversor", dados: { de: "USD", para: "BRL", valor: 100, taxa: 5.5, resultado: 550 } } } },
+      { role: "assistant", content: "hora", payload: { quadro: { tipo: "relogio", dados: { timestamp: 1798750445000, fuso: "America/Sao_Paulo" } } } },
+      { role: "assistant", content: "outro", payload: { quadro: { tipo: "desconhecido", dados: {} } } },
+    ]);
+    expect(msgs[0].widgetChat).toEqual({ tipo: "conversor", dados: { de: "USD", para: "BRL", valor: 100, taxa: 5.5, resultado: 550 } });
+    expect(msgs[1].widgetChat.tipo).toBe("relogio");
+    expect(msgs[2].widgetChat).toBeUndefined();
+  });
+});

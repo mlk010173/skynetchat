@@ -206,7 +206,11 @@ export function mensagensDoHistorico(mensagens) {
             })),
           }
           : {}),
-        ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
+        ...(midia ? { midia }
+          : quadro?.tipo === "clima" ? { clima: quadro.dados }
+          : (quadro?.tipo === "conversor" || quadro?.tipo === "relogio")
+            ? { widgetChat: { tipo: quadro.tipo, dados: quadro.dados } }
+            : {}),
       };
     });
 }
