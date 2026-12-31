@@ -121,3 +121,38 @@ Prazo da conferência/fallback de texto (chamada não-streaming, até a
 resposta inteira): `SKYNET_TEXTO_FALLBACK_MS` por candidato (padrão 15000) e
 `SKYNET_TEXTO_FALLBACK_TOTAL_MS` no total (padrão 40000) — opcionais, só
 criar se quiser mudar os padrões.
+
+## Saúde, latência e fallback (2026-12-31, frente backend — sem tocar na PR #24)
+
+A lista/prior de modelos não muda aqui (a proposta de lista da PR #24 segue
+aguardando revisão, não mergeada). O que muda é a mecânica em
+`_shared/router.ts`:
+
+- **Saúde efetiva com decaimento** (`saudeEfetiva`): amostras ok/fail decaem
+  com meia-vida de 7 dias desde `updated_at`; a taxa é bayesiana (prior 0,85,
+  peso 10) e a latência velha mistura de volta para 2500ms. Modelo coroado
+  ou condenado por histórico antigo volta a ser medido; reserva só é
+  reabilitada com histórico recente.
+- **Latência EWMA** (alfa `1/min(ok,10)`): a média anterior dava 50% de peso
+  à última amostra para sempre. Falha não mexe em `avg_ms` (latência é de
+  quem respondeu) e ms zero/inválido não zera a média. Atenção à semântica:
+  no stream, o ms registrado é até o 1º conteúdo; na conferência
+  não-streaming, é a resposta inteira — `avg_ms` mistura os dois e serve
+  para ordenar, não como SLA.
+- **Registro atômico**: RPC `registrar_saude_modelo`
+  (migration `20261231120000`, **não aplicada** — aplicar manualmente) faz um
+  único upsert no banco; sem ela o código cai para o caminho legado
+  (select+upsert, que perde contagem sob concorrência). A migration também
+  cria `consec_fail` e faz backfill do contador embutido em `last_error`.
+- **Fallback alcançável**: `priority` tem teto na penalidade (provedor extra
+  com priority 100+ não fica mais atrás de reserva morta) e
+  `candidatosFallbackTexto` garante o melhor modelo de outro provedor dentro
+  da janela de 6 tentativas — se a NVIDIA inteira cair, a rede de segurança
+  é chamada de verdade. Orçamento residual <250ms não queima tentativa.
+- **Exploração**: histórico velho (amostras efetivas <1) também é explorável,
+  nunca em cooldown, nunca com fila <3, sorteio real (antes todos os pedidos
+  do mesmo minuto iam para o mesmo desconhecido).
+- **Honestidade de leitura**: `/models` e `/status` devolvem
+  `latencia_ms: null` para quem nunca respondeu (antes 0ms, que ordenava o
+  modelo morto no topo do status), `amostras`, `taxa_sucesso` e
+  `atualizado_em`/`estado` (`saudavel|cooldown|sem_sucesso|desatualizado`).

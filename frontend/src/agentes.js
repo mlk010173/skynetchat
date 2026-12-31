@@ -1,3 +1,4 @@
+import { gravarLocal } from "./consentimento.js";
 // SKYNET · agentes especialistas selecionáveis (espelho do backend).
 //
 // A seleção NÃO é cosmética: o id vai no corpo do POST /chat (`agente`), o
@@ -40,7 +41,7 @@ export function salvarAgenteSelecionado(id, armazenamento) {
   const limpo = normalizarAgenteId(id);
   try {
     const store = armazenamento ?? globalThis.localStorage;
-    store?.setItem(CHAVE, limpo);
+    gravarLocal(CHAVE, limpo, store);
   } catch { /* modo privado: vale só nesta sessão */ }
   return limpo;
 }

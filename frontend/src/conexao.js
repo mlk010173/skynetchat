@@ -1,3 +1,4 @@
+import { gravarLocal } from "./consentimento.js";
 // Conexão resiliente: timeout, retry com backoff e cache stale-while-revalidate.
 // Módulo puro (sem Supabase) para poder ser testado isolado e reusado em
 // lib.js, Sidebar, media e Home sem mudar os contratos de resposta.
@@ -25,6 +26,57 @@ export function esperaBackoff(tentativa, { baseMs = 600, tetoMs = 8000, jitterMs
   const expoente = Math.max(0, Math.floor(tentativa) || 0);
   const base = Math.min(baseMs * 2 ** expoente, tetoMs);
   return base + aleatorio() * jitterMs;
+}
+
+/** Erro de cancelamento com nome estável (AbortError, como o fetch). */
+export function erroCancelamento(motivo = "execução cancelada") {
+  const e = new Error(motivo);
+  e.name = "AbortError";
+  return e;
+}
+
+/** true se o erro é cancelamento de quem chamou (não falha/timeout). */
+export function ehCancelamento(erro, sinal) {
+  if (sinal?.aborted) return true;
+  return erro?.name === "AbortError";
+}
+
+/** Checkpoint entre etapas: lança AbortError se já cancelou. */
+export function lancarSeCancelado(sinal) {
+  if (sinal?.aborted) throw sinal.reason instanceof Error ? sinal.reason : erroCancelamento();
+}
+
+/** Combina sinais (cancelamento + timeout) com fallback sem AbortSignal.any. */
+export function combinarSinais(...sinais) {
+  const validos = sinais.filter(Boolean);
+  if (!validos.length) return new AbortController().signal;
+  if (validos.length === 1) return validos[0];
+  if (typeof AbortSignal.any === "function") return AbortSignal.any(validos);
+  const ctl = new AbortController();
+  for (const sinal of validos) {
+    if (sinal.aborted) { ctl.abort(sinal.reason); break; }
+    sinal.addEventListener("abort", () => ctl.abort(sinal.reason), { once: true });
+  }
+  return ctl.signal;
+}
+
+/** Sinal da operação: cancelamento de quem chamou OU timeout próprio. */
+export function sinalComTimeout(sinal, timeoutMs) {
+  return combinarSinais(sinal, AbortSignal.timeout(Math.max(timeoutMs, 1)));
+}
+
+/** Espera que acorda na hora se cancelar (retry/backoff não segura o cancelamento). */
+export function dormirCancelavel(ms, sinal, dormir = dormirPadrao) {
+  lancarSeCancelado(sinal);
+  if (!sinal) return dormir(ms);
+  return new Promise((resolve, reject) => {
+    const aoAbortar = () => reject(sinal.reason instanceof Error ? sinal.reason : erroCancelamento());
+    sinal.addEventListener("abort", aoAbortar, { once: true });
+    Promise.resolve(dormir(ms)).then(
+      () => { sinal.removeEventListener("abort", aoAbortar); resolve(); },
+      (e) => { sinal.removeEventListener("abort", aoAbortar); reject(e); },
+    );
+  });
 }
 
 /** Liga um sinal externo a um AbortController próprio (fallback sem AbortSignal.any). */
@@ -82,7 +134,7 @@ export async function fetchComTimeout(url, init = {}, opcoes = {}) {
         const espera = Number.isFinite(retryAfter) && retryAfter > 0
           ? Math.min(retryAfter * 1000, 5000)
           : esperaBackoff(tentativa, { baseMs: backoffMs, aleatorio });
-        await dormir(espera);
+        await dormirCancelavel(espera, sinalExterno, dormir);
         continue;
       }
       return res;
@@ -90,7 +142,7 @@ export async function fetchComTimeout(url, init = {}, opcoes = {}) {
       if (sinalExterno?.aborted) throw erro; // cancelamento de quem chamou: não repete
       ultimoErro = estourou ? erroTimeout(timeoutMs) : erro;
       if (tentativa >= retries) throw ultimoErro;
-      await dormir(esperaBackoff(tentativa, { baseMs: backoffMs, aleatorio }));
+      await dormirCancelavel(esperaBackoff(tentativa, { baseMs: backoffMs, aleatorio }), sinalExterno, dormir);
     } finally {
       if (timer) clearTimeout(timer);
       desligar();
@@ -147,7 +199,7 @@ function gravarCache(chave, valor) {
   const entrada = { em: Date.now(), valor };
   cacheMemoria.set(chave, entrada);
   try {
-    globalThis.localStorage?.setItem(PREFIXO_CACHE + chave, JSON.stringify(entrada));
+    gravarLocal(PREFIXO_CACHE + chave, JSON.stringify(entrada));
   } catch { /* quota ou storage indisponível: fica só em memória */ }
   return entrada;
 }

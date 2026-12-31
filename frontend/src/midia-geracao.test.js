@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  classificarErroImagem,
   classificarErroVideo,
   corpoImagemNvidia,
   corpoVideoCosmos,
   dimensoesFlux2,
+  formatoDeBase64,
+  formatoDeContentType,
   MODELOS_IMAGEM,
   prepararPrompt,
   resolucaoCosmos,
+  validarArtefatoImagem,
+  validarVideoBase64,
 } from "../../supabase/functions/_shared/midia-geracao.ts";
 
 const ENUM_FLUX2 = [768, 832, 896, 960, 1024, 1088, 1152, 1216, 1280, 1344];
@@ -84,5 +89,59 @@ describe("vídeo Cosmos3 Nano (contrato documentado, erro honesto)", () => {
     expect(classificarErroVideo(401).codigo).toBe("sem_acesso");
     expect(classificarErroVideo(422).status).toBe(422);
     expect(classificarErroVideo(500).status).toBe(502);
+  });
+});
+
+describe("honestidade de mídia: artefato conferido pelo conteúdo", () => {
+  const b64 = (bytes) => {
+    const buf = new Uint8Array(1500);
+    buf.set(bytes);
+    return Buffer.from(buf).toString("base64");
+  };
+  const jpeg = b64([0xff, 0xd8, 0xff, 0xe0]);
+  const png = b64([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const mp4 = b64([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]); // ....ftyp
+
+  it("formato sai dos magic bytes, não do alegado", () => {
+    expect(formatoDeBase64(jpeg)).toBe("jpeg");
+    expect(formatoDeBase64(png)).toBe("png");
+    expect(formatoDeBase64(mp4)).toBe("mp4");
+    expect(formatoDeBase64(b64([1, 2, 3, 4]))).toBe(null);
+    expect(formatoDeContentType("image/png")).toBe("png");
+    expect(formatoDeContentType("image/webp")).toBe("webp");
+  });
+
+  it("imagem filtrada ou placeholder não é sucesso; PNG não vira jpeg", () => {
+    const filtrada = validarArtefatoImagem({
+      artifacts: [{ base64: jpeg, finishReason: "CONTENT_FILTERED" }],
+    });
+    expect(filtrada.ok).toBe(false);
+    expect(filtrada.codigo).toBe("conteudo_filtrado");
+
+    expect(validarArtefatoImagem({ artifacts: [{ base64: "aGVsbG8=" }] }).ok).toBe(false);
+    expect(validarArtefatoImagem({}).codigo).toBe("resposta_sem_imagem");
+    expect(validarArtefatoImagem({ artifacts: [{ base64: mp4 }] }).ok).toBe(false);
+
+    const boa = validarArtefatoImagem({
+      artifacts: [{ base64: png, finishReason: "SUCCESS", seed: 42 }],
+    });
+    expect(boa).toMatchObject({ ok: true, formato: "png", seed: 42 });
+  });
+
+  it("vídeo só é vídeo se for MP4 de verdade", () => {
+    expect(validarVideoBase64(mp4)).toBe(true);
+    expect(validarVideoBase64(jpeg)).toBe(false);
+    expect(validarVideoBase64("x".repeat(5000))).toBe(false);
+    expect(validarVideoBase64(null)).toBe(false);
+  });
+
+  it("erros de imagem/vídeo classificados sem fingir sucesso", () => {
+    expect(classificarErroImagem(404).codigo).toBe("endpoint_nao_provisionado");
+    expect(classificarErroImagem(401).status).toBe(503);
+    expect(classificarErroImagem(422).status).toBe(422);
+    expect(classificarErroImagem(429).status).toBe(429);
+    expect(classificarErroImagem(500).status).toBe(502);
+    expect(classificarErroVideo(400).status).toBe(422);
+    expect(classificarErroVideo(504).codigo).toBe("timeout_provedor");
   });
 });

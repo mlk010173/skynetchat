@@ -58,7 +58,7 @@ export default function MediaPlayer({ provedor, url, embed, titulo, aviso, compa
     if (!atual.embed) return;
     const alvo = caixaRef.current;
     const t = !compacto && alvo
-      ? setTimeout(() => alvo.scrollIntoView({ behavior: "smooth", block: "center" }), 220)
+      ? setTimeout(() => alvo.scrollIntoView({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "center" }), 220)
       : null;
     // o navegador bloqueia som em iframe sem toque: oferece o botão já de saída
     const t2 = setTimeout(() => setPrecisaToque(true), 1800);

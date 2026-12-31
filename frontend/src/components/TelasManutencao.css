@@ -1,0 +1,48 @@
+/* Telas de estado (manutenção/offline/degradado): identidade dark/red,
+   mobile 360px sem overflow, foco visível e reduced-motion. */
+.tm-tela { font-family: inherit; }
+.tm-bloqueia {
+  min-height: 100dvh; display: flex; align-items: center; justify-content: center;
+  padding: 20px 16px calc(20px + env(safe-area-inset-bottom, 0px));
+  background: #0a0a0a; color: #f5f5f5; box-sizing: border-box;
+}
+.tm-aviso {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  z-index: 210; width: min(94vw, 560px); box-sizing: border-box;
+}
+.tm-cartao {
+  width: 100%; max-width: 520px; box-sizing: border-box;
+  background: #141414; border: 1px solid #7f1d1d; border-radius: 16px;
+  padding: 20px; box-shadow: 0 12px 40px #000c;
+}
+.tm-aviso .tm-cartao { padding: 14px 16px; }
+.tm-marca { margin: 0 0 8px; font-weight: 800; letter-spacing: .04em; color: #f5f5f5; }
+.tm-marca span { color: #ef4444; }
+.tm-cartao h2 { margin: 0 0 8px; font-size: 22px; line-height: 1.2; outline: none; }
+.tm-aviso .tm-cartao h2 { font-size: 17px; }
+.tm-cartao p { margin: 0 0 10px; line-height: 1.5; color: #d4d4d4; font-size: 15px; overflow-wrap: anywhere; }
+.tm-datas strong, .tm-componentes strong { color: #fca5a5; }
+.tm-componentes { margin: 0 0 12px; padding: 0; list-style: none; font-size: 14px; color: #d4d4d4; }
+.tm-componentes li {
+  display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 6px 0; border-top: 1px solid #262626;
+}
+.tm-acoes { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.tm-acoes button {
+  min-height: 48px; padding: 12px 20px; border-radius: 12px; cursor: pointer;
+  font: 600 15px inherit; flex: 1 1 160px;
+}
+.tm-primario { border: 0; background: #dc2626; color: #fff; }
+.tm-primario:disabled { opacity: .55; cursor: wait; }
+.tm-secundario { border: 1px solid #525252; background: transparent; color: #f5f5f5; }
+.tm-acoes button:focus-visible { outline: 3px solid #fca5a5; outline-offset: 2px; }
+.tm-resultado { margin-top: 12px !important; font-size: 13px !important; color: #a3a3a3 !important; min-height: 1.4em; }
+@media (max-width: 400px) {
+  .tm-cartao { padding: 16px; }
+  .tm-cartao h2 { font-size: 20px; }
+  .tm-acoes button { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tm-tela, .tm-tela * { animation: none !important; transition: none !important; }
+}

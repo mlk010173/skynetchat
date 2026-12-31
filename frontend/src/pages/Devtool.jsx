@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib.js";
 import { useAuth } from "../auth.jsx";
-import PainelSaude from "../components/PainelSaude.jsx";
+import PainelTelemetria from "../components/PainelTelemetria.jsx";
 
 const FERRAMENTAS = [
   { id: "json", nome: "JSON", dica: "formata, minifica e valida", campo: "JSON", extra: ["formatar", "minificar"] },
@@ -76,7 +76,7 @@ export default function Devtool() {
         </p>
       ) : null}
 
-      <PainelSaude />
+      <PainelTelemetria />
 
       <nav className="dev-abas" aria-label="Ferramentas">
         {FERRAMENTAS.map((f) => (

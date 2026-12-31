@@ -17,6 +17,11 @@ import {
   pastasDasConversas,
   tituloDaConversa,
 } from "./conversas.js";
+// Consentimento: estes testes simulam usuario que ACEITOU preferencias/analiticos
+// (sem aceite, gravarLocal barra a gravacao - ver consentimento.test.js).
+const ACEITE = JSON.stringify({ versao: 2, categorias: { essenciais: true, preferencias: true, analiticos: true, marketing: false }, decididoEm: new Date().toISOString(), expiraEm: new Date(Date.now() + 864e5).toISOString(), registro: [] });
+globalThis.localStorage = { _m: new Map([["skynet.consentimento.v1", ACEITE]]), get length() { return this._m.size; }, key(i) { return [...this._m.keys()][i] ?? null; }, getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } };
+
 
 const ID1 = "11111111-1111-4111-8111-111111111111";
 const ID2 = "22222222-2222-4222-8222-222222222222";

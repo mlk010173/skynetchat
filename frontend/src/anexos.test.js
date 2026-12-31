@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { anexosParaEnvio, classeDoAnexo, ehArquivoDeTexto, resumoAnexos } from "./anexos.js";
 import { AGENTES, agentePorId, lerAgenteSelecionado, normalizarAgenteId, payloadAgente, salvarAgenteSelecionado } from "./agentes.js";
+// Consentimento: estes testes simulam usuario que ACEITOU preferencias/analiticos
+// (sem aceite, gravarLocal barra a gravacao - ver consentimento.test.js).
+const ACEITE = JSON.stringify({ versao: 2, categorias: { essenciais: true, preferencias: true, analiticos: true, marketing: false }, decididoEm: new Date().toISOString(), expiraEm: new Date(Date.now() + 864e5).toISOString(), registro: [] });
+globalThis.localStorage = { _m: new Map([["skynet.consentimento.v1", ACEITE]]), get length() { return this._m.size; }, key(i) { return [...this._m.keys()][i] ?? null; }, getItem(k) { return this._m.get(k) ?? null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } };
+
 
 const IMG = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
 

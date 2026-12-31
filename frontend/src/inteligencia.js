@@ -1,3 +1,4 @@
+import { gravarLocal } from "./consentimento.js";
 // SKYNET · configurações de inteligência (Automático / Leve / Máximo).
 //
 // Contrato com o backend (documentado em docs/CONTRATO-INTELIGENCIA.md):
@@ -60,7 +61,7 @@ export function lerModoInteligencia(storage = globalThis.localStorage) {
     // equivalente e fica gravado na chave nova (a antiga permanece intacta).
     const migrado = modoDeLegado(storage?.getItem(CHAVE_MODO_LEGADO));
     if (migrado) {
-      try { storage?.setItem(CHAVE_INTELIGENCIA, migrado); } catch { /* segue em memória */ }
+      gravarLocal(CHAVE_INTELIGENCIA, migrado, storage);
       return migrado;
     }
     return "automatico";
@@ -72,7 +73,7 @@ export function lerModoInteligencia(storage = globalThis.localStorage) {
 export function salvarModoInteligencia(modo, storage = globalThis.localStorage) {
   const limpo = normalizarModo(modo);
   try {
-    storage?.setItem(CHAVE_INTELIGENCIA, limpo);
+    gravarLocal(CHAVE_INTELIGENCIA, limpo, storage);
   } catch {
     /* segue só em memória */
   }

@@ -203,7 +203,9 @@ export default function Account() {
   async function excluirMinhaConta() {
     if (!podeExcluir({ logado: Boolean(user), confirmacao: excluirTexto, ocupado: excluirBusy })) return;
     setExcluirBusy(true); setExcluirErro("");
-    const d = await excluirConta(excluirTexto.trim());
+    let d;
+    try { d = await excluirConta(excluirTexto.trim()); }
+    catch { d = { ok: false, error: "Sem conexão com o servidor. Nada foi apagado." }; }
     if (d?.ok && d.excluido) {
       // conta apagada no servidor: encerra a sessão local e volta ao início
       try { await supabase.auth.signOut(); } catch { /* sessão já não existe */ }
@@ -216,7 +218,7 @@ export default function Account() {
 
   async function sair() {
     try { await contaAuth("logout"); } catch { /* sessão por JWT não usa token opaco */ }
-    await supabase.auth.signOut();
+    try { await supabase.auth.signOut(); } catch { /* AuthProvider limpa os dados locais */ }
     navigate("/", { replace: true });
   }
 
@@ -261,7 +263,7 @@ export default function Account() {
                   <>
                     <b className="code-digits">{myCode.replace(/(\d{4})(?=\d)/g, "$1 ")}</b>
                     <small>Use este código para fazer login. Anote: ele não aparece de novo.</small>
-                    <button type="button" className="pro-btn green-outline" onClick={() => { navigator.clipboard?.writeText(myCode); }}>⧉ Copiar código</button>
+                    <button type="button" className="pro-btn green-outline" onClick={async () => { try { await navigator.clipboard.writeText(myCode); setSaved("Código copiado. Guarde num lugar seguro."); } catch { setErro("Não foi possível copiar automaticamente. Anote o código acima."); } }}>⧉ Copiar código</button>
                   </>
                 ) : (
                   <>

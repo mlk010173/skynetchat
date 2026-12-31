@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { getSession, contaAuth } from "../lib.js";
+import { getSession, contaAuth, api } from "../lib.js";
 import {
   ROLES,
   TIERS,
@@ -24,9 +24,16 @@ export default function Admin() {
   const [auditoria, setAuditoria] = useState(null); // null = carregando
   const [auditoriaErro, setAuditoriaErro] = useState("");
   const [pendente, setPendente] = useState(null); // {alvo, campo, de, para}
+  const [busca, setBusca] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [erro, setErro] = useState("");
+  const [manut, setManut] = useState(null); // estado real GET /manutencao
+  const [manutModo, setManutModo] = useState("manutencao");
+  const [manutMensagem, setManutMensagem] = useState("");
+  const [manutPrazo, setManutPrazo] = useState(""); // minutos, opcional, teto 7d
+  const [manutConfirmar, setManutConfirmar] = useState(false);
+  const [manutBusy, setManutBusy] = useState(false);
 
   const carregarAuditoria = useCallback(async (token) => {
     const d = await contaAuth("admin-auditoria", {}, token);
@@ -45,6 +52,30 @@ export default function Admin() {
       carregarAuditoria(token);
     } else setEstado(d?.error || "Sem permissão de admin.");
   })(); }, [carregarAuditoria]);
+
+  const carregarManutencao = useCallback(async () => {
+    const d = await api("manutencao");
+    setManut(d && typeof d === "object" ? d : { medido: false });
+  }, []);
+  useEffect(() => { if (estado === "ok") carregarManutencao(); }, [estado, carregarManutencao]);
+
+  async function aplicarManutencao() {
+    if (manutBusy) return;
+    setManutBusy(true); setErro(""); setMsg("");
+    const corpo = manutModo === "normal"
+      ? { modo: "normal" }
+      : {
+          modo: manutModo,
+          mensagem: manutMensagem.trim(),
+          ...(manutPrazo ? { prazo_minutos: Math.min(7 * 24 * 60, Math.max(1, Number(manutPrazo) || 0)) } : {}),
+        };
+    const d = await api("manutencao", { method: "POST", body: corpo });
+    setManutBusy(false); setManutConfirmar(false);
+    if (d?.ok) {
+      setMsg(d.alterado ? `Manutenção: modo agora é ${d.estado?.modo ?? manutModo}.` : "Manutenção já estava exatamente assim — nada mudou.");
+      carregarManutencao();
+    } else setErro(d?.erro || d?.error || "Não foi possível mudar a manutenção. Nada foi alterado.");
+  }
 
   function pedirMudanca(alvo, campo, para) {
     setMsg(""); setErro("");
@@ -84,6 +115,13 @@ export default function Admin() {
       <h1>Painel ADM</h1>
       {estado !== "ok" ? <p>{estado}</p> : <>
         <p>{contas.length} conta(s) listadas. Mudar plano/papel pede confirmação e fica na auditoria.</p>
+        <label>
+          Buscar conta{" "}
+          <input
+            type="search" value={busca} onChange={(e) => setBusca(e.target.value)}
+            placeholder="apelido, e-mail, plano ou papel" aria-label="Buscar conta"
+          />
+        </label>
         {msg && <p className="aviso-ok" role="status">{msg}</p>}
         {erro && <p className="erro" role="alert">{erro}</p>}
         <div style={{overflowX:"auto"}}><table className="sk-table">
@@ -91,7 +129,12 @@ export default function Admin() {
             <th>Apelido</th><th>E-mail de recuperação</th><th>Plano</th><th>Papel</th>
             <th>Mensagens hoje</th><th>Visitas</th><th>Criada</th>
           </tr></thead>
-          <tbody>{contas.map((c) => {
+          <tbody>{contas.filter((c) => {
+            const q = busca.trim().toLowerCase();
+            if (!q) return true;
+            return [c.nickname, c.recoveryEmail, c.tier, c.role, c.id]
+              .some((v) => String(v ?? "").toLowerCase().includes(q));
+          }).map((c) => {
             const souEu = c.id === euId;
             return (<tr key={c.id}>
               <td>{c.nickname || "—"}{souEu ? " (você)" : ""}</td>
@@ -123,6 +166,51 @@ export default function Admin() {
               <td>{c.createdAt ? new Date(c.createdAt).toLocaleDateString("pt-BR") : "—"}</td>
             </tr>);
           })}</tbody></table></div>
+
+        <h2 style={{marginTop:"32px"}}>Manutenção do site</h2>
+        <p>
+          Estado real: {manut === null ? "carregando…"
+            : manut.medido === false ? "não medido/indisponível (site segue aberto, fail-open)"
+            : <><strong>{manut.modo}</strong>{manut.mensagem ? ` — ${manut.mensagem}` : ""}
+              {manut.expira_em ? ` (auto-desliga em ${new Date(manut.expira_em).toLocaleString("pt-BR")})` : ""}</>}
+        </p>
+        <p>Defaults: prazo opcional com teto de 7 dias; só admin entra durante a manutenção; suporte/e-mail pausado para não-admin.</p>
+        <label>Modo{" "}
+          <select aria-label="Modo de manutenção" value={manutModo} disabled={manutBusy}
+            onChange={(e) => setManutModo(e.target.value)}>
+            <option value="manutencao">manutenção (bloqueia uso)</option>
+            <option value="somente_leitura">somente leitura</option>
+            <option value="degradado">degradado (só aviso)</option>
+            <option value="normal">normal (desligar)</option>
+          </select>
+        </label>{" "}
+        {manutModo !== "normal" && <>
+          <label>Mensagem{" "}
+            <input value={manutMensagem} maxLength={500} disabled={manutBusy}
+              onChange={(e) => setManutMensagem(e.target.value)}
+              placeholder="Estamos mexendo no código. Volte já já." aria-label="Mensagem de manutenção" />
+          </label>{" "}
+          <label>Prazo (min, opcional){" "}
+            <input type="number" min="1" max={7 * 24 * 60} value={manutPrazo} disabled={manutBusy}
+              onChange={(e) => setManutPrazo(e.target.value)} aria-label="Prazo em minutos" />
+          </label>{" "}
+        </>}
+        <button type="button" className="pro-btn" disabled={manutBusy || (manutModo !== "normal" && !manutMensagem.trim())}
+          onClick={() => setManutConfirmar(true)}>
+          {manutModo === "normal" ? "DESLIGAR MANUTENÇÃO" : "APLICAR MODO"}
+        </button>
+        {manutConfirmar && (
+          <div className="pro-modal-wrap" role="dialog" aria-modal="true" aria-label="Confirmar manutenção">
+            <div className="pro-modal">
+              <h2>Confirmar manutenção</h2>
+              <p>Modo <strong>{manutModo}</strong>{manutModo !== "normal" ? `: “${manutMensagem.trim()}”${manutPrazo ? `, auto-desliga em ${manutPrazo} min` : ", sem prazo (só admin desliga)"}` : " — o site volta ao normal para todos"}.</p>
+              <button type="button" className="pro-btn green" onClick={aplicarManutencao} disabled={manutBusy}>
+                {manutBusy ? "APLICANDO…" : "CONFIRMAR"}
+              </button>
+              <button type="button" className="pro-btn" onClick={() => setManutConfirmar(false)} disabled={manutBusy}>CANCELAR</button>
+            </div>
+          </div>
+        )}
 
         <h2 style={{marginTop:"32px"}}>Auditoria</h2>
         {auditoria === null && <p>carregando…</p>}

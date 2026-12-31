@@ -14,33 +14,49 @@ export const supabase = createClient(SUPA_URL, SUPA_ANON, {
 });
 
 export async function getSession() {
-  const { data } = await supabase.auth.getSession();
-  return data.session ?? null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data.session ?? null;
+  } catch {
+    return null;
+  }
 }
 
-/** Chama uma edge function e devolve o JSON.
+/** Chama uma edge function e devolve o JSON. NUNCA lança: falha de
+ *  rede/timeout vira {ok:false,error,erro} — sem isso, login/cadastro/
+ *  excluir/widgets/terminal ficavam em loading eterno sem catch.
  *  Timeout sempre; retry com backoff só em GET (ou opts.idempotente), para
  *  nunca duplicar uma escrita. opts.timeoutMs/opts.signal são aceitos. */
 export async function api(path, opts = {}) {
-  const session = await getSession();
-  const metodo = opts.method ?? "GET";
-  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/${path}`, {
-    method: metodo,
-    headers: {
-      apikey: SUPA_ANON,
-      // correlação ponta a ponta (frontend -> edge -> worker/modelo)
-      "x-execucao-id": opts.execucaoId || novaExecucaoId(),
-      ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
-    },
-    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    ...(opts.signal ? { signal: opts.signal } : {}),
-  }, {
-    timeoutMs: opts.timeoutMs ?? (metodo === "GET" ? 20000 : 120000),
-    ...(opts.idempotente ? { retry: true } : {}),
-    ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
-  });
-  return res.json().catch(() => ({ ok: false, error: `Resposta inválida da função ${path}.` }));
+  try {
+    const session = await getSession();
+    const metodo = opts.method ?? "GET";
+    const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/${path}`, {
+      method: metodo,
+      headers: {
+        apikey: SUPA_ANON,
+        // correlação ponta a ponta (frontend -> edge -> worker/modelo)
+        "x-execucao-id": opts.execucaoId || novaExecucaoId(),
+        ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
+      },
+      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    }, {
+      timeoutMs: opts.timeoutMs ?? (metodo === "GET" ? 20000 : 120000),
+      ...(opts.idempotente ? { retry: true } : {}),
+      ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
+    });
+    return await res.json().catch(() => ({ ok: false, error: `Resposta inválida da função ${path}.`, erro: `Resposta inválida da função ${path}.` }));
+  } catch (e) {
+    if (opts.signal?.aborted || e?.name === "AbortError") {
+      return { ok: false, abortado: true, error: "Cancelado.", erro: "Cancelado." };
+    }
+    const msg = e?.name === "TimeoutError"
+      ? "O servidor demorou demais para responder. Tente de novo."
+      : "Sem conexão com o servidor. Tente de novo.";
+    return { ok: false, error: msg, erro: msg };
+  }
 }
 
 /** fetch de stream: timeout até o primeiro byte (cabeçalhos) e AbortController
@@ -101,7 +117,16 @@ export async function streamChat(opcoesEntrada, handlers) {
 }
 
 async function streamChatInterno({ conversationId, content, model, modo, continuar, signal, execucaoId, anexos, ferramenta, agente }, handlers) {
+  // Terminal único e onAbort uma vez só: depois de done/erro/cancelado
+  // nenhum quadro tardio (delta, etapa, atividade) é despachado.
+  let abortNotificado = false;
+  const notificarAbort = () => {
+    if (abortNotificado) return;
+    abortNotificado = true;
+    handlers.onAbort?.();
+  };
   const session = await getSession();
+  if (signal?.aborted) { notificarAbort(); return "abortado"; }
   let res;
   let ctlStream = null;
   let desligarStream = () => {};
@@ -132,10 +157,11 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
       }),
     }, signal, 60000));
   } catch (erro) {
-    if (signal?.aborted || erro?.name === "AbortError") return "abortado";
+    if (signal?.aborted || erro?.name === "AbortError") { notificarAbort(); return "abortado"; }
     return "retry"; // nada chegou ainda (inclusive timeout): repetir é seguro, mesma execucaoId
   }
   const ctype = res.headers.get("content-type") ?? "";
+  if (signal?.aborted) { desligarStream(); notificarAbort(); return "abortado"; }
   if (!ctype.includes("text/event-stream")) {
     const data = await res.json().catch(() => null);
     if (res.status === 409 && data?.duplicado) {
@@ -164,6 +190,7 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
   // Eventos canônicos da Responses API: repassa ao gerenciador da interface
   // e mantém o texto fluindo pelo mesmo caminho de antes.
   const despachaCanonico = (ev, tipoForcado) => {
+    if (terminou || signal?.aborted) return true; // após terminal/cancelar: descarta
     const tipo = tipoForcado
       || (typeof ev?.type === "string" && (/^response\./.test(ev.type) || ev.type === "error") ? ev.type : null);
     if (!tipo) return false;
@@ -186,10 +213,12 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
         handlers.onDone({
           conversationId: ev.response?.conversation_id ?? ev.response?.id ?? null,
           model: ev.response?.model ?? null,
+          cota: ev.cota ?? null,
         });
       }
     }
     if (tipo === "response.failed" || tipo === "response.incomplete" || tipo === "error") {
+      terminou = true;
       const msg = ev.response?.error?.message || ev.message || ev.error?.message
         || (tipo === "response.incomplete" ? "A resposta ficou incompleta." : "A geração falhou.");
       if (filtro.erro()) handlers.onError(String(msg));
@@ -204,18 +233,20 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
       quadro = await lerChunkComOciosidade(reader, 90000, () => ctlStream?.abort());
     } catch (erro) {
       desligarStream();
-      if (signal?.aborted) { try { reader.cancel(); } catch { /* já fechado */ } handlers.onAbort?.(); return "abortado"; }
+      if (signal?.aborted) { try { reader.cancel(); } catch { /* já fechado */ } notificarAbort(); return "abortado"; }
       if (!recebeu && !recebeuAlgo) return "retry";
       handlers.onIncompleto?.("A conexão caiu antes do fim. O que já chegou está aqui.");
       return "parcial";
     }
     const { done, value } = quadro;
     if (done) break;
+    if (signal?.aborted) { desligarStream(); try { reader.cancel(); } catch { /* já fechado */ } notificarAbort(); return "abortado"; }
     buffer += decoder.decode(value, { stream: true });
     // os quadros do AI SDK terminam em "\n" simples; o formato antigo usa "\n\n"
     const linhas = buffer.split("\n");
     buffer = linhas.pop() ?? "";
     for (const bruta of linhas) {
+      if (terminou || signal?.aborted) continue; // quadro após terminal/cancelar: descarta
       const linha = bruta.trim();
       if (!linha) continue;
       if (linha.startsWith("event:")) {
@@ -240,8 +271,8 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
             const texto = String(ev.delta);
             if (filtro.deltaSimples(texto)) handlers.onDelta(texto);
           } else filtro.outroQuadro();
-          if (ev.done) { terminou = true; if (filtro.done()) handlers.onDone({ conversationId: ev.conversationId ?? null, model: ev.model }); }
-          if (ev.error && filtro.erro()) handlers.onError(String(ev.error));
+          if (ev.done) { terminou = true; if (filtro.done()) handlers.onDone({ conversationId: ev.conversationId ?? null, model: ev.model, cota: ev.cota ?? null }); }
+          if (ev.error && filtro.erro()) { terminou = true; handlers.onError(String(ev.error)); }
         } catch { /* quadro parcial */ }
         continue;
       }
@@ -300,7 +331,7 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
             }
           }
         }
-        else if (tipo === "3") { if (filtro.erro()) handlers.onError(String(JSON.parse(corpo))); }
+        else if (tipo === "3") { if (filtro.erro()) { terminou = true; handlers.onError(String(JSON.parse(corpo))); } }
         else if (tipo === "d") {
           const meta = JSON.parse(corpo) || {};
           terminou = true;
@@ -310,7 +341,8 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
     }
   }
   desligarStream();
-  if (!recebeu && !terminou) { handlers.onError("Nao foi possivel responder agora."); return "erro"; }
+  if (signal?.aborted) { notificarAbort(); return "abortado"; }
+  if (!recebeu && !terminou) { handlers.onError("Não foi possível responder agora. Tente de novo em instantes."); return "erro"; }
   if (recebeu && !terminou) {
     handlers.onIncompleto?.("A conexão caiu antes do fim. O que já chegou está aqui.");
     return "parcial";
@@ -318,22 +350,31 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
   return "ok";
 }
 
-/** Auth por código de 12 dígitos (modelo do site real). */
+/** Auth por código de 12 dígitos (modelo do site real). NUNCA lança:
+ *  falha de rede/timeout vira {ok:false,error} (loading eterno no
+ *  login/cadastro por código era exatamente a falta deste catch). */
 export async function codeAuth(action, payload = {}, token = null) {
-  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth-code`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: SUPA_ANON,
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ action, ...payload }),
-  }, { timeoutMs: 20000 });
-  const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
-  if (data.ok && data.session) {
-    await supabase.auth.setSession({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
+  try {
+    const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth-code`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPA_ANON,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ action, ...payload }),
+    }, { timeoutMs: 20000 });
+    const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
+    if (data.ok && data.session) {
+      await supabase.auth.setSession({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
+    }
+    return data;
+  } catch (e) {
+    const msg = e?.name === "TimeoutError"
+      ? "O servidor demorou demais para responder. Tente de novo."
+      : "Sem conexão com o servidor. Tente de novo.";
+    return { ok: false, error: msg, erro: msg };
   }
-  return data;
 }
 
 /** Chamadas da API nova de conta (função `auth`, v39+): /functions/v1/auth?action=… */
@@ -366,6 +407,8 @@ export function setModelList(list) { MODEL_LIST = Array.isArray(list) ? list : [
 /** Chama streamChat e, se o modelo falhar sem produzir texto, tenta o proximo da reserva. */
 export async function streamChatAuto({ conversationId, content, model, modo, continuar, signal, anexos, ferramenta, agente }, handlers) {
   const { fallbackChain } = await import("./models.js");
+  if (signal?.aborted) { handlers.onAbort?.(); return; }
+  const vivo = () => !signal?.aborted;
   if (!MODEL_LIST.length) {
     try { const d = await buscarModelos(); if (d?.ok && Array.isArray(d.models) && d.models.length) MODEL_LIST = d.models; } catch { /* segue com o escolhido */ }
   }
@@ -383,31 +426,31 @@ export async function streamChatAuto({ conversationId, content, model, modo, con
       // mas dentro da mesma tentativa o retry de rede reutiliza a chave
       streamChat({ conversationId, content, model: tentativa, modo, continuar, signal, anexos, ferramenta, agente, execucaoId: novaExecucaoId() }, {
         onDuplicado: () => resolve({ ok: false, abortado: true }),
-        onTool: (toolEv) => handlers.onTool?.(toolEv),
-        onAtividade: (ev) => handlers.onAtividade?.(ev),
-        onImage: (url) => handlers.onImage?.(url),
-        onMidia: (m) => handlers.onMidia?.(m),
-        onPrint: (p) => handlers.onPrint?.(p),
-        onClima: (d) => handlers.onClima?.(d),
-        onLembrete: (l) => handlers.onLembrete?.(l),
-        onDevtool: (d) => handlers.onDevtool?.(d),
-        onWidget: (s) => handlers.onWidget?.(s),
-        onArquivo: (a) => handlers.onArquivo?.(a),
-        onReason: (txt) => handlers.onReason?.(txt),
-        onEvento: (ev) => handlers.onEvento?.(ev),
+        onTool: (toolEv) => { if (vivo()) handlers.onTool?.(toolEv); },
+        onAtividade: (ev) => { if (vivo()) handlers.onAtividade?.(ev); },
+        onImage: (url) => { if (vivo()) handlers.onImage?.(url); },
+        onMidia: (m) => { if (vivo()) handlers.onMidia?.(m); },
+        onPrint: (p) => { if (vivo()) handlers.onPrint?.(p); },
+        onClima: (d) => { if (vivo()) handlers.onClima?.(d); },
+        onLembrete: (l) => { if (vivo()) handlers.onLembrete?.(l); },
+        onDevtool: (d) => { if (vivo()) handlers.onDevtool?.(d); },
+        onWidget: (s) => { if (vivo()) handlers.onWidget?.(s); },
+        onArquivo: (a) => { if (vivo()) handlers.onArquivo?.(a); },
+        onReason: (txt) => { if (vivo()) handlers.onReason?.(txt); },
+        onEvento: (ev) => { if (vivo()) handlers.onEvento?.(ev); },
         // incompleto também resolve: sem isto a promessa nunca assentava
         // e o send() ficava pendurado para sempre após uma queda no meio
-        onIncompleto: (motivo) => { handlers.onIncompleto?.(motivo); resolve({ ok: false, incompleto: true, erro: motivo }); },
+        onIncompleto: (motivo) => { if (vivo()) handlers.onIncompleto?.(motivo); resolve({ ok: false, incompleto: true, erro: motivo }); },
         onReconectando: (tentativa) => handlers.onReconectando?.(tentativa),
-        onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; handlers.onModelo?.(info); },
-        onPermissao: (perm) => handlers.onPermissao?.(perm),
-        onDelta: (t) => { recebeuTexto = true; handlers.onDelta(t); },
+        onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; if (vivo()) handlers.onModelo?.(info); },
+        onPermissao: (perm) => { if (vivo()) handlers.onPermissao?.(perm); },
+        onDelta: (t) => { if (!vivo()) return; recebeuTexto = true; handlers.onDelta(t); },
         onDone: (info) => resolve({ ok: true, info: info ?? {} }),
         onError: (msg, configured) => resolve({ ok: false, erro: msg, configured }),
         onAbort: () => resolve({ ok: false, abortado: true }),
       });
     });
-    if (r.abortado) { handlers.onAbort?.(); return; }
+    if (r.abortado || signal?.aborted) { handlers.onAbort?.(); return; } // done tardio após cancelar não entrega
     if (r.incompleto) return; // já avisado via onIncompleto; sem fallback nem onError duplicado
     if (r.ok) {
       // modelo usado de verdade (evento "modelo"/meta) vence o pedido

@@ -1,3 +1,4 @@
+import { gravarLocal } from "./consentimento.js";
 // SKYNET · conversas do histórico: normalização, títulos, restauração.
 //
 // Contrato real do backend (supabase/functions/conversations):
@@ -301,8 +302,7 @@ export function guardarConversaAtiva(id, armazenamento = armazenamentoPadrao()) 
   try {
     if (!armazenamento) return false;
     if (!ehUuid(id)) { armazenamento.removeItem(CHAVE_CONVERSA_ATIVA); return false; }
-    armazenamento.setItem(CHAVE_CONVERSA_ATIVA, id);
-    return true;
+    return gravarLocal(CHAVE_CONVERSA_ATIVA, id, armazenamento);
   } catch { return false; }
 }
 

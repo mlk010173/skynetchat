@@ -69,7 +69,7 @@ export function respostaLocal(pedido, dossie) {
 }
 
 /** Pesquisa do zero e devolve resposta local (usado quando nada está pronto). */
-export async function responderLocal(pedido, aoPasso) {
-  const dossie = await pesquisarProfundo(pedido, { aoPasso });
+export async function responderLocal(pedido, aoPasso, opcoes = {}) {
+  const dossie = await pesquisarProfundo(pedido, { aoPasso, signal: opcoes?.signal });
   return { texto: respostaLocal(pedido, dossie), dossie };
 }

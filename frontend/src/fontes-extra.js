@@ -4,18 +4,17 @@
  * Cada função devolve dados já no formato dos artefatos e nunca lança.
  */
 
+import { lancarSeCancelado, sinalComTimeout } from "./conexao.js";
+
 const TIMEOUT = 12000;
 
-async function pegar(url, tipo = "json") {
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), TIMEOUT);
-  try {
-    const r = await fetch(url, { signal: ctl.signal, credentials: "omit" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return tipo === "texto" ? await r.text() : await r.json();
-  } finally {
-    clearTimeout(to);
-  }
+async function pegar(url, tipo = "json", sinal) {
+  lancarSeCancelado(sinal);
+  const r = await fetch(url, { signal: sinalComTimeout(sinal, TIMEOUT), credentials: "omit" });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const dados = tipo === "texto" ? await r.text() : await r.json();
+  lancarSeCancelado(sinal);
+  return dados;
 }
 
 const recortarJson = (t) => {
@@ -41,7 +40,7 @@ const recortarJson = (t) => {
   throw new Error("json incompleto");
 };
 
-const ler = (alvo, tipo = "json") => pegar("https://r.jina.ai/" + alvo, "texto").then((t) => {
+const ler = (alvo, tipo = "json", sinal) => pegar("https://r.jina.ai/" + alvo, "texto", sinal).then((t) => {
   if (tipo === "texto") return t;
   return recortarJson(t);
 });
@@ -56,9 +55,11 @@ const quando = (seg) => {
 };
 
 /* ------------------------------------------------------------- Hacker News */
-export async function hackernews(q = "inteligência artificial", limite = 6) {
+export async function hackernews(q = "inteligência artificial", limite = 6, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
-    const d = await pegar(`https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&tags=story&hitsPerPage=${limite}`);
+    const d = await pegar(`https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&tags=story&hitsPerPage=${limite}`, "json", sinal);
     return (d.hits || []).map((h) => ({
       titulo: h.title || h.story_title || "",
       url: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`,
@@ -68,18 +69,18 @@ export async function hackernews(q = "inteligência artificial", limite = 6) {
       quando: quando(h.created_at_i),
       autor: h.author,
     }));
-  } catch {
-    return [];
-  }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
 /* ------------------------------------------------------------------ GitHub */
-export async function github(q = "agents", limite = 6) {
+export async function github(q = "agents", limite = 6, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
     const alvo = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=${limite}`;
     let d = null;
-    try { d = await pegar(alvo); } catch { }
-    if (!d || !d.items) d = await ler(alvo);
+    try { d = await pegar(alvo, "json", sinal); } catch { lancarSeCancelado(sinal); }
+    if (!d || !d.items) d = await ler(alvo, "json", sinal);
     return (d.items || []).map((r) => ({
       titulo: r.full_name,
       url: r.html_url,
@@ -91,15 +92,15 @@ export async function github(q = "agents", limite = 6) {
       topicos: (r.topics || []).slice(0, 4),
       licenca: (r.license && r.license.spdx_id) || "",
     }));
-  } catch {
-    return [];
-  }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
 /* -------------------------------------------------------------------- arXiv */
-export async function papers(q = "agent", limite = 5) {
+export async function papers(q = "agent", limite = 5, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
-    const d = await pegar(`https://api.openalex.org/works?search=${encodeURIComponent(q)}&per_page=${limite}&sort=publication_date:desc`);
+    const d = await pegar(`https://api.openalex.org/works?search=${encodeURIComponent(q)}&per_page=${limite}&sort=publication_date:desc`, "json", sinal);
     return (d.results || []).map((w) => ({
       titulo: (w.title || "").trim(),
       url: w.doi ? w.doi.replace("https://doi.org/", "https://doi.org/") : (w.id || ""),
@@ -110,15 +111,15 @@ export async function papers(q = "agent", limite = 5) {
       citacoes: Number(w.cited_by_count) || 0,
       aberto: !!(w.open_access && w.open_access.is_oa),
     })).filter((p) => p.titulo);
-  } catch {
-    return [];
-  }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
 /* --------------------------------------------------------- Stack Overflow */
-export async function stackoverflow(q = "javascript", limite = 5) {
+export async function stackoverflow(q = "javascript", limite = 5, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
-    const d = await pegar(`https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(q)}&site=stackoverflow&pagesize=${limite}&filter=default`);
+    const d = await pegar(`https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(q)}&site=stackoverflow&pagesize=${limite}&filter=default`, "json", sinal);
     return (d.items || []).map((i) => ({
       titulo: i.title,
       url: i.link,
@@ -129,9 +130,7 @@ export async function stackoverflow(q = "javascript", limite = 5) {
       quando: quando(i.last_activity_date),
       tags: (i.tags || []).slice(0, 3),
     }));
-  } catch {
-    return [];
-  }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
 /* ------------------------------------------------- cripto, câmbio e pacotes */
@@ -143,37 +142,39 @@ const CRIPTO_IDS = {
 
 const PARES = { bitcoin: ["BTCUSDT", "BTC"], ethereum: ["ETHUSDT", "ETH"], solana: ["SOLUSDT", "SOL"], xrp: ["XRPUSDT", "XRP"], dogecoin: ["DOGEUSDT", "DOGE"], cardano: ["ADAUSDT", "ADA"], binancecoin: ["BNBUSDT", "BNB"] };
 
-export async function cripto(q = "bitcoin") {
+export async function cripto(q = "bitcoin", opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const alvo = String(q || "").toLowerCase();
   const achados = Object.keys(PARES).filter((k) => alvo.includes(k) || (k === "bitcoin" && /\bbtc\b/.test(alvo)) || (k === "ethereum" && /\beth\b/.test(alvo)));
   const ids = [...new Set(achados.length ? achados : ["bitcoin", "ethereum", "solana"])].slice(0, 4);
 
   // provedor 1: CoinGecko (preço, real e market cap)
   try {
-    const d = await pegar(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.join(",")}&vs_currencies=usd,brl&include_24hr_change=true&include_market_cap=true`);
+    const d = await pegar(`https://api.coingecko.com/api/v3/simple/price?ids=${ids.join(",")}&vs_currencies=usd,brl&include_24hr_change=true&include_market_cap=true`, "json", sinal);
     const itens = Object.entries(d || {}).map(([id, v]) => ({
       nome: id, usd: num(v.usd), brl: num(v.brl), variacao: num(v.usd_24h_change), marketCap: num(v.usd_market_cap),
     }));
     if (itens.length) return itens;
-  } catch { }
+  } catch { lancarSeCancelado(sinal); }
 
   // provedor 2: Binance (só dólar e variação, mas quase nunca cai)
   try {
     const itens = [];
     for (const id of ids) {
       const par = (PARES[id] && PARES[id][0]) || "BTCUSDT";
-      const t = await pegar(`https://api.binance.com/api/v3/ticker/24hr?symbol=${par}`);
+      const t = await pegar(`https://api.binance.com/api/v3/ticker/24hr?symbol=${par}`, "json", sinal);
       itens.push({ nome: id, usd: num(t.lastPrice), brl: 0, variacao: num(t.priceChangePercent), marketCap: 0 });
     }
     return itens;
-  } catch {
-    return [];
-  }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
-export async function cambio(q = "") {
+export async function cambio(q = "", opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
-    const d = await pegar("https://open.er-api.com/v6/latest/USD");
+    const d = await pegar("https://open.er-api.com/v6/latest/USD", "json", sinal);
     const t = d.rates || {};
     const quer = String(q || "").toUpperCase();
     const moedas = ["BRL", "EUR", "GBP", "ARS", "JPY", "CNY", "USD", "CAD", "AUD", "CHF"];
@@ -183,14 +184,14 @@ export async function cambio(q = "") {
       quando: (d.time_last_update_utc || "").slice(5, 16),
       itens: filtradas.slice(0, 8).map((m) => ({ nome: m, valor: num(t[m]) })),
     };
-  } catch {
-    return null;
-  }
+  } catch { lancarSeCancelado(sinal); return null; }
 }
 
-export async function pacote(nome = "react") {
+export async function pacote(nome = "react", opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   try {
-    const d = await pegar(`https://registry.npmjs.org/${encodeURIComponent(nome)}/latest`);
+    const d = await pegar(`https://registry.npmjs.org/${encodeURIComponent(nome)}/latest`, "json", sinal);
     return {
       nome: d.name,
       versao: d.version,
@@ -201,7 +202,5 @@ export async function pacote(nome = "react") {
       dependencias: Object.keys(d.dependencies || {}).length,
       url: `https://www.npmjs.com/package/${d.name}`,
     };
-  } catch {
-    return null;
-  }
+  } catch { lancarSeCancelado(sinal); return null; }
 }

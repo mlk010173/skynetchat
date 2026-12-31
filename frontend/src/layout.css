@@ -1,5 +1,5 @@
 /* ============================================================================
-   LAYOUT · coluna única (hero, conversa, barra de modo e composer)
+   LAYOUT · coluna única (hero, conversa e composer)
    Última camada da cascata (importada depois de refino.css).
    Causa medida: o composer ficava 124px à direita porque duas regras somavam
    centralização (margin-inline:auto em refino.css + left:50%/translateX em
@@ -10,7 +10,6 @@
 /* uma largura só, centralizada por margin e nada além disso */
 .hero,
 .thread,
-.modo-barra,
 .barra-agente {
   width: 100%;
   max-width: var(--sk-col);
@@ -161,8 +160,6 @@
 .stage, .thread, .bubble { min-width: 0; }
 .bubble { overflow-wrap: anywhere; }
 .bubble pre, .bubble table { max-width: 100%; overflow-x: auto; }
-.modo-barra { flex-wrap: wrap; }
-.modo-nota { min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 560px) {
   .modelo-usado { max-width: 38vw; }
   .pm-lista-modelos { max-height: 42vh; }
@@ -312,4 +309,58 @@
   .bubble-actions button, .bubble-actions a,
   .st-ctrl, .st-controles button { min-height: 40px; }
   .barra-agente button { min-height: 40px; padding-block: 8px; }
+  /* design/animacao: alvos secundarios que ficaram <40px no toque */
+  .hist-filtro { min-height: 40px; }
+  .hist-acao { min-width: 40px; }
+  .aa-toast-fechar { min-width: 40px; min-height: 40px; }
+  .wg-galeria-x { width: 36px; height: 36px; }
+  .composer-ativo { min-height: 36px; }
+  .composer-ativo button { width: 32px; height: 32px; }
 }
+
+/* P0 scroll: body é overflow:hidden (chat), então cada página interna
+   precisa da própria rolagem — Arquivo, Widgets, Permissões, Sandbox,
+   Lembretes, Devtool e Computador cortavam conteúdo em altura curta. */
+.arquivo-pagina, .wg-shell, .tela-permissoes, .sbx, .lem-page, .dev-page, .pc-page {
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Artefato click-to-run: nada executa antes do clique. */
+.art-parado {
+  display: grid; place-items: center; gap: 12px;
+  padding: 28px 18px; text-align: center;
+}
+.art-parado p { margin: 0; max-width: 420px; font-size: 13px; line-height: 1.5; color: var(--sk-fg-3, #a3a3a3); }
+.art-executar {
+  min-height: 44px; padding: 0 20px; border-radius: 999px; cursor: pointer;
+  border: 1px solid rgba(255,77,77,.45); background: rgba(255,77,77,.12);
+  color: var(--sk-fg, #f4f4f5); font: inherit; font-size: 14px; font-weight: 600;
+}
+.art-executar:hover { background: rgba(255,77,77,.2); }
+/* sidebar honesta por plano: item avançado fora do plano fica visível,
+   rotulado e desabilitado; o upgrade é o caminho, não a página que recusa */
+.drawer-item.dl-bloqueado { opacity: 0.55; cursor: not-allowed; }
+.drawer-item.dl-bloqueado:hover { background: transparent; }
+.drawer-item.dl-upgrade { text-decoration: none; }
+.drawer-item.dl-upgrade .di-title { color: var(--sk-acc, #dc2626); }
+
+/* fila C 2026-12-31: páginas internas roláveis (body é overflow:hidden
+   p/ o chat; sem isto Arquivo/Widgets/Permissões/Sandbox/Lembretes/
+   Devtool/Computador/CRM cortavam o conteúdo em altura curta) */
+.arquivo-pagina, .tela-permissoes, .sbx, .lem-page, .dev-page,
+.tela-crm, .wg-shell, .pc-page, .pagina-ferramentas {
+  height: 100dvh; overflow-y: auto; overscroll-behavior: contain;
+}
+/* mobile: campo <16px faz o iOS dar zoom ao focar; alvo de toque >=48px
+   nos botões principais do topo/composer em ponteiro grosso */
+@media (max-width: 640px) {
+  input, textarea, select { font-size: 16px; }
+}
+@media (pointer: coarse) {
+  .icon-btn { width: 48px; height: 48px; }
+}
+/* cota diária visível no composer (texto real, sem contador inventado) */
+.barra-cota { color: var(--sk-fg-3); }

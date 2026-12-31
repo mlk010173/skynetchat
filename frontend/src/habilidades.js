@@ -1,3 +1,4 @@
+import { gravarLocal } from "./consentimento.js";
 // SKYNET · habilidades de lógica do agente.
 // Funções puras ou quase puras usadas pelo dossiê e pelo painel; nada aqui
 // depende de backend, todas rodam no navegador.
@@ -361,7 +362,7 @@ export function lerRascunho() {
 export function guardarRascunho(texto) {
   try {
     if (!texto || !texto.trim()) localStorage.removeItem(CHAVE_RASCUNHO);
-    else localStorage.setItem(CHAVE_RASCUNHO, JSON.stringify({ texto, quando: new Date().toISOString() }));
+    else gravarLocal(CHAVE_RASCUNHO, JSON.stringify({ texto, quando: new Date().toISOString() }));
   } catch {}
 }
 export function apagarRascunho() {
@@ -381,6 +382,6 @@ export function densidadeSalva() {
 }
 export function guardarDensidade(valor) {
   try {
-    localStorage.setItem("skynet.agente.densidade.v1", valor);
+    gravarLocal("skynet.agente.densidade.v1", valor);
   } catch {}
 }

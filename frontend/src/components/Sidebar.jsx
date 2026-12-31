@@ -7,6 +7,8 @@ import {
   IconSpark, IconWrench, IconClock, IconDatabase,
 } from "./Icons.jsx";
 import { api, contaAuth, getSession } from "../lib.js";
+import { gravarLocal } from "../consentimento.js";
+import { ITENS_AVANCADOS, estadoAvancado, rotuloAvancado } from "../plano-ui.js";
 import {
   atualizarConversa, excluirConversa, normalizarConversas,
   organizarConversas, pastasDasConversas,
@@ -77,7 +79,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   const quemAbriu = useRef(null);
   const alternarGrupo = (t) => setFechados((atual) => {
     const novo = atual.includes(t) ? atual.filter((x) => x !== t) : [...atual, t];
-    try { localStorage.setItem("skynet-menu-fechados", JSON.stringify(novo)); } catch { /* sem storage */ }
+    gravarLocal("skynet-menu-fechados", JSON.stringify(novo));
     return novo;
   });
 
@@ -104,6 +106,25 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
       quemAbriu.current?.focus?.();
     };
   }, [modal, onClose]);
+  // Plano real da conta (tier/role do backend, mesma fonte de /account):
+  // Computador/Inspecionar/Codex são PRO/dev/admin e o free recebe 403
+  // plano_sem_acesso — a sidebar rotula/desabilita em vez de prometer.
+  // null = ainda não confirmado (carregando/erro): não desabilita ninguém.
+  const [plano, setPlano] = useState(null);
+  useEffect(() => {
+    if (!logged) { setPlano(null); return undefined; }
+    let vivo = true;
+    (async () => {
+      const sessao = await getSession().catch(() => null);
+      if (!sessao?.access_token) return;
+      const d = await contaAuth("session", {}, sessao.access_token).catch(() => null);
+      if (vivo && d?.ok && d.user) {
+        setPlano({ tier: String(d.user.tier ?? "free"), role: String(d.user.role ?? "user") });
+      }
+    })();
+    return () => { vivo = false; };
+  }, [logged]);
+  const acessoAvancado = estadoAvancado({ logged, plano });
   const [convs, setConvs] = useState([]);
   const [buscaConv, setBuscaConv] = useState("");
   const [histEstado, setHistEstado] = useState("ocioso"); // ocioso|carregando|erro
@@ -334,6 +355,9 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   useEffect(() => { if (view === "history") loadConvs(); }, [view, loadConvs]);
 
   const abrirItem = (label) => {
+    // Item avançado sem acesso: não navega para a página que só recusaria
+    // (403 plano_sem_acesso); o upgrade fica visível logo abaixo do grupo.
+    if (ITENS_AVANCADOS.has(label) && acessoAvancado === "bloqueado") return;
     onSelect(label);
     if (label === "Histórico de conversas") setView("history");
     else if (label === "Novo chat") onClose();
@@ -490,13 +514,22 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                     <span>{grupo.titulo}</span>
                     <span className="dl-seta" aria-hidden="true">▾</span>
                   </button>
-                  {(buscando || !fechados.includes(grupo.titulo)) && visiveis.map(({ label, desc, tag, icon: Icon }) => (
+                  {(buscando || !fechados.includes(grupo.titulo)) && visiveis.map(({ label, desc, tag, icon: Icon }) => {
+                    const avancado = ITENS_AVANCADOS.has(label)
+                      ? rotuloAvancado(label, acessoAvancado, { logged })
+                      : null;
+                    const bloqueado = Boolean(avancado?.bloqueado);
+                    const tagFinal = avancado ? avancado.tag : tag;
+                    const descFinal = avancado?.desc ?? desc;
+                    return (
                     <button
                       key={label}
                       type="button"
-                      className={`drawer-item ${active === label ? "active" : ""}`}
-                      aria-label={label}
-                      title={label}
+                      className={`drawer-item ${active === label ? "active" : ""}${bloqueado ? " dl-bloqueado" : ""}`}
+                      aria-label={bloqueado ? `${label} (bloqueado no seu plano)` : label}
+                      aria-disabled={bloqueado || undefined}
+                      disabled={bloqueado}
+                      title={bloqueado ? `${label}: não incluído no plano free (PRO/dev/admin)` : label}
                       data-rotulo={label}
                       onClick={() => abrirItem(label)}
                     >
@@ -504,12 +537,28 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                       <span className="di-text">
                         <span className="di-title">
                           {label}
-                          {tag && <em className="tag">{tag}</em>}
+                          {tagFinal && <em className="tag">{tagFinal}</em>}
                         </span>
-                        {desc && <small>{desc}</small>}
+                        {descFinal && <small>{descFinal}</small>}
                       </span>
                     </button>
-                  ))}
+                    );
+                  })}
+                  {grupo.titulo === "Agente" && acessoAvancado === "bloqueado" && (buscando || !fechados.includes(grupo.titulo)) && (
+                    <Link
+                      to={logged ? "/account?tab=assinatura" : "/login"}
+                      className="drawer-item dl-upgrade"
+                      aria-label={logged ? "Ver plano PRO" : "Entrar para ver o plano PRO"}
+                      data-rotulo="Ver plano PRO"
+                      onClick={onClose}
+                    >
+                      <IconZap className="di-icon" />
+                      <span className="di-text">
+                        <span className="di-title">Ver plano PRO</span>
+                        <small>Computador, Inspecionar e Codex são PRO/dev/admin — o free não inclui</small>
+                      </span>
+                    </Link>
+                  )}
                 </div>
               );
             })}

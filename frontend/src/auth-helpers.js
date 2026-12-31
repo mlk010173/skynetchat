@@ -32,3 +32,55 @@ export function destinoSeguro(from, padrao = "/") {
   if (typeof from !== "string" || !from.startsWith("/") || from.startsWith("//")) return padrao;
   return from;
 }
+
+/** Parâmetros sensíveis que link de e-mail pode trazer (nunca ficam na URL). */
+export const PARAMS_SENSIVEIS = [
+  "access_token", "refresh_token", "token_hash", "token", "code",
+  "provider_token", "provider_refresh_token", "type", "expires_at",
+  "expires_in", "error", "error_code", "error_description",
+];
+
+/**
+ * URL sem os parâmetros sensíveis, preservando rota (hash) e o resto.
+ * O token de e-mail saía da barra só depois do setSession — se ele
+ * travasse/falhasse, o token ficava no histórico/log/referrer. Agora a
+ * limpeza é imediata, antes de qualquer await, e cobre search e hash.
+ */
+export function urlSemSegredos(href) {
+  try {
+    const u = new URL(href);
+    for (const nome of PARAMS_SENSIVEIS) u.searchParams.delete(nome);
+    const hash = String(u.hash || "");
+    if (hash) {
+      // link de recuperação pode vir com hash duplo: #/reset-password#access_token=…
+      const semSegundoHash = hash.slice(1).split("#")[0];
+      const [rota, consulta] = semSegundoHash.split("?", 2);
+      const params = new URLSearchParams(consulta || "");
+      // fragmento estilo Supabase: #access_token=...&refresh_token=...
+      if (!consulta && rota.includes("=")) {
+        const soltos = new URLSearchParams(rota);
+        for (const nome of PARAMS_SENSIVEIS) soltos.delete(nome);
+        const resto = soltos.toString();
+        u.hash = resto ? `#${resto}` : "#/";
+      } else {
+        for (const nome of PARAMS_SENSIVEIS) params.delete(nome);
+        const resto = params.toString();
+        u.hash = `#${rota || "/"}${resto ? `?${resto}` : ""}`;
+      }
+    }
+    return u.toString();
+  } catch {
+    return href;
+  }
+}
+
+/**
+ * Base do app respeitando subpath (GitHub Pages: /skynetchat/).
+ * `${origin}/#/login` quebrava o link de confirmação fora da raiz.
+ */
+export function baseDoApp(origin, pathname = "/") {
+  let caminho = String(pathname || "/");
+  if (!caminho.startsWith("/")) caminho = `/${caminho}`;
+  if (!caminho.endsWith("/")) caminho = caminho.slice(0, caminho.lastIndexOf("/") + 1);
+  return `${origin}${caminho}`;
+}

@@ -2,8 +2,12 @@
 // - ArtefatoFrame: transforma um bloco ```html/svg em interface rodando em iframe isolado.
 // - NavegadorAoVivo: captura a página de tempos em tempos e mostra o quadro atualizado.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { gravarLocal } from "./consentimento.js";
+import { SANDBOX_ARTEFATO, documentoArtefato } from "./artefato-doc.js";
+import { apagarChaveDoUsuario, chavePorUsuario } from "./dono-local.js";
 
-const CHAVE_ARTEFATOS = "skynet-artefatos";
+const CHAVE_ARTEFATOS = "skynet.agente.artefatos.v1";
+const CHAVE_LEGADA = "skynet-artefatos"; // sem dono: apagada, nunca migrada
 
 function hashSimples(texto) {
   let h = 5381;
@@ -13,13 +17,14 @@ function hashSimples(texto) {
 
 function salvarArtefato(html) {
   try {
-    const bruto = localStorage.getItem(CHAVE_ARTEFATOS);
+    localStorage.removeItem(CHAVE_LEGADA);
+    const bruto = localStorage.getItem(chavePorUsuario(CHAVE_ARTEFATOS));
     const lista = bruto ? JSON.parse(bruto) : [];
     const id = hashSimples(html);
     if (lista.some((a) => a.id === id)) return id;
     const titulo = (html.match(/<title[^>]*>([^<]{0,80})<\/title>/i)?.[1] || "").trim() || "artefato";
     lista.unshift({ id, titulo, html, em: new Date().toISOString() });
-    localStorage.setItem(CHAVE_ARTEFATOS, JSON.stringify(lista.slice(0, 30)));
+    gravarLocal(chavePorUsuario(CHAVE_ARTEFATOS), JSON.stringify(lista.slice(0, 30)));
     return id;
   } catch { return null; }
 }
@@ -30,19 +35,18 @@ export function ArtefatoFrame({ html, linguagem = "html" }) {
   const [verCodigo, setVerCodigo] = useState(false);
   const [versao, setVersao] = useState(0);
   const [salvo, setSalvo] = useState("");
+  // Click-to-run: HTML/SVG do modelo não executa sozinho (nem no stream).
+  const [rodando, setRodando] = useState(false);
   const ref = useRef(null);
 
-  const doc = useMemo(() => {
-    const base = '<base target="_blank">';
-    if (linguagem === "svg") {
-      return `<!doctype html><html><head><meta charset="utf-8">${base}<style>html,body{margin:0;height:100%;display:grid;place-items:center;background:#0b0b0c}svg{max-width:100%;max-height:100%}</style></head><body>${html}</body></html>`;
-    }
-    const temDoc = /<html[\s>]/i.test(html);
-    const comBase = html.replace(/<head([^>]*)>/i, `<head$1>${base}`);
-    return temDoc ? comJoin(comBase) : `<!doctype html><html><head><meta charset="utf-8">${base}<meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;min-height:100%;font-family:system-ui,sans-serif;background:#0b0b0c;color:#f4f4f5}</style></head><body>${html}</body></html>`;
-  }, [html, linguagem]);
+  const doc = useMemo(() => documentoArtefato(html, linguagem), [html, linguagem]);
 
-  useEffect(() => { const id = salvarArtefato(doc); if (id) setSalvo(id); }, [doc]);
+  // Só guarda no navegador depois que a pessoa manda rodar.
+  useEffect(() => {
+    if (!rodando) return;
+    const id = salvarArtefato(doc);
+    if (id) setSalvo(id);
+  }, [doc, rodando]);
 
   const baixar = () => {
     const a = document.createElement("a");
@@ -58,7 +62,7 @@ export function ArtefatoFrame({ html, linguagem = "html" }) {
       ref={ref}
       title="Artefato"
       className={`art-frame ${alto ? "art-cheio" : ""}`}
-      sandbox="allow-scripts allow-forms allow-popups allow-modals allow-same-origin"
+      sandbox={SANDBOX_ARTEFATO}
       srcDoc={doc}
       loading="lazy"
     />
@@ -70,19 +74,24 @@ export function ArtefatoFrame({ html, linguagem = "html" }) {
         <span className="art-selo">interface ao vivo</span>
         <span className="art-nome">{linguagem.toUpperCase()}</span>
         <div className="art-acoes">
-          <button type="button" onClick={() => setVersao((v) => v + 1)} title="Recarregar">↻</button>
-          <button type="button" onClick={() => setExpandido((v) => !v)} title="Tamanho">{expandido ? "⤡" : "⤢"}</button>
+          <button type="button" onClick={() => { if (rodando) setVersao((v) => v + 1); else setRodando(true); }} title={rodando ? "Recarregar" : "Executar"}>↻</button>
+          <button type="button" onClick={() => { setRodando(true); setExpandido((v) => !v); }} title="Tamanho">{expandido ? "⤡" : "⤢"}</button>
           <button type="button" onClick={() => setVerCodigo((v) => !v)} title="Ver o código">{verCodigo ? "▤" : "</>"}</button>
           <button type="button" onClick={baixar} title="Baixar .html">↓</button>
         </div>
       </div>
       {verCodigo ? (
         <pre className="art-codigo"><code>{html}</code></pre>
-      ) : (
+      ) : rodando ? (
         <div className="art-tela">{quadro(false)}</div>
+      ) : (
+        <div className="art-tela art-parado">
+          <p>Interface gerada pela IA, ainda não executada. Ela roda isolada, sem acesso à sua conta nem à rede.</p>
+          <button type="button" className="art-executar" onClick={() => setRodando(true)}>▶ Executar artefato</button>
+        </div>
       )}
       {salvo ? <p className="art-nota">guardado no seu navegador · artefato {salvo}</p> : null}
-      {expandido ? (
+      {expandido && rodando ? (
         <div className="art-overlay" role="dialog" aria-label="Artefato em tela cheia" onClick={() => setExpandido(false)}>
           <div className="art-overlay-caixa" onClick={(e) => e.stopPropagation()}>
             {quadro(true)}
@@ -93,8 +102,6 @@ export function ArtefatoFrame({ html, linguagem = "html" }) {
     </div>
   );
 }
-
-function comJoin(x) { return x; }
 
 /** Captura a página em intervalos e atualiza o quadro, com selo ao vivo. */
 export function NavegadorAoVivo({ alvo, inicial, provedor = "" }) {
@@ -170,5 +177,14 @@ export function NavegadorAoVivo({ alvo, inicial, provedor = "" }) {
 }
 
 export function listarArtefatos() {
-  try { return JSON.parse(localStorage.getItem(CHAVE_ARTEFATOS) || "[]"); } catch { return []; }
+  try {
+    localStorage.removeItem(CHAVE_LEGADA);
+    return JSON.parse(localStorage.getItem(chavePorUsuario(CHAVE_ARTEFATOS)) || "[]");
+  } catch { return []; }
+}
+
+/** Logout/troca de conta: apaga os artefatos locais daquele dono (e o legado). */
+export function limparArtefatosDoUsuario(dono) {
+  apagarChaveDoUsuario(CHAVE_ARTEFATOS, dono);
+  try { localStorage.removeItem(CHAVE_LEGADA); } catch { /* modo privado */ }
 }
