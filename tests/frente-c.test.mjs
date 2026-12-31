@@ -34,13 +34,13 @@ test('calcular não transforma documento/data/telefone em conta', () => {
 });
 
 /* ---------------------------------------------------------- item 4 */
-test('config.toml: 28 funções de produção, verify_jwt=true só em 3', () => {
+test('config.toml: 28 funções de produção + conectores (deploy pendente), verify_jwt=true só em 4', () => {
   const cfg = ler('supabase/config.toml');
   const blocos = [...cfg.matchAll(/\[functions\.([\w-]+)\]\s*\nverify_jwt = (true|false)/g)]
     .map((m) => [m[1], m[2] === 'true']);
-  assert.equal(blocos.length, 28);
+  assert.equal(blocos.length, 29);
   assert.deepEqual(blocos.filter(([, v]) => v).map(([n]) => n).sort(),
-    ['agent-exec', 'email', 'integracoes']);
+    ['agent-exec', 'conectores', 'email', 'integracoes']);
   const nomes = blocos.map(([n]) => n);
   assert.ok(!nomes.includes('video') && !nomes.includes('mock-llm'),
     'video/mock-llm não estão deployadas: fora do config');

@@ -27,3 +27,14 @@
 .skynet-connector-explorer .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:700px){.skynet-connector-filters{grid-template-columns:1fr}.skynet-connector-check{min-height:30px;padding-left:2px}.skynet-connector-resultline{align-items:flex-start;flex-direction:column}.skynet-connector-header{gap:8px}}
 @media(prefers-reduced-motion:reduce){.skynet-connector-card{transition:none}.skynet-connector-card:hover{transform:none}}
+.skynet-connector-status.ativo{color:#22c55e;border-color:rgba(34,197,94,.5)}
+.skynet-connector-status.chave{color:#f59e0b;border-color:rgba(245,158,11,.5)}
+.skynet-connector-status.instancia{color:#38bdf8;border-color:rgba(56,189,248,.5)}
+.skynet-connector-status.invalido{color:#ef4444;border-color:rgba(239,68,68,.5)}
+.skynet-connector-note{font-size:.72rem;line-height:1.5;color:var(--muted,var(--sk-fg-3));margin:0}
+.skynet-connector-test{background:transparent;border:1px solid var(--sk-acc);color:var(--sk-acc-hi);border-radius:8px;padding:5px 10px;font:inherit;font-size:.72rem;font-weight:700;cursor:pointer}
+.skynet-connector-test:disabled{opacity:.55;cursor:wait}
+.skynet-connector-result{font-size:.74rem;line-height:1.5;margin:0;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
+.skynet-connector-result.ok{color:#86efac;background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.3)}
+.skynet-connector-result.erro{color:#fca5a5;background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.3)}
+.skynet-connector-condicoes{font-size:.72rem;line-height:1.5;color:#fbbf24;margin:0}

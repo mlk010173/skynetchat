@@ -48,9 +48,10 @@ import { Lightbox } from "../widgets/avancado.jsx";
 import Traco from "../components/Traco.jsx";
 import { ActivityTimeline, SourcesPanel, StreamingStatus, GenerationControls, ResponseStream } from "../components/Streaming.jsx";
 import { criarGerenciador, resumoSeguro as resumoDasAtividades } from "../eventos.js";
-import { AgentActivityManager, Toasts } from "../components/agent-activity/AgentActivity.jsx";
+import { AgentActivityManager, SkeletonLoader, Toasts } from "../components/agent-activity/AgentActivity.jsx";
 import {
-  adicionarToast, aplicarEvento as aplicarEventoAtividade, estadoInicialAtividade,
+  adicionarToast, aplicarEvento as aplicarEventoAtividade, aplicarEventoAoVivo,
+  estadoInicialAtividade,
   expirarToasts, removerToast,
 } from "../agent-activity/atividade.js";
 import { associarHistoricoMensagens, buscarHistoricoAtividade } from "../agent-activity/replay.js";
@@ -171,6 +172,7 @@ export default function Home() {
   const [acaoSheet, setAcaoSheet] = useState(null);
   const [messages, setMessages] = useState([]);
   const [busy, setBusy] = useState(false);
+  const [carregandoConversa, setCarregandoConversa] = useState(false);
   const [segundosAoVivo, setSegundosAoVivo] = useState(0);
   const [ph, setPh] = useState(0);
   const [logged, setLogged] = useState(false);
@@ -271,8 +273,8 @@ export default function Home() {
   const gerenteRef = useRef(null); // um gerenciador de eventos por geração
   const lendoAntigoRef = useRef(false);
 
-  const say = useCallback((m, tipo = "info") => {
-    setToasts((t) => adicionarToast(t, { tipo, mensagem: String(m || "") }));
+  const say = useCallback((m, tipo = "info", id = null) => {
+    setToasts((t) => adicionarToast(t, { id, tipo, mensagem: String(m || "") }));
   }, []);
   useEffect(() => {
     if (!toasts.length) return undefined;
@@ -742,6 +744,18 @@ export default function Home() {
       }]);
       setBusy(true);
       await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: abortRef.current?.signal }, {
+        // a resposta fundamentada é uma execução real: sem onAtividade os
+        // eventos dela eram descartados e só apareciam (talvez) no replay
+        onAtividade: (ev) => setMessages((prev) => {
+          const i = prev.findIndex((m) => m.mid === mid2);
+          if (i < 0) return prev;
+          const atual = prev[i].atividadeEventos || estadoInicialAtividade({ conversationId: convIdRef.current });
+          const proximo = aplicarEventoAoVivo(atual, ev);
+          if (proximo === atual) return prev;
+          const copy = [...prev];
+          copy[i] = { ...copy[i], atividadeEventos: proximo };
+          return copy;
+        }),
         onDelta: (delta) => setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
@@ -802,7 +816,7 @@ export default function Home() {
         const i = prev.findIndex((m) => m.mid === mid);
         if (i < 0) return prev;
         const atual = prev[i].atividadeEventos || estadoInicialAtividade({ conversationId: convIdRef.current });
-        const proximo = aplicarEventoAtividade(atual, ev);
+        const proximo = aplicarEventoAoVivo(atual, ev);
         if (proximo === atual) return prev;
         const copy = [...prev];
         copy[i] = { ...copy[i], atividadeEventos: proximo };
@@ -1048,8 +1062,30 @@ export default function Home() {
         // a resposta terminou sem base: se a pesquisa trouxe fontes, refaz com elas
         void talvezFundamentar();
       },
-      onReconectando: () => {
-        say("A conexão oscilou. Tentando retomar sem repetir o que já chegou.");
+      onReconectando: (tentativa = 1) => {
+        // id fixo: reconexões seguidas substituem o aviso, não empilham
+        say("A conexão oscilou. Tentando retomar sem repetir o que já chegou.", "info", "reconectando");
+        // e entra no feed da mensagem como connection.reconnecting (evento
+        // local real, como o cancelamento): sem isso o status dinâmico
+        // seguia mostrando a etapa anterior durante a espera do backoff.
+        setMessages((prev) => {
+          const i = prev.findIndex((m) => m.mid === mid);
+          if (i < 0) return prev;
+          const atual = prev[i].atividadeEventos
+            || estadoInicialAtividade({ conversationId: convIdRef.current });
+          const proximo = aplicarEventoAtividade(atual, {
+            event_id: `local-reconectando-${mid}-${tentativa}`,
+            task_id: atual.taskId ?? null,
+            conversation_id: atual.conversationId ?? convIdRef.current ?? null,
+            type: "connection.reconnecting", status: "retrying",
+            title: "Reconectando", message: "A conexão oscilou; tentando retomar.",
+            icon: "plug", timestamp: new Date().toISOString(),
+          });
+          if (proximo === atual) return prev;
+          const copy = [...prev];
+          copy[i] = { ...copy[i], atividadeEventos: proximo };
+          return copy;
+        });
         void replayAtividade(convIdRef.current);
       },
       onIncompleto: (motivo) => {
@@ -1062,10 +1098,25 @@ export default function Home() {
             ...last,
             incompleto: true,
             erroStream: motivo || "A conexão caiu antes do fim.",
+            // sem isto o feed ficava "processando" para sempre com o
+            // stream já morto; waiting é o estado real (dá para continuar)
+            // e o replay abaixo pode trocar pelo desfecho persistido
+            atividadeEventos: last.atividadeEventos?.eventos?.length &&
+              !last.atividadeEventos.eventos.some((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type))
+              ? aplicarEventoAtividade(last.atividadeEventos, {
+                event_id: `local-espera-${last.mid || "msg"}-${Date.now()}`,
+                task_id: last.atividadeEventos.taskId ?? null,
+                conversation_id: last.atividadeEventos.conversationId ?? convIdRef.current ?? null,
+                type: "agent.waiting", status: "waiting",
+                title: "Aguardando reconexão", message: motivo || "A conexão caiu antes do fim.",
+                icon: "clock", timestamp: new Date().toISOString(),
+              })
+              : last.atividadeEventos,
             traco: encerrarTraco(last.traco || tracoVazio(), "incompleto"),
           };
           return copy;
         });
+        void replayAtividade(convIdRef.current);
       },
       onError: async (message) => {
         const aviso = `> O servidor do chat não respondeu (${String(message || "erro").slice(0, 60)}). Montando a resposta aqui no navegador com as fontes reais…`;
@@ -1077,6 +1128,21 @@ export default function Home() {
               ...last,
               text: aviso,
               local: true,
+              // encerra a atividade (ex.: reconectando) que ficou ativa:
+              // sem terminal, o status seguiria "tentando de novo" para
+              // sempre sobre a resposta local. Se já há terminal do agente
+              // (completed/failed/cancelled), não inventa um segundo desfecho.
+              atividadeEventos: last.atividadeEventos?.eventos?.length &&
+                !last.atividadeEventos.eventos.some((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type))
+                ? aplicarEventoAtividade(last.atividadeEventos, {
+                  event_id: `local-falha-${mid}-${Date.now()}`,
+                  task_id: last.atividadeEventos.taskId ?? null,
+                  conversation_id: last.atividadeEventos.conversationId ?? convIdRef.current ?? null,
+                  type: "agent.failed", status: "failed",
+                  title: "Falhou", message: "Sem conexão com o servidor.",
+                  icon: "error", timestamp: new Date().toISOString(),
+                })
+                : last.atividadeEventos,
               traco: encerrarTraco(aplicarEvento(last.traco || tracoVazio(), { tipo: "erro", chave: "gerando", detalhe: "servidor sem resposta · montando local" })),
             };
           }
@@ -1460,7 +1526,10 @@ export default function Home() {
         logged={logged} onLogout={async () => { await supabase.auth.signOut(); setLogged(false); setActive("Novo chat"); say("Sessão encerrada."); }}
         say={say}
         onOpenConv={async (id) => {
-          const data = await api(`conversations?id=${id}`);
+          setCarregandoConversa(true);
+          const data = await api(`conversations?id=${id}`)
+            .catch(() => ({ ok: false }))
+            .finally(() => setCarregandoConversa(false));
           if (data.ok && Array.isArray(data.messages)) {
             convIdRef.current = id;
             setMessages(data.messages.map((m) => {
@@ -1468,6 +1537,7 @@ export default function Home() {
               const quadro = m.payload?.quadro;
               return {
                 role: m.role,
+                id: m.id ?? null,
                 text: m.content,
                 created_at: m.created_at,
                 ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
@@ -1601,7 +1671,11 @@ export default function Home() {
             </div>
             <span className="modo-nota">{modo === "4.5" ? "ferramentas e navegação liberadas" : "respostas rápidas, sem agente"}</span>
           </section>
-        {messages.length === 0 ? (
+        {carregandoConversa ? (
+          <section className="thread" aria-label="Carregando conversa">
+            <SkeletonLoader linhas={4} rotulo="Carregando conversa…" />
+          </section>
+        ) : messages.length === 0 ? (
           <section className="hero">
             {climaHome.posicao === "antes" ? <ClimaHome /> : null}
             <p className="hero-eyebrow">INTELIGÊNCIA OPERACIONAL · AO VIVO</p>
@@ -1693,7 +1767,11 @@ export default function Home() {
                       />
                     )}
                     {message.role === "assistant" && message.atividadeEventos?.eventos?.length > 0 && (
-                      <AgentActivityManager estado={message.atividadeEventos} compacto />
+                      <AgentActivityManager
+                        key={message.mid || message.atividadeEventos.taskId || message.id || index}
+                        estado={message.atividadeEventos}
+                        compacto
+                      />
                     )}
                     {message.role === "assistant" && !(message.atividadeEventos?.eventos?.length > 0) && message.passos && message.passos.length > 0 && (() => {
                       const viva = message.passos.some((p) => p.estado === "executando");

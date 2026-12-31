@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Generate a transparent, declarative catalog (not fake/live integrations)."""
+"""Generate a transparent, declarative catalog (not fake/live integrations).
+
+ATENÇÃO (2026-12-31): este gerador emite tudo como catalog_only e APAGA a
+classificação auditada. Depois de rodar, rode obrigatoriamente:
+    node scripts/classificar-conectores.mjs
+Ver docs/conectores-publicos.md.
+"""
 import json
 from pathlib import Path
 
@@ -34,6 +40,30 @@ HOMEPAGES = {
 "OpenAI":"https://platform.openai.com/docs", "Anthropic Claude":"https://docs.anthropic.com", "Google Gemini":"https://ai.google.dev/gemini-api/docs", "Google AI Studio":"https://aistudio.google.com", "Hugging Face":"https://huggingface.co/docs", "NVIDIA NIM":"https://docs.nvidia.com/nim", "Groq":"https://console.groq.com/docs", "OpenRouter":"https://openrouter.ai/docs", "GitHub":"https://docs.github.com", "GitLab":"https://docs.gitlab.com", "Supabase":"https://supabase.com/docs", "Vercel":"https://vercel.com/docs", "Render":"https://docs.render.com", "Netlify":"https://docs.netlify.com", "Cloudflare":"https://developers.cloudflare.com", "Notion":"https://developers.notion.com", "Google Sheets":"https://developers.google.com/sheets/api", "Google Calendar":"https://developers.google.com/calendar/api", "Gmail":"https://developers.google.com/gmail/api", "Slack":"https://api.slack.com", "Discord":"https://discord.com/developers/docs", "Telegram Bot API":"https://core.telegram.org/bots/api", "WhatsApp Business Cloud API":"https://developers.facebook.com/docs/whatsapp/cloud-api", "Stripe":"https://docs.stripe.com", "PayPal":"https://developer.paypal.com/docs", "Mercado Pago":"https://www.mercadopago.com.br/developers", "Shopify":"https://shopify.dev/docs", "WooCommerce":"https://woocommerce.github.io/woocommerce-rest-api-docs", "n8n":"https://docs.n8n.io", "Zapier":"https://docs.zapier.com", "Make":"https://developers.make.com", "Pipedream":"https://pipedream.com/docs", "Playwright":"https://playwright.dev/docs", "Puppeteer":"https://pptr.dev", "MCP Server":"https://modelcontextprotocol.io", "Google Analytics 4":"https://developers.google.com/analytics", "PostHog":"https://posthog.com/docs", "Auth0":"https://auth0.com/docs", "Clerk":"https://clerk.com/docs", "Firebase Auth":"https://firebase.google.com/docs/auth", "Open-Meteo":"https://open-meteo.com/en/docs", "OpenWeather":"https://openweathermap.org/api", "Mapbox":"https://docs.mapbox.com", "Wikipedia API":"https://www.mediawiki.org/wiki/API:Main_page", "NewsAPI":"https://newsapi.org/docs", "Sentry":"https://docs.sentry.io", "Datadog":"https://docs.datadoghq.com", "Grafana":"https://grafana.com/docs", "MongoDB Atlas":"https://www.mongodb.com/docs/atlas", "PostgreSQL":"https://www.postgresql.org/docs", "Redis":"https://redis.io/docs", "Pinecone":"https://docs.pinecone.io", "Qdrant":"https://qdrant.tech/documentation", "Weaviate":"https://docs.weaviate.io", "Resend":"https://resend.com/docs", "SendGrid":"https://www.twilio.com/docs/sendgrid", "Twilio":"https://www.twilio.com/docs", "HubSpot":"https://developers.hubspot.com/docs", "Salesforce":"https://developer.salesforce.com/docs", "Jira":"https://developer.atlassian.com/cloud/jira/platform/rest/v3", "Linear":"https://developers.linear.app/docs", "Google Maps Platform":"https://developers.google.com/maps/documentation", "Google Cloud Vision":"https://cloud.google.com/vision/docs", "AWS Textract":"https://docs.aws.amazon.com/textract", "Cloudinary":"https://cloudinary.com/documentation", "Dropbox":"https://www.dropbox.com/developers/documentation", "Google Drive":"https://developers.google.com/drive/api", "Microsoft OneDrive":"https://learn.microsoft.com/onedrive/developer", "BigQuery":"https://cloud.google.com/bigquery/docs", "Snowflake":"https://docs.snowflake.com", "Airtable":"https://airtable.com/developers/web/api/introduction", "WordPress":"https://developer.wordpress.org/rest-api", "Figma":"https://developers.figma.com/docs", "Canva":"https://www.canva.dev/docs", "Instagram Graph API":"https://developers.facebook.com/docs/instagram-platform", "YouTube Data API":"https://developers.google.com/youtube/v3", "Reddit API":"https://www.reddit.com/dev/api", "TikTok for Developers":"https://developers.tiktok.com", "OpenTelemetry Collector":"https://opentelemetry.io/docs/collector", "Terraform Cloud":"https://developer.hashicorp.com/terraform/cloud-docs", "Docker Engine":"https://docs.docker.com/engine/api", "Kubernetes":"https://kubernetes.io/docs", "Ollama":"https://github.com/ollama/ollama/blob/main/docs/api.md"
 }
 
+# Metadados honestos dos itens antes marcados só como "sem credencial".
+# kind: service = serviço externo; capability = protocolo/capacidade genérica.
+# access: public_read, conditional_terms, api_key ou capability.
+ACCESS = {
+    "Open-Meteo": ("service", "conditional_terms", "Sem chave só para uso não comercial; limites de 600/min, 5.000/hora, 10.000/dia e 300.000/mês, com atribuição CC BY 4.0. Uso comercial exige plano/chave ou self-host."),
+    "RSS/Atom": ("capability", "public_read", "Capacidade de leitura de feed fornecido pelo usuário; exige proteção SSRF, timeout, limite de tamanho, cache e respeito aos termos da fonte."),
+    "Wikipedia API": ("service", "public_read", "Leitura sem chave com User-Agent descritivo e contato; cliente identificado até 200 req/min, cache e atribuição/licença do conteúdo."),
+    "Wikidata": ("service", "public_read", "Leitura sem chave com User-Agent descritivo e contato; SPARQL tem limites próprios de tempo e concorrência."),
+    "OpenStreetMap": ("service", "conditional_terms", "Nome guarda-chuva, não uma API única; dados, tiles, Nominatim e Overpass têm políticas próprias e atribuição OSM/ODbL."),
+    "Google News RSS": ("service", "conditional_terms", "Feed não documentado, restrito a leitor pessoal e uso pessoal não comercial; não tratar como conector de produto sem licença/termo aplicável."),
+    "BBC RSS": ("service", "conditional_terms", "Feed público para uso individual/não comercial com crédito e sem alterar branding; uso empresarial ou de metadados pede licença."),
+    "PubMed/Entrez": ("service", "public_read", "Sem chave até 3 req/s por IP; chave gratuita sobe para 10 req/s. Identificar ferramenta/contato, cache e backoff em 429."),
+    "Europe PMC": ("service", "public_read", "Sem chave; uso razoável, teto conservador de 10 req/s e 500/min, paginação por cursor e texto completo só do subconjunto aberto."),
+    "arXiv API": ("service", "public_read", "Sem chave; máximo de 1 requisição a cada 3 segundos, uma conexão por vez somando todas as máquinas. Fila serial e cache obrigatórios."),
+    "Open Library": ("service", "public_read", "Sem chave; 1 req/s sem identificação e 3 req/s com User-Agent e contato. Cache e busca em lote; não é backend comercial de alto tráfego."),
+    "Internet Archive": ("service", "public_read", "Leitura e busca sem chave; uso gentil, cache, resultados modestos, backoff em 429/503 e licença por item. Escrita exige credenciais."),
+    "MCP Server": ("capability", "capability", "Capacidade genérica de integração MCP; exige autenticação, sandbox, permissões por ferramenta e confirmação para ações com efeito."),
+    "HTTP API": ("capability", "capability", "Capacidade genérica de chamada HTTP; risco SSRF alto. Só com validação forte de URL/IP, timeout, limite de resposta e segredos no servidor."),
+    "Webhooks": ("capability", "capability", "Capacidade genérica de entrada/saída; exige assinatura/verificação, idempotência, proteção contra replay e logs sem segredo."),
+    "Cron/Scheduler": ("capability", "capability", "Capacidade interna de agendamento, não integração externa."),
+    "Nominatim": ("service", "conditional_terms", "Sem chave na instância pública, mas máximo absoluto de 1 req/s para todo o app, User-Agent/Referer válido, cache e atribuição; sem autocomplete, bulk ou geocodificador genérico de plataforma."),
+    "OpenRouteService": ("service", "api_key", "Exige conta e chave/token, ainda que o plano gratuito tenha cotas por endpoint. Chave só no servidor e teto abaixo da cota."),
+}
+
 out = []
 seen = set()
 for category, names in GROUPS.items():
@@ -53,7 +83,11 @@ for category, names in GROUPS.items():
             mode = 'webhook_http_mcp'
         else:
             mode = 'api_key_or_oauth2'
-        no_credential_names = {"Open-Meteo", "RSS/Atom", "Wikipedia API", "Wikidata", "OpenStreetMap", "Google News RSS", "BBC RSS", "PubMed/Entrez", "Europe PMC", "arXiv API", "Open Library", "Internet Archive", "MCP Server", "HTTP API", "Webhooks", "Cron/Scheduler", "Nominatim", "OpenRouteService"}
+        no_credential_names = {"Open-Meteo", "RSS/Atom", "Wikipedia API", "Wikidata", "OpenStreetMap", "Google News RSS", "BBC RSS", "PubMed/Entrez", "Europe PMC", "arXiv API", "Open Library", "Internet Archive", "MCP Server", "HTTP API", "Webhooks", "Cron/Scheduler", "Nominatim"}
+        kind, access, usage_note = ACCESS.get(
+            name, ("service", "api_key_or_oauth2", None))
+        if name in ACCESS:
+            mode = access
         out.append({
             'id': slug,
             'name': name,
@@ -63,8 +97,11 @@ for category, names in GROUPS.items():
             'requiresSetup': True,
             'credentialsExpected': name not in no_credential_names,
             'officialDocsUrl': home,
+            'kind': kind,
+            'access': access,
+            'usageNote': usage_note,
             'capabilities': ['discover', 'configure_adapter'],
-            'note': 'Catálogo: ainda requer adaptador, credenciais e testes antes de operar.'
+            'note': 'Catálogo: ainda requer adaptador e testes antes de operar.'
         })
 
 payload = {

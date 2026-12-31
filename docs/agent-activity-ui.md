@@ -72,7 +72,11 @@ evento de atividade é **adicional** e chega logo depois do quadro que o gerou
 | `agent.waiting` | `waiting` | `tool` | `enviaFim` de permissão: a execução parou esperando autorização |
 | `agent.completed` | `completed` | `check` | `enviaFim` normal |
 | `agent.failed` | `failed` | `error` | `enviaErro` (uma vez por execução) |
-| `agent.cancelled` | `failed` | `error` | callback `cancel()` do `ReadableStream` (cliente desconectou). **Só persiste** — não há como entregar ao cliente que já saiu |
+| `agent.cancelled` | `cancelled` | `error` | callback `cancel()` do `ReadableStream` (cliente desconectou). **Só persiste** — não há como entregar ao cliente que já saiu |
+
+`agent.planning` com status `completed` significa só que a fase de plano
+terminou — a execução continua; o frontend não fecha o item do agente nem
+mostra 100% por causa dele (só `agent.completed` conclui).
 
 A categoria (`search`/`file`/`code`/`tool`) é decidida pelo **nome real** da
 ferramenta executada. Etapa com estado desconhecido não gera evento (nada
@@ -105,18 +109,27 @@ reconexão do stream (`onReconectando`):
    Supabase já autenticado do frontend (PostgREST com a sessão do usuário;
    quem filtra é a RLS — leitura só do dono). **Nunca** `service_role` no
    navegador. Filtra por `conversation_id` (e `task_id` quando informado),
-   teto de 1000 eventos mais recentes, ordem refeita no cliente
-   (`created_at`, depois `seq` dentro da tarefa). Colunas do banco
+   paginando de 1000 em 1000 (`range`, desempate estável por `event_id`,
+   dedup entre páginas) até o teto de 5000 eventos mais recentes — conversa
+   com mais de 1000 eventos não perde o começo das tarefas recentes.
+   Ordem refeita no cliente (`created_at`, depois `seq` dentro da tarefa).
+   Colunas do banco
    (`event_type`, `created_at`) são mapeadas para o contrato ao vivo
    (`type`, `timestamp`) por `linhaParaEvento`.
 2. **Fail-soft total**: sem sessão, tabela ainda não migrada
-   (404/PGRST205), erro de rede ou exceção devolvem lista vazia e o chat
-   segue só com o ao vivo — nada quebra antes da migration ser aplicada.
+   (404/PGRST205), erro de rede ou exceção na primeira página devolvem
+   lista vazia e o chat segue só com o ao vivo — nada quebra antes da
+   migration ser aplicada. Erro numa página seguinte devolve o parcial
+   já lido.
 3. `associarHistoricoMensagens` agrupa por execução (`task_id`) e mescla
    cada tarefa na mensagem do assistente correspondente com
    `mesclarHistorico` (dedup com o que já chegou ao vivo, isolamento:
-   evento de outra conversa não entra). Como a tabela não guarda
-   `message_id`, o casamento é: mensagem que já carrega aquela `task_id`
+   evento de outra conversa não entra). A coluna `message_id` existe na
+   migration corretiva `20261231020000` (nullable, ainda não preenchida
+   pelo backend nem selecionada pelo replay — selecionar coluna de
+   migration não aplicada derrubaria a leitura); se uma linha vier com
+   `message_id`, ela casa direto com a mensagem dona. Sem ele, o
+   casamento é: mensagem que já carrega aquela `task_id`
    (reconexão no meio do stream); senão a primeira resposta gravada depois
    do fim da execução, sem outra pergunta do usuário no meio — execução
    que falhou e não gerou resposta **não** é colada na resposta do turno
