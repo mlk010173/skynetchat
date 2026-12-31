@@ -60,10 +60,23 @@ export interface GmailResultado {
   is401: boolean;
   data: any;
   response: Response | null;
-  /** Presente quando a falha é de configuração/refresh (erro honesto). */
-  estado?: "pendente_configuracao" | "token_expirado" | "refresh_falhou";
+  /** Presente quando a falha é de configuração/refresh/limite/rede. */
+  estado?: "pendente_configuracao" | "token_expirado" | "refresh_falhou" | "limite_excedido" | "indisponivel";
   error?: string;
   faltando?: string[];
+  statusUpstream?: number;
+  retryAfterSegundos?: number;
+}
+
+/** Retry-After (segundos ou data HTTP) -> segundos, com teto saneado. */
+export function retryAfterSegundos(res: Response | null, agoraMs = Date.now()): number | undefined {
+  const bruto = res?.headers?.get?.("retry-after")?.trim();
+  if (!bruto) return undefined;
+  const n = Number(bruto);
+  if (Number.isFinite(n) && n >= 0) return Math.min(Math.ceil(n), 3600);
+  const quando = Date.parse(bruto);
+  if (Number.isFinite(quando)) return Math.min(Math.max(Math.ceil((quando - agoraMs) / 1000), 0), 3600);
+  return undefined;
 }
 
 export interface GmailDeps {
@@ -81,10 +94,18 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
   const agora = deps.agora ?? (() => Date.now());
   let tokenCache = "";
   let tokenExpiraEm = 0;
-  let renovando: Promise<{ ok: boolean; token?: string; erro?: string }> | null = null;
+  let renovando: Promise<{ ok: boolean; token?: string; erro?: string; status?: number; retryAfterSegundos?: number }> | null = null;
+  // Cooldown pós-falha de refresh: sem isso cada request martela o
+  // endpoint de token do Google (invalid_grant/429 viram tempestade).
+  let refreshFalhouEm = 0;
+  let refreshErro = "";
+  const COOLDOWN_REFRESH_MS = 60_000;
 
-  async function renovar(): Promise<{ ok: boolean; token?: string; erro?: string }> {
+  async function renovar(): Promise<{ ok: boolean; token?: string; erro?: string; status?: number; retryAfterSegundos?: number }> {
     if (renovando) return renovando;
+    if (refreshErro && agora() - refreshFalhouEm < COOLDOWN_REFRESH_MS) {
+      return { ok: false, erro: refreshErro };
+    }
     renovando = (async () => {
       try {
         const corpo = new URLSearchParams({
@@ -103,15 +124,18 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
         try { data = await res.json(); } catch { data = null; }
         if (!res.ok || !data?.access_token) {
           // Só o código de erro do Google (ex.: invalid_grant); nunca segredo.
-          const codigo = typeof data?.error === "string" ? data.error : `http_${res.status}`;
-          return { ok: false, erro: codigo };
+          const codigo = typeof data?.error === "string" ? data.error.slice(0, 80) : `http_${res.status}`;
+          refreshErro = codigo; refreshFalhouEm = agora();
+          return { ok: false, erro: codigo, status: res.status, retryAfterSegundos: retryAfterSegundos(res, agora()) };
         }
+        refreshErro = ""; refreshFalhouEm = 0;
         tokenCache = String(data.access_token);
         const expiresIn = Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600;
         tokenExpiraEm = agora() + expiresIn * 1000;
         return { ok: true, token: tokenCache };
       } catch (err: any) {
-        return { ok: false, erro: `rede: ${String(err?.message || err).slice(0, 120)}` };
+        refreshErro = `rede: ${String(err?.name || "erro").slice(0, 40)}`; refreshFalhouEm = agora();
+        return { ok: false, erro: refreshErro };
       } finally {
         renovando = null;
       }
@@ -129,9 +153,12 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
     if (temRefresh(cfg)) {
       const r = await renovar();
       if (r.ok) return { ok: true, token: r.token };
+      // Trio quebrado mas access token fixo presente: tenta o legado
+      // antes de desistir (se ele também expirou, o 401 final é honesto).
+      if (!forcarRefresh && cfg.accessToken) return { ok: true, token: cfg.accessToken };
       return {
         ok: false,
-        estado: "refresh_falhou",
+        estado: r.status === 429 ? "limite_excedido" : "refresh_falhou",
         error: `Refresh do Gmail recusado (${r.erro}). Gere um novo GMAIL_REFRESH_TOKEN (docs/GMAIL-REFRESH.md).`,
       };
     }
@@ -171,7 +198,13 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
     if (!t.ok || !t.token) {
       return { is401: true, data: null, response: null, estado: t.estado, error: t.error, faltando: t.faltando };
     }
-    let response = await chamar(t.token, endpoint, options);
+    let response: Response;
+    try {
+      response = await chamar(t.token, endpoint, options);
+    } catch (err: any) {
+      return { is401: false, data: null, response: null, estado: "indisponivel",
+        error: `Gmail inacessivel (rede/timeout: ${String(err?.name || "erro").slice(0, 40)}). Tente de novo.` };
+    }
     if (response.status === 401 && temRefresh(cfg)) {
       // Token revogado/expirado antes do cache: renova e repete UMA vez.
       tokenCache = "";
@@ -180,7 +213,12 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
       if (!t2.ok || !t2.token) {
         return { is401: true, data: null, response: null, estado: t2.estado, error: t2.error, faltando: t2.faltando };
       }
-      response = await chamar(t2.token, endpoint, options);
+      try {
+        response = await chamar(t2.token, endpoint, options);
+      } catch (err: any) {
+        return { is401: false, data: null, response: null, estado: "indisponivel",
+          error: `Gmail inacessivel (rede/timeout: ${String(err?.name || "erro").slice(0, 40)}). Tente de novo.` };
+      }
     }
     if (response.status === 401) {
       const faltam = faltandoRefresh(cfg);
@@ -197,7 +235,13 @@ export function criarClienteGmail(cfg: GmailConfig, deps: GmailDeps = {}) {
     }
     let data: any = null;
     try { data = await response.json(); } catch { data = null; }
-    return { is401: false, data, response };
+    if (response.status === 429 || (response.status === 403 &&
+        /rateLimitExceeded|userRateLimitExceeded|quota/i.test(JSON.stringify(data?.error ?? "")))) {
+      return { is401: false, data, response, estado: "limite_excedido", statusUpstream: response.status,
+        retryAfterSegundos: retryAfterSegundos(response, agora()),
+        error: "Limite de uso da Gmail API atingido. Espere e tente de novo." };
+    }
+    return { is401: false, data, response, ...(response.ok ? {} : { statusUpstream: response.status }) };
   }
 
   return { fetchGmail, obterToken, config: cfg };
@@ -275,7 +319,7 @@ export async function enviarGmail(
     method: "POST",
     body: JSON.stringify({ raw: montarRawGmail(opts) }),
   });
-  if (r.is401 || !r.response) {
+  if (r.is401 || !r.response || r.estado === "limite_excedido") {
     return { enviado: false, motivo: r.error || "Gmail nao configurado/expirado" };
   }
   if (!r.response.ok) {

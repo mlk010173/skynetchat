@@ -7,8 +7,9 @@
 // é 503 com motivo "browser_indisponivel" e o erro real. Nunca uma tela inventada.
 import { svc } from "../_shared/sessao.ts";
 import { ipDe, liberar } from "../_shared/limite.ts";
-import { acessoAvancado, resolverIdentidade, type Identidade } from "../_shared/identidade.ts";
+import { acessoAvancado, emailsAdmin, planoHeaders, resolverIdentidade, type Identidade } from "../_shared/identidade.ts";
 import { negacaoAvancado, podeAvancado } from "../_shared/plano.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const AGENTE = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
 const TOKEN = Deno.env.get("AGENT_TOKEN") ?? "";
@@ -38,9 +39,13 @@ type Dono = { contaId: string; tier: string; role: string; liberado: boolean };
 async function dono(req: Request): Promise<Dono | null> {
   const ident: Identidade | null = await resolverIdentidade(req).catch(() => null);
   if (ident) {
+    // interno sem conta não tem sessão própria: sem x-conta-id não abre
+    // computador "compartilhado" do id interno.
+    if (ident.interno && !ident.contaId) return null;
+    const plano = planoHeaders(ident);
     return {
       contaId: ident.contaId ?? ident.id,
-      tier: ident.tier, role: ident.role,
+      tier: plano.tier, role: plano.role,
       liberado: acessoAvancado(ident),
     };
   }
@@ -52,11 +57,20 @@ async function dono(req: Request): Promise<Dono | null> {
   const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   if (interna && chave && service && chave === service) {
     const { data: c } = await svc().from("accounts")
-      .select("id, tier, role, blocked").eq("id", interna).maybeSingle();
+      .select("id, tier, role, blocked, recovery_email, recovery_email_verified")
+      .eq("id", interna).maybeSingle();
     if (!c || (c as any).blocked) return null;
     const tier = (c as any).tier ?? "free";
     const role = (c as any).role ?? "user";
-    return { contaId: String((c as any).id), tier, role, liberado: podeAvancado({ tier, role }) };
+    // ADM por e-mail verificado vale também no caminho legado
+    const adminEmail = (c as any).recovery_email_verified === true &&
+      emailsAdmin().includes(String((c as any).recovery_email ?? "").trim().toLowerCase());
+    return {
+      contaId: String((c as any).id),
+      tier: adminEmail ? "admin" : tier,
+      role: adminEmail ? "admin" : role,
+      liberado: adminEmail || podeAvancado({ tier, role }),
+    };
   }
   return null;
 }
@@ -126,6 +140,9 @@ const respostaFalhaWorker = (r: any) => json(503, {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+
+  const bloqueioManut = await guardManutencao(req, { cors: cors, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
 
   const url = new URL(req.url);
   const donoDaChamada = await dono(req);

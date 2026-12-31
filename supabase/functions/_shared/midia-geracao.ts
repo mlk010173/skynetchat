@@ -195,18 +195,25 @@ export function classificarErroVideo(statusHttp: number): ErroVideo {
       mensagem: "O endpoint de vídeo Cosmos3 Nano é documentado pela NVIDIA, mas não está provisionado para esta conta (a NVIDIA respondeu 404). Falta liberar o modelo na conta; nenhum vídeo foi gerado.",
     };
   }
-  if (statusHttp === 422) {
+  if (statusHttp === 400 || statusHttp === 422) {
     return {
       status: 422,
       codigo: "pedido_recusado",
       mensagem: "A NVIDIA recusou o pedido de vídeo (prompt inválido ou filtro de segurança). Ajuste a descrição e tente de novo.",
     };
   }
-  if (statusHttp === 429) {
+  if (statusHttp === 402 || statusHttp === 429) {
     return {
       status: 429,
       codigo: "limite_provedor",
       mensagem: "Limite de uso da NVIDIA atingido para vídeo. Tente de novo em alguns minutos.",
+    };
+  }
+  if (statusHttp === 408 || statusHttp === 504) {
+    return {
+      status: 504,
+      codigo: "timeout_provedor",
+      mensagem: "A NVIDIA demorou demais para gerar o vídeo. Tente um prompt mais simples ou de novo em instantes.",
     };
   }
   return {
@@ -214,4 +221,128 @@ export function classificarErroVideo(statusHttp: number): ErroVideo {
     codigo: "falha_provedor",
     mensagem: `A geração de vídeo falhou no provedor (HTTP ${statusHttp}). Nenhum vídeo foi gerado.`,
   };
+}
+
+// ------------------------------------------------------- honestidade de mídia
+// 200 do provedor não é sucesso até o artefato ser conferido: imagem
+// filtrada (finishReason CONTENT_FILTERED), base64 de placeholder/erro ou
+// "mp4" que não é MP4 já viraram ok:true com data_url quebrado. As funções
+// abaixo são puras e decidem pelo conteúdo, não pelo status HTTP.
+
+export type ErroMidia = { status: number; codigo: string; mensagem: string };
+
+/** Erro de imagem NVIDIA -> erro honesto (mesmo vocabulário do vídeo). */
+export function classificarErroImagem(statusHttp: number): ErroMidia {
+  if (statusHttp === 401 || statusHttp === 403) {
+    return {
+      status: 503,
+      codigo: "sem_acesso",
+      mensagem: "A chave NVIDIA do servidor não tem acesso ao gerador de imagem. Falta provisionar o modelo na conta/build.nvidia.com.",
+    };
+  }
+  if (statusHttp === 404) {
+    return {
+      status: 503,
+      codigo: "endpoint_nao_provisionado",
+      mensagem: "O modelo de imagem pedido não está provisionado para esta conta NVIDIA (a NVIDIA respondeu 404). Nenhuma imagem foi gerada por ela.",
+    };
+  }
+  if (statusHttp === 400 || statusHttp === 422) {
+    return {
+      status: 422,
+      codigo: "pedido_recusado",
+      mensagem: "A NVIDIA recusou o pedido de imagem (prompt inválido ou filtro de segurança). Ajuste a descrição e tente de novo.",
+    };
+  }
+  if (statusHttp === 402 || statusHttp === 429) {
+    return {
+      status: 429,
+      codigo: "limite_provedor",
+      mensagem: "Limite de uso da NVIDIA atingido para imagem. Tente de novo em alguns minutos.",
+    };
+  }
+  if (statusHttp === 408 || statusHttp === 504) {
+    return {
+      status: 504,
+      codigo: "timeout_provedor",
+      mensagem: "A NVIDIA demorou demais para gerar a imagem. Tente de novo em instantes.",
+    };
+  }
+  return {
+    status: 502,
+    codigo: "falha_provedor",
+    mensagem: `A geração de imagem falhou no provedor (HTTP ${statusHttp}). Nenhuma imagem foi gerada por ela.`,
+  };
+}
+
+/** Primeiros bytes de um base64 (sem decodificar o artefato inteiro). */
+function cabecaBase64(b64: string, bytes = 16): number[] {
+  const limpo = String(b64 ?? "").replace(/\s/g, "");
+  if (limpo.length < 24) return [];
+  try {
+    const bin = atob(limpo.slice(0, Math.ceil(bytes / 3) * 4));
+    return [...bin.slice(0, bytes)].map((c) => c.charCodeAt(0));
+  } catch {
+    return [];
+  }
+}
+
+/** Formato real pelos magic bytes — nunca pelo que o provedor alega. */
+export function formatoDeBase64(b64: string): "jpeg" | "png" | "webp" | "mp4" | null {
+  const b = cabecaBase64(b64);
+  if (b.length < 12) return null;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "png";
+  if (String.fromCharCode(...b.slice(0, 4)) === "RIFF" &&
+      String.fromCharCode(...b.slice(8, 12)) === "WEBP") return "webp";
+  if (String.fromCharCode(...b.slice(4, 8)) === "ftyp") return "mp4";
+  return null;
+}
+
+export type ArtefatoImagem =
+  | { ok: true; base64: string; formato: "jpeg" | "png" | "webp"; seed: unknown }
+  | { ok: false; codigo: string; mensagem: string };
+
+/**
+ * Confere a resposta genai da NVIDIA: finishReason de filtro/erro e
+ * base64 que não é imagem de verdade NÃO são sucesso (antes qualquer
+ * artifacts[0].base64 virava ok:true formato:"jpeg" mesmo sendo PNG,
+ * placeholder ou imagem filtrada).
+ */
+export function validarArtefatoImagem(resposta: unknown): ArtefatoImagem {
+  const artefato = (resposta as any)?.artifacts?.[0];
+  const finish = String(artefato?.finishReason ?? artefato?.finish_reason ?? "").toUpperCase();
+  if (finish && finish !== "SUCCESS") {
+    return {
+      ok: false,
+      codigo: finish.includes("FILTER") ? "conteudo_filtrado" : "falha_provedor",
+      mensagem: finish.includes("FILTER")
+        ? "A NVIDIA filtrou a imagem gerada (filtro de segurança). Ajuste a descrição e tente de novo."
+        : `A NVIDIA não concluiu a imagem (${finish}). Nenhuma imagem foi gerada por ela.`,
+    };
+  }
+  const base64 = typeof artefato?.base64 === "string" ? artefato.base64 : "";
+  const formato = formatoDeBase64(base64);
+  if (base64.length < 1000 || !formato || formato === "mp4") {
+    return {
+      ok: false,
+      codigo: "resposta_sem_imagem",
+      mensagem: "A NVIDIA respondeu sem imagem válida. Nenhuma imagem foi gerada por ela.",
+    };
+  }
+  return { ok: true, base64, formato, seed: artefato?.seed ?? null };
+}
+
+/** b64_video só é vídeo se for MP4 de verdade (caixa ftyp), não só longo. */
+export function validarVideoBase64(b64: unknown): boolean {
+  return typeof b64 === "string" && b64.length > 1000 && formatoDeBase64(b64) === "mp4";
+}
+
+/** formato a partir do content-type real (Pollinations nem sempre é jpeg). */
+export function formatoDeContentType(tipo: string): string {
+  const t = String(tipo ?? "").toLowerCase();
+  if (t.includes("png")) return "png";
+  if (t.includes("webp")) return "webp";
+  if (t.includes("gif")) return "gif";
+  return "jpeg";
 }

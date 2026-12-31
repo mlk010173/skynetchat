@@ -251,7 +251,7 @@ kbd, .sk-kbd {
 .brand-logo { width: 26px; height: 26px; object-fit: contain; }
 .brand > span { color: var(--sk-fg); }
 .brand::after {
-  content: "BETA"; font-family: var(--sk-mono); font-size: 9px; letter-spacing: 0.1em;
+  content: "ALPHA"; font-family: var(--sk-mono); font-size: 9px; letter-spacing: 0.1em;
   color: var(--sk-fg-3); border: 1px solid var(--sk-line); border-radius: 4px; padding: 2px 4px;
 }
 .dl-busca-wrap { padding: 0 12px 10px; }
@@ -594,8 +594,6 @@ kbd, .sk-kbd {
   .hero h1 { max-width: 100%; }
   .hero-cards { grid-template-columns: 1fr; }
   .hero-card { padding: 13px; }
-  .modo-nota { display: none; }
-  .modo-barra { align-self: center; }
   .thread { padding-top: 16px; gap: 18px; }
   .bubble.user { max-width: 92%; }
   .dock { left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); border-radius: 18px; }

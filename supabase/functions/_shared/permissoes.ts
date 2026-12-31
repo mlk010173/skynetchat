@@ -1,62 +1,14 @@
-// Política de permissões das ferramentas do SKYNET.
-// livre     -> roda direto (leitura, cálculo, consulta)
-// leve      -> pede autorização uma vez por dia, depois roda sozinha até o dia seguinte
-// critico   -> pede autorização a cada execução (comando no servidor, deploy, escrita)
-// bloqueado -> não roda nunca
+// Política de permissões das ferramentas do SKYNET (persistência).
+// Núcleo puro (PADROES/ROTULOS/piso/modo) em ./politica.ts.
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { aplicarPiso, PADROES, ROTULOS, type Politica } from "./politica.ts";
 
-export type Politica = "livre" | "leve" | "critico" | "bloqueado";
+import { politicaEfetiva } from "./politica.ts";
+import { modoDaConta, type ModoConta } from "./plano.ts";
 
-export const PADROES: Record<string, Politica> = {
-  // leitura e cálculo
-  web_pesquisar: "livre",
-  abrir: "livre",
-  navegar: "livre",
-  calcular: "livre",
-  moeda: "livre",
-  clima: "livre",
-  hora: "livre",
-  sistema: "livre",
-  infra: "leve",
-  github: "livre",
-  memoria: "livre",
-  midia: "livre",
-  print: "livre",
-  // gera ou grava algo
-  imagem: "leve",
-  widget: "leve",
-  arquivo: "leve",
-  crm: "livre",   // consulta read-only do CRM
-  mcp: "critico",   // comandos via MCP sempre pedem autorização
-  // mexe no servidor
-  terminal: "critico",
-  deploy: "critico",
-  sandbox: "critico",
-  devtool: "critico",
-};
-
-export const ROTULOS: Record<string, string> = {
-  web_pesquisar: "Pesquisar na web",
-  abrir: "Abrir página",
-  navegar: "Navegar no site",
-  calcular: "Calcular",
-  moeda: "Consultar câmbio",
-  clima: "Consultar clima",
-  hora: "Ver hora",
-  sistema: "Checar o sistema",
-  infra: "Consultar infraestrutura",
-  github: "Consultar GitHub",
-  memoria: "Memória",
-  midia: "Tocar mídia",
-  print: "Capturar tela do site",
-  imagem: "Gerar imagem",
-  widget: "Criar widget",
-  arquivo: "Gerar arquivo",
-  crm: "Consultar o CRM",
-  mcp: "Usar ferramenta MCP",
-  terminal: "Executar comando no servidor",
-  deploy: "Publicar/deploy",
-};
+export { aplicarPiso, PADROES, pisoPolitica, ROTULOS } from "./politica.ts";
+export { modoDaConta };
+export type { ModoConta, Politica };
 
 const svc = () =>
   createClient(
@@ -75,7 +27,8 @@ export async function politicaDa(dono: string, ferramenta: string): Promise<Poli
     .eq("dono", dono)
     .eq("ferramenta", ferramenta)
     .maybeSingle();
-  const politica = (data?.politica as Politica) ?? padrao;
+  // piso: linha antiga "livre" p/ terminal/sandbox/mcp não desliga o cartão
+  const politica = politicaEfetiva(ferramenta, data?.politica ?? padrao);
   if (politica === "leve" && data?.aprovado_em) {
     const horas = (Date.now() - new Date(data.aprovado_em).getTime()) / 3_600_000;
     return horas < 24 ? "livre" : "leve";
@@ -159,7 +112,15 @@ export async function autorizacaoVale(
     .limit(1)
     .maybeSingle();
   if (!data?.id) return { autorizado: false };
-  await db.from("acc_pedidos").update({ estado: "usado" }).eq("id", data.id);
+  // claim atômico: duas execuções simultâneas não consomem a mesma autorização
+  const { data: consumido } = await db
+    .from("acc_pedidos")
+    .update({ estado: "usado" })
+    .eq("id", data.id)
+    .eq("estado", "autorizado")
+    .select("id")
+    .maybeSingle();
+  if (!consumido?.id) return { autorizado: false };
   return { autorizado: true, pedidoId: data.id };
 }
 
@@ -181,14 +142,32 @@ export async function decidir(dono: string, pedidoId: string, autorizar: boolean
         : undefined;
     return { ok: pedido.estado === "autorizado", estado: pedido.estado, ...(erro ? { erro } : {}) };
   }
-  await db
+  // claim atômico: autorizar x negar simultâneos — só um vence; o outro
+  // recebe o estado real em vez de um ok mentiroso (corrida provada ao vivo)
+  const { data: decidido } = await db
     .from("acc_pedidos")
     .update({ estado: autorizar ? "autorizado" : "negado", decidido_em: new Date().toISOString() })
-    .eq("id", pedidoId);
+    .eq("id", pedidoId)
+    .eq("dono", dono)
+    .eq("estado", "pendente")
+    .select("id")
+    .maybeSingle();
+  if (!decidido?.id) {
+    const { data: atual } = await db
+      .from("acc_pedidos").select("estado").eq("id", pedidoId).eq("dono", dono).maybeSingle();
+    const estado = atual?.estado ?? "desconhecido";
+    return { ok: estado === "autorizado" && autorizar, estado,
+      erro: "Este pedido já foi decidido. Veja o estado atual no cartão." };
+  }
   if (autorizar) {
     // "leve" aprovado vale o dia inteiro; "critico" volta a pedir na próxima
-    const politica = PADROES[pedido.ferramenta] ?? "livre";
-    if (politica === "leve") {
+    const politica = PADROES[pedido.ferramenta] ?? "critico";
+    // não rebaixa política própria mais dura (critico/bloqueado escolhidos
+    // pelo dono continuam valendo depois de autorizar uma execução)
+    const { data: atual } = await db
+      .from("acc_permissoes").select("politica")
+      .eq("dono", dono).eq("ferramenta", pedido.ferramenta).maybeSingle();
+    if (politica === "leve" && (!atual || atual.politica === "leve")) {
       await db.from("acc_permissoes").upsert({
         dono,
         ferramenta: pedido.ferramenta,
@@ -220,7 +199,7 @@ export async function painel(dono: string) {
     mapa[ferramenta] = { politica, aprovado_em: null };
   }
   for (const p of politicas ?? []) {
-    mapa[p.ferramenta] = { politica: p.politica as Politica, aprovado_em: p.aprovado_em ?? null };
+    mapa[p.ferramenta] = { politica: politicaEfetiva(p.ferramenta, p.politica), aprovado_em: p.aprovado_em ?? null };
   }
   return {
     ferramentas: Object.entries(mapa).map(([nome, v]) => ({
@@ -255,13 +234,16 @@ export async function pedidoPorId(dono: string, id: string): Promise<PedidoRetom
   if (!dono || !id) return null;
   const { data } = await svc()
     .from("acc_pedidos")
-    .select("id, ferramenta, payload, pedido_texto, resumo, estado")
+    .select("id, ferramenta, payload, pedido_texto, resumo, estado, expira_em, continuado_em")
     .eq("id", id)
     .eq("dono", dono)
     .maybeSingle();
   if (!data) return null;
-  if (data.estado !== "autorizado" && data.estado !== "pendente") return null;
-  if (data.estado === "pendente") return null; // ainda sem autorização
+  if (data.estado !== "autorizado") return null; // pendente/negado/usado não executa
+  // replay: autorização já retomada ou expirada não executa de novo
+  // (antes, reenviar o mesmo body.continuar rodava a ferramenta sem limite)
+  if (data.continuado_em) return null;
+  if (!data.expira_em || Date.parse(String(data.expira_em)) <= Date.now()) return null;
   return {
     id: data.id,
     ferramenta: data.ferramenta,
@@ -305,31 +287,24 @@ export async function pedidoParaContinuar(
   return null;
 }
 
-/** Marca que aquele pedido já foi retomado (não repete sozinho). */
-export async function marcarContinuado(id: string) {
-  if (!id) return;
-  await svc().from("acc_pedidos").update({ continuado_em: new Date().toISOString() }).eq("id", id);
+/** Reivindica a retomada uma única vez (claim atômico). true = pode executar. */
+export async function marcarContinuado(id: string): Promise<boolean> {
+  if (!id) return false;
+  const { data } = await svc()
+    .from("acc_pedidos")
+    .update({ continuado_em: new Date().toISOString() })
+    .eq("id", id)
+    .eq("estado", "autorizado")
+    .is("continuado_em", null)
+    .gt("expira_em", new Date().toISOString())
+    .select("id")
+    .maybeSingle();
+  return Boolean(data?.id);
 }
 
 // ---------------------------------------------------------------------------
 // MATRIZ POR MODO (backend manda; o frontend só exibe)
 // ---------------------------------------------------------------------------
-
-export type ModoConta = "novato" | "cliente" | "pro" | "adm";
-
-/**
- * Modo efetivo da conta para permissões do agente.
- * - novato: sem login (chat anônimo com limite por IP; não autoriza nada)
- * - cliente: logado free (40 msg/dia; avançadas fechadas)
- * - pro: tier pro (400 msg/dia; avançadas liberadas com autorização)
- * - adm: role admin/dev (leve vira livre; crítico continua pedindo sempre)
- */
-export function modoDaConta(opts: { logado: boolean; papel?: string; tier?: string }): ModoConta {
-  if (!opts.logado) return "novato";
-  if (opts.papel === "dev" || opts.tier === "admin") return "adm";
-  if (opts.tier === "pro") return "pro";
-  return "cliente";
-}
 
 export function matrizDoModo(modo: ModoConta): { modo: ModoConta; rotulo: string; regras: string[] } {
   const comum = [

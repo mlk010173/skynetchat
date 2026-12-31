@@ -62,3 +62,26 @@ frente), (2) confirmar que a conta NVIDIA tem o Cosmos3 Nano provisionado
 
 Ordem nova e valores prontos (não-secretos) de `SKYNET_CATALOG`/`SKYNET_MODELS`:
 ver a seção "Ordem nova de modelos (2026-12-28)" em `docs/MODELOS.md`.
+
+## Honestidade de artefato e de erro (2026-12-31, frente backend)
+
+- **200 não é sucesso até conferir o conteúdo** (`_shared/midia-geracao.ts`):
+  imagem com `finishReason` de filtro/erro vira `conteudo_filtrado`/
+  `falha_provedor`; base64 que não é JPEG/PNG/WebP de verdade (magic bytes)
+  vira `resposta_sem_imagem`; `b64_video` só é vídeo se for MP4 (caixa
+  `ftyp`). O `formato` devolvido sai dos bytes/content-type reais — antes
+  era sempre `"jpeg"`, mesmo para PNG do Pollinations.
+- **Sem troca silenciosa**: modelo/provedor de imagem desconhecido é 400 com
+  a lista real (antes caía calado no flux2/`auto`); pedido explícito
+  `provedor:"nvidia"` que falha devolve o erro classificado da NVIDIA em vez
+  de trocar calado pelo Pollinations; no `auto`, o sucesso do fallback diz
+  `fallback_de:"nvidia"` + `nvidia_erro:{codigo,mensagem}`.
+- **Erros classificados** com o mesmo vocabulário imagem/vídeo:
+  `sem_acesso`/`endpoint_nao_provisionado` (503), `pedido_recusado` (422,
+  inclui HTTP 400), `limite_provedor` (429, inclui 402; vídeo repassa
+  `retry_after`), `timeout_provedor` (504).
+- **`/status` mede o vídeo**: sonda de prompt vazio no Cosmos3 (não gera nem
+  cobra) entra como `gerador-video-nvidia` com `status`/`codigo` — 404 =
+  `endpoint_nao_provisionado`, o estado conhecido da conta hoje, visível no
+  painel em vez de omitido. As demais sondas também passaram a devolver
+  `status`/`codigo` (o painel já lia `item.status`, mas recebia só ok/ms).

@@ -103,7 +103,15 @@ export function criarToolRegistry(opcoes = {}) {
     const chave = `${userId}:${f.id}`;
     const corte = agora() - f.limite.janelaMs;
     const recentes = (janelas.get(chave) ?? []).filter((t) => t > corte);
-    janelas.set(chave, recentes);
+    if (recentes.length) janelas.set(chave, recentes);
+    else janelas.delete(chave);
+    // Poda ocasional: userId é repassado pela edge e pode variar muito;
+    // sem isso o Map só cresce no processo de vida longa do Render.
+    if (janelas.size > 1000) {
+      for (const [k, lista] of janelas) {
+        if (!lista.some((t) => t > corte)) janelas.delete(k);
+      }
+    }
     return recentes.length < f.limite.max;
   }
   function consumirCota(userId, f) {
@@ -113,11 +121,25 @@ export function criarToolRegistry(opcoes = {}) {
     janelas.set(chave, lista);
   }
 
+  // A trilha guarda resumo, não payload: resultado com data_url de imagem
+  // (MBs) x 500 registros estourava a memória. O retorno ao chamador
+  // continua completo; só a cópia gravada é truncada.
+  function resumirValor(v, profundidade = 0) {
+    if (typeof v === "string") return v.length > 2000 ? v.slice(0, 2000) + `…[truncado ${v.length} chars]` : v;
+    if (Array.isArray(v)) return profundidade > 3 ? `[array:${v.length}]` : v.slice(0, 20).map((x) => resumirValor(x, profundidade + 1));
+    if (v && typeof v === "object") {
+      if (profundidade > 3) return "[objeto]";
+      return Object.fromEntries(Object.entries(v).slice(0, 40).map(([k, x]) => [k, resumirValor(x, profundidade + 1)]));
+    }
+    return v;
+  }
+
   function gravar(registro) {
-    execucoes.push(registro);
+    const resumo = resumirValor(registro);
+    execucoes.push(resumo);
     if (execucoes.length > maxRegistros) execucoes.splice(0, execucoes.length - maxRegistros);
     if (aoExecutar) {
-      try { Promise.resolve(aoExecutar(structuredClone(registro))).catch(() => {}); } catch { /* hook nunca quebra a execução */ }
+      try { Promise.resolve(aoExecutar(structuredClone(resumo))).catch(() => {}); } catch { /* hook nunca quebra a execução */ }
     }
   }
 
@@ -170,15 +192,31 @@ export function criarToolRegistry(opcoes = {}) {
 
     consumirCota(base.userId, f);
     let timer;
+    // Timeout/cancelamento ABORTAM o handler (ctx.signal), não só vencem a
+    // corrida: fetch/exec/comando que respeita signal para de verdade em
+    // vez de seguir consumindo o worker depois da resposta de timeout.
+    const controlador = new AbortController();
+    const aoAbortarExterno = () => controlador.abort(ctx.signal?.reason);
+    if (ctx.signal) {
+      if (ctx.signal.aborted) controlador.abort(ctx.signal.reason);
+      else ctx.signal.addEventListener?.("abort", aoAbortarExterno, { once: true });
+    }
     try {
       const resultadoBruto = await Promise.race([
-        Promise.resolve().then(() => f.handler(args ?? {}, ctx)),
+        Promise.resolve().then(() => f.handler(args ?? {}, { ...ctx, signal: controlador.signal })),
         new Promise((_, rejeitar) => {
-          timer = setTimeout(() => rejeitar(Object.assign(new Error("timeout"), { codigo: "timeout" })), f.timeoutMs);
-          ctx.signal?.addEventListener?.("abort", () =>
-            rejeitar(Object.assign(new Error("cancelado"), { codigo: "cancelado" })), { once: true });
+          timer = setTimeout(() => {
+            controlador.abort(new Error("timeout"));
+            rejeitar(Object.assign(new Error("timeout"), { codigo: "timeout" }));
+          }, f.timeoutMs);
+          controlador.signal.addEventListener("abort", () => {
+            if (ctx.signal?.aborted) rejeitar(Object.assign(new Error("cancelado"), { codigo: "cancelado" }));
+          }, { once: true });
         }),
       ]);
+      // Resultado tardio após cancelar é descartado: terminal é cancelled,
+      // nunca completed/failed, mesmo se o handler ignorou o sinal.
+      if (ctx.signal?.aborted) return falha("cancelled", "cancelado", "execução cancelada");
       // Handlers legados devolvem { ok:false, erro } — isso é falha tratada,
       // não exceção; o resultado original é preservado para compatibilidade.
       if (resultadoBruto && typeof resultadoBruto === "object" && resultadoBruto.ok === false) {
@@ -191,11 +229,12 @@ export function criarToolRegistry(opcoes = {}) {
       }
       return finalizar("completed", extra);
     } catch (e) {
+      if (ctx.signal?.aborted || e?.codigo === "cancelado") return falha("cancelled", "cancelado", "execução cancelada");
       if (e?.codigo === "timeout") return falha("timeout", "timeout", `ferramenta ${id} excedeu ${f.timeoutMs}ms`);
-      if (e?.codigo === "cancelado") return falha("cancelled", "cancelado", "execução cancelada");
       return falha("failed", "excecao", String(e?.message ?? e).slice(0, 300));
     } finally {
       clearTimeout(timer);
+      ctx.signal?.removeEventListener?.("abort", aoAbortarExterno);
     }
   }
 

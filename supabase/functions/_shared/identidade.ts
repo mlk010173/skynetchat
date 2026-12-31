@@ -11,7 +11,7 @@
 // função chamadora responde 401. A chave anon NÃO autentica ninguém aqui:
 // auth.getUser a recusa, como deve ser.
 import { contaDaSessao, contaPorAuthUserId, jwtAceitoParaConta, svc } from "./sessao.ts";
-import { podeAvancado } from "./plano.ts";
+import { planoEfetivo, podeAvancado, roleEfetiva } from "./plano.ts";
 
 export type Identidade = {
   /** Id estável para chavear dados do dono (conta, ou uid do Auth). */
@@ -129,7 +129,16 @@ export async function resolverIdentidade(req: Request): Promise<Identidade | nul
   const resultado = await comTimeout(svc().auth.getUser(token));
   const user = resultado?.data?.user;
   if (!user?.id) return null;
-  const dono = await comTimeout(contaPorAuthUserId(user.id));
+  // Lookup da conta falhou/timeout NÃO vira "sem conta free": sem saber
+  // blocked/sessions_invalidated_at, a identidade é recusada (fail-closed).
+  const busca = await comTimeout(
+    contaPorAuthUserId(user.id).then(
+      (dono) => ({ ok: true as const, dono }),
+      () => ({ ok: false as const, dono: null }),
+    ),
+  );
+  if (!busca?.ok) return null;
+  const dono = busca.dono;
   if (dono?.bloqueada) return null;
   // Item 4: JWT emitido antes da rotação de código não autentica mais.
   if (dono && !jwtAceitoParaConta(token, dono.sessionsInvalidatedAt)) return null;
@@ -140,7 +149,9 @@ export async function resolverIdentidade(req: Request): Promise<Identidade | nul
     email: user.email ?? null,
     emailVerificado: Boolean((user as any).email_confirmed_at),
     tier: dono?.tier ?? "free",
-    role: dono?.role ?? "user",
+    // app_metadata é gravável só pelo servidor: dev/admin ali vale aqui
+    // também (antes só o chat honrava e computer/sandbox recusavam o dev).
+    role: roleEfetiva(dono?.role, (user as any).app_metadata?.role),
   });
 }
 
@@ -176,4 +187,13 @@ export function segredoConfere(recebido: string, esperado: string): boolean {
  */
 export function acessoAvancado(ident: Identidade): boolean {
   return ident.avancado || ehAdmin(ident);
+}
+
+/**
+ * Headers de plano para o servidor do Render. Admin por e-mail verificado
+ * vai como tier/role admin: sem isto a edge liberava o ADM e o Render
+ * recusava com 403 porque a conta é free/user.
+ */
+export function planoHeaders(ident: Identidade): { tier: string; role: string } {
+  return planoEfetivo({ tier: ident.tier, role: ident.role, admin: ehAdmin(ident) });
 }

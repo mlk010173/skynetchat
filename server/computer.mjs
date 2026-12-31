@@ -27,6 +27,7 @@ export const LARGURA = 1280;
 export const ALTURA = 800;
 const QUALIDADE_JPEG = 60;
 export const MAX_SESSOES = 2;
+export const MAX_ABAS = 8;
 export const OCIOSO_MS = 10 * 60 * 1000; // 10 min sem uso -> encerra a sessão
 const TIMEOUT_ACAO = 10_000; // 10s por ação
 const TIMEOUT_NAV = 20_000; // 20s por navegação
@@ -400,6 +401,12 @@ export async function abrirNavegador() {
  *           atual, logs[], console[], rede[], criadoEm, ultimoUso }
  */
 export const sessoes = new Map();
+// Vagas reservadas por inicializações/diagnóstico em andamento: abrir o
+// Chromium demora (download/launch) e, sem reserva, chamadas simultâneas
+// passavam todas pelo limite de sessões e abriam browsers demais (OOM no
+// worker free); mesmo id simultâneo ainda vazava um browser órfão.
+const reservas = new Set();
+const vagasOcupadas = () => sessoes.size + reservas.size;
 
 function registrar(sessao, acao, alvo, resultado, ms, extra) {
   sessao.logs.push({
@@ -672,6 +679,7 @@ async function estado(sessao, page, extra = {}) {
 }
 
 async function novaAba(sessao, url) {
+  if (sessao.abas.length >= MAX_ABAS) throw new Error("limite de " + MAX_ABAS + " abas por sessão");
   // O evento 'page' do contexto também dispara para context.newPage(); marcamos a
   // página em construção para não instrumentar/duplicar a aba.
   let page;
@@ -1195,6 +1203,22 @@ async function obterSessao(body) {
 
 async function acaoIniciar(body) {
   const id = String(body?.sessao ?? "").trim();
+  const existente = id ? sessoes.get(id) : null;
+  if (existente && sessaoViva(existente)) return acaoIniciarInterno(body); // reuso, sem vaga nova
+  if (id && reservas.has(id)) throw new Error("inicialização desta sessão já em andamento — aguarde e chame estado");
+  if (vagasOcupadas() >= MAX_SESSOES && !(existente && !sessaoViva(existente))) {
+    throw new Error("limite de " + MAX_SESSOES + " sessões simultâneas neste worker");
+  }
+  if (id) reservas.add(id);
+  try {
+    return await acaoIniciarInterno(body);
+  } finally {
+    if (id) reservas.delete(id);
+  }
+}
+
+async function acaoIniciarInterno(body) {
+  const id = String(body?.sessao ?? "").trim();
   if (!id) throw new Error("informe a sessão");
   if (id.length > 80 || !/^[\w.:-]+$/.test(id)) throw new Error("id de sessão inválido");
 
@@ -1264,6 +1288,7 @@ async function acaoIniciar(body) {
       // Durante context.newPage() o evento também dispara: novaAba trata essa página.
       if (sessao._construindo) return;
       if (indiceDaPagina(sessao, p) === -1) {
+        if (sessao.abas.length >= MAX_ABAS) { p.close().catch(() => null); return; }
         instrumentar(sessao, p);
         sessao.abas.push({ page: p, criadaEm: new Date().toISOString(), abertaPelaPagina: true });
       }
@@ -1327,7 +1352,7 @@ async function acaoDigitar(body) {
       }, String(body.seletor));
     }
   }
-  await page.keyboard.type(texto, { delay: 12 });
+  await page.keyboard.type(texto, { delay: texto.length > 500 ? 0 : 12 });
   if (body.enter) await page.keyboard.press("Enter");
   await esperarEstabilizar(sessao, page);
   let valor = null;
@@ -1477,7 +1502,28 @@ async function acaoEncerrar(body) {
   return { ok: true, ...r };
 }
 
+let _diagnosticoEmVoo = null;
 export async function acaoDiagnostico() {
+  // Single-flight: diagnóstico abre um Chromium de verdade; chamadas
+  // simultâneas compartilham a mesma prova em vez de abrir N browsers.
+  if (_diagnosticoEmVoo) return _diagnosticoEmVoo;
+  if (vagasOcupadas() >= MAX_SESSOES) {
+    return {
+      ok: false, motor: null, versao: null, executavel: null,
+      erro: "limite de " + MAX_SESSOES + " sessões simultâneas neste worker (diagnóstico não abre um browser extra)",
+      motivo: "limite_sessoes", libs_faltando: [], tentativas: [],
+      versao_worker: VERSAO, sessoes_ativas: sessoes.size, limite_sessoes: MAX_SESSOES, ms: 0,
+    };
+  }
+  reservas.add("__diagnostico__");
+  _diagnosticoEmVoo = acaoDiagnosticoInterno().finally(() => {
+    reservas.delete("__diagnostico__");
+    _diagnosticoEmVoo = null;
+  });
+  return _diagnosticoEmVoo;
+}
+
+async function acaoDiagnosticoInterno() {
   const t0 = agora();
   const aberto = await abrirNavegador();
   const base = {
@@ -1594,14 +1640,16 @@ function resumoAlvo(body) {
 }
 
 /** Despacha uma ação. Nunca lança: erro vira { ok:false, erro }. */
-export async function executarAcao(nome, body = {}) {
+export async function executarAcao(nome, body = {}, sinal = null) {
   const acao = String(nome ?? "").trim().toLowerCase();
   const fn = ACOES[acao];
   if (!fn) return { ok: false, erro: "ação desconhecida: " + (acao || "(vazia)"), acoes: ACOES_DISPONIVEIS };
   const t0 = agora();
   const sessao = body && body.sessao ? sessoes.get(String(body.sessao)) : null;
   try {
+    if (sinal?.aborted) return { ok: false, erro: "execução cancelada", codigo: "cancelado", acao };
     const resposta = await fn(body ?? {});
+    if (sinal?.aborted) return { ok: false, erro: "execução cancelada", codigo: "cancelado", acao };
     if (sessao) {
       registrar(sessao, acao, resumoAlvo(body), resposta && resposta.ok === false ? "falhou: " + (resposta.erro ?? "") : "ok", agora() - t0);
     }
@@ -1628,11 +1676,15 @@ function responder(res, codigo, corpo) {
 }
 
 async function lerCorpo(req) {
-  let bruto = "";
+  const partes = [];
+  let bytes = 0;
   for await (const c of req) {
-    bruto += c;
-    if (bruto.length > 1_000_000) throw new Error("corpo grande demais");
+    const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+    bytes += buf.byteLength;
+    if (bytes > 1_000_000) throw new Error("corpo grande demais");
+    partes.push(buf);
   }
+  const bruto = Buffer.concat(partes).toString("utf8");
   try {
     return JSON.parse(bruto || "{}");
   } catch {

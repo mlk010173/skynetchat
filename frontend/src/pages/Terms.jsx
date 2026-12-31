@@ -17,7 +17,7 @@ export default function Terms() {
       <p>O acesso é feito por código de 12 dígitos gerado na criação da conta. Você é responsável por guardar seu código. O histórico de conversas fica no banco de dados do serviço e é visível apenas por você, por política de Row Level Security.</p>
 
       <h2>4. Dados e privacidade</h2>
-      <p>As conversas ficam armazenadas para manter seu histórico e sincronizar entre dispositivos. O email de recuperação é opcional e usado apenas para recuperar o acesso.</p>
+      <p>As conversas ficam armazenadas para manter seu histórico e sincronizar entre dispositivos. O email de recuperação é opcional e usado apenas para recuperar o acesso. Veja a <Link to="/privacidade">Política de privacidade</Link> e a <Link to="/cookies">Política de cookies</Link>, onde você aceita, recusa ou personaliza o que fica guardado no seu navegador.</p>
 
       <h2>5. IA e limites</h2>
       <p>As respostas são geradas por modelos de IA e podem conter erros. O serviço pode limitar o número de mensagens por hora para proteger a infraestrutura.</p>

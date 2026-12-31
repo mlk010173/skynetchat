@@ -53,6 +53,22 @@ export function jwtAnteriorAInvalidacao(
   return iatSegundos * 1000 <= invalidadoMs;
 }
 
+/** Inatividade máxima da sessão opaca: 30 dias sem uso (mesma regra que
+ *  functions/auth já aplicava em contaPorToken; as demais funções, via
+ *  contaDaSessao, não expiravam nunca). last_used ilegível = expirada
+ *  (fail-closed: não dá para provar uso recente). */
+export const SESSAO_OPACA_INATIVIDADE_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function sessaoOpacaExpirada(
+  ultimoUso: unknown,
+  agoraMs: number = Date.now(),
+  limiteMs: number = SESSAO_OPACA_INATIVIDADE_MS,
+): boolean {
+  const usadoMs = msDe(ultimoUso);
+  if (usadoMs === null) return true;
+  return agoraMs - usadoMs > limiteMs;
+}
+
 /** Sessão opaca criada antes (ou no instante) da invalidação morreu,
  *  mesmo se o revoked não tiver sido gravado (defesa em profundidade). */
 export function sessaoOpacaAnteriorAInvalidacao(

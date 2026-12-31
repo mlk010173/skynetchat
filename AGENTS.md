@@ -60,9 +60,9 @@ Edge Functions em `supabase/functions/` (30 pastas em 2026-12-30). Principais:
 | `/functions/v1/chat` | POST | chat streaming (SSE AI SDK; `?protocol=legacy` = SSE canônico). Eventos de atividade `2:[{tipo:"atividade",evento}]` — contrato em `docs/agent-activity-ui.md`. Corpo aceita `anexos` (imagem multimodal `image_url` + requisito de visão no roteador, texto lido delimitado, binário só metadado honesto; `_shared/anexos.ts`), `ferramenta:{nome,args}` forçada pelo atalho do composer (allowlist `_shared/ferramenta-forcada.ts`; terminal/sandbox/MCP nunca) e `agente` especialista selecionado (conversa/pesquisador/programador/analista/criador/operador; pesquisador força `web_pesquisar`) |
 | `/functions/v1/models` | GET | catálogo de modelos |
 | `/functions/v1/modelos-provedor` | GET | modelos do provedor configurado |
-| `/functions/v1/conversations` | GET/PATCH/DELETE | listar conversas (`fixada/arquivada/pasta` + `organizacaoDisponivel`; colunas da migration `20261231070000_conversas_organizacao.sql` — sem ela lista básica e PATCH de organização responde 503 honesto), `?id=` devolve mensagens (`id, role, content, created_at, payload`; sem a coluna payload cai para o select sem ela), PATCH `?id=` `{title?,fixada?,arquivada?,pasta?}` renomeia/organiza, DELETE apaga |
-| `/functions/v1/auth-code` | POST | `{action: signup\|login\|recover\|newcode}` — código de 12 dígitos, devolve `code` + `session` |
-| `/functions/v1/auth` | GET/POST | conta (`?action=…`): cadastro/login/recuperação por e-mail. Rotação de código (new-code/admin/recuperação pós-uso) invalida sessões anteriores: opacas revogadas, JWT com `iat` ≤ `accounts.sessions_invalidated_at` recusado em todas as functions e `auth.sessions` apagada (refresh morre) — migration `20261231080000`, regra em `_shared/sessao-invalidacao.ts`. E-mail de recuperação: Resend primeiro; domínio não verificado/sem chave cai para o Gmail do dono (secrets `GMAIL_*` existentes, `_shared/gmail.ts`); os dois recusando, erro honesto gravado em `email_outbox` e visível na resposta |
+| `/functions/v1/conversations` | GET/POST/PATCH/DELETE | listar (`?limite=&offset=&q=`, `temMais`; `fixada/arquivada/pasta` + `organizacaoDisponivel`, colunas da migration `20261231070000_conversas_organizacao.sql` — sem ela lista básica e PATCH de organização 503 honesto)/criar; `?id=` página mais recente de mensagens (`id, role, content, created_at, payload` enxuto ≤32KiB; `?limite=` até 500, `?antes=<created_at>\|<id>`, `temMais`/`proximoCursor`; sem a coluna payload cai p/ select sem ela); PATCH `?id=` `{title?,fixada?,arquivada?,pasta?}`; DELETE via RPC transacional `apagar_conversa` (migration renumerada na fila B, fallback pré-migration) |
+| `/functions/v1/auth-code` | POST | `{action: signup\|login\|recover\|newcode}` — código de 12 dígitos, devolve `code` + `session`; signup cria `auth.users` + `auth_codes` + `accounts` (mesmo código, `auth_user_id` vinculado, recovery não verificado) com rollback dos três em falha; login de conta `blocked` responde 403 sem cunhar sessão; sessão opaca expira após 30d sem uso em todas as funções (`_shared/sessao.ts`) e JWT de conta bloqueada é recusado onde `jwtInvalidadoParaAuthUser` é conferido |
+| `/functions/v1/auth` | GET/POST | conta (`?action=…`): cadastro/login/recuperação por e-mail. Rotação de código (new-code/admin/recuperação pós-uso) invalida sessões anteriores: opacas revogadas, JWT com `iat` ≤ `accounts.sessions_invalidated_at` recusado em todas as functions e `auth.sessions` apagada (refresh morre) — migration `20261231080000`, regra em `_shared/sessao-invalidacao.ts`. E-mail de recuperação: Resend primeiro (`_shared/resend.ts`: timeout 10s, Idempotency-Key por linha do outbox, 429 com Retry-After); domínio não verificado/sem chave cai para o Gmail do dono (secrets `GMAIL_*` existentes, `_shared/gmail.ts` — refresh com cooldown pós-falha, fallback p/ access token fixo, 429/quota = `limite_excedido`, rede = `indisponivel`); os dois recusando, erro honesto gravado em `email_outbox` e visível na resposta; cota diária falha fechado se a contagem falhar |
 | `/functions/v1/conta-excluir` | POST | excluir a PRÓPRIA conta: `{confirmacao:"EXCLUIR"}` + sessão (JWT ou x-session); recusa id no corpo, chamada interna e admin; RPC `excluir_minha_conta` (só service_role) apaga accounts+auth.users+resíduos sem FK; espelho Firestore apaga antes ou aborta |
 | `/functions/v1/imagem` `/functions/v1/midia` `/functions/v1/video` | POST | geração de imagem/mídia/vídeo (503 honesto se o provedor não tiver o endpoint) |
 | `/functions/v1/agent` `/functions/v1/agent-exec` | POST | ponte autenticada para as ferramentas do agente (guarda o token do Render) |
@@ -70,9 +70,11 @@ Edge Functions em `supabase/functions/` (30 pastas em 2026-12-30). Principais:
 | `/functions/v1/permissoes` | POST | decisão de permissão de ferramenta (`?action=decidir`) |
 | `/functions/v1/lembretes` `/functions/v1/automations-tick` `/functions/v1/automations-run` | GET/POST | lembretes e automações |
 | `/functions/v1/crm` `/functions/v1/computer` `/functions/v1/sandbox` `/functions/v1/devtool` | GET/POST | CRM, computador, sandbox de código, devtool |
-| `/functions/v1/integracoes` `/functions/v1/skills` `/functions/v1/mcp` `/functions/v1/api` | GET/POST | integrações, habilidades, MCP, API pública |
-| `/functions/v1/conectores` | GET/POST | conectores públicos sem chave (32 adaptadores reais; GET lista, POST `{id,params}` executa; verify_jwt=true; criada 2026-12-31, deploy pendente de merge) |
-| `/functions/v1/email` `/functions/v1/print` `/functions/v1/status` `/functions/v1/diag` `/functions/v1/keepalive` `/functions/v1/mock-llm` | — | e-mail, captura de tela, saúde, diagnóstico, keepalive, mock de LLM p/ teste |
+| `/functions/v1/integracoes` `/functions/v1/skills` `/functions/v1/mcp` `/functions/v1/api` | GET/POST | integrações (cache 30s do isolate + 30/min por IP; inclui status Resend/Gmail só por presença de secret), habilidades, MCP, API pública |
+| `/functions/v1/conectores` | GET/POST | conectores públicos sem chave (32 adaptadores reais; GET lista, POST `{id,params}` executa; verify_jwt=true; POST 60/min por IP, fila por provedor com teto de 5, erro com `codigo` desconhecido/parametro/limite/upstream e 429+Retry-After) |
+| `/functions/v1/email` (só admin, 60/min por identidade+IP) `/functions/v1/print` `/functions/v1/diag` `/functions/v1/keepalive` `/functions/v1/mock-llm` | — | e-mail, captura de tela, diagnóstico, keepalive, mock de LLM p/ teste |
+| `/functions/v1/status` | GET | saúde: pública só com agregados (detalhe operacional só admin/dev, `private, no-store`), cache de corpo 30s + probes 5min, ping/download/upload com login+rate limit; performance/telemetria em `docs/PERFORMANCE-TELEMETRIA.md` |
+| `/functions/v1/manutencao` | GET/POST | estado de manutenção (contrato único, `docs/manutencao-estado.md`): GET público `no-store` com `bypass_permitido` calculado no servidor (só admin), fail-open `medido:false`; POST só admin (`expira_em`/`prazo_minutos` = auto-desligar, teto 7d); guard 503+Retry-After nas escritas. Página estática `frontend/public/manutencao.html` |
 | `/rest/v1/<tabela>` | CRUD | PostgREST com RLS (sessão do usuário; `anon` só onde a política libera; `service_role` ignora RLS e NUNCA vai ao navegador) |
 
 Tabelas principais (migrations + schema): `accounts`, `conversations`, `messages`,
@@ -97,7 +99,7 @@ nem a retenção roda até lá.
 |---|---|---|
 | `/health` | GET | `{ok, servico, versao, ferramentas, computador, engine}` |
 | `/tools` | GET | catálogo das ferramentas |
-| `/mcp` | POST | JSON-RPC (`tools/list`, `tools/call`, `ping`) |
+| `/mcp` | POST | JSON-RPC (`initialize`, `notifications/initialized`, `tools/list`, `tools/call` só do catálogo de 11, `ping`) |
 | `/tools/web_pesquisar` | POST | `{consulta}` — Google News + Bing + Wikipedia |
 | `/tools/abrir` | POST | `{url}` — https only, anti-SSRF |
 | `/tools/imagem` | POST | `{prompt}` |
@@ -145,7 +147,7 @@ Regras do contrato:
 |---|---|---|
 | Vercel | push na `main` (serve `site/`) | https://skynetchat-xi.vercel.app |
 | GitHub Pages | GitHub Actions (`pages.yml`, publica `site/`) | https://mlk010173.github.io/skynetchat/ |
-| Supabase functions | `npx supabase functions deploy <nome> --project-ref rkgwhhtenfozdwzpvxjj --no-verify-jwt` (manual) | — |
+| Supabase functions | `npx supabase functions deploy <nome> --project-ref rkgwhhtenfozdwzpvxjj` (manual; verify_jwt vem do `supabase/config.toml` — **nunca** `--no-verify-jwt` genérico: agent-exec/conectores/email/integracoes são `true` em produção) | — |
 | Supabase migrations | manual, com revisão do dono (não há deploy automático de migration) | — |
 | Render | push na `main` (auto-deploy, `render.yaml`) | https://skynet-agent.onrender.com |
 

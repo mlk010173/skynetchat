@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { falar, pararFala } from "../voz.js";
 import { baixarArquivo, paraMarkdown } from "../habilidades.js";
+import { gravarLocal } from "../consentimento.js";
 
 const CHAVE = "skynet.agente.avaliacoes.v1";
 
@@ -19,7 +20,7 @@ const gravarNota = (id, valor) => {
   if (valor === null) delete mapa[id];
   else mapa[id] = valor;
   try {
-    localStorage.setItem(CHAVE, JSON.stringify(mapa));
+    gravarLocal(CHAVE, JSON.stringify(mapa));
   } catch {}
   return mapa;
 };

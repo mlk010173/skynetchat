@@ -7,7 +7,9 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { acessoAvancado, resolverIdentidade } from "../_shared/identidade.ts";
 import { negacaoAvancado } from "../_shared/plano.ts";
+import { urlPublicaHttps } from "../_shared/ssrf.ts";
 import { ipDe, liberar } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -35,6 +37,9 @@ const db = () =>
 async function dono(req: Request): Promise<{ conta: string; tier: string; liberado: boolean } | null> {
   const ident = await resolverIdentidade(req).catch(() => null);
   if (!ident) return null;
+  // interno sem conta não tem pasta própria: sem x-conta-id não executa
+  // no sandbox compartilhado do id "interno".
+  if (ident.interno && !ident.contaId) return null;
   const viaSessao = Boolean(req.headers.get("x-session")) ||
     /^Bearer\s+[0-9a-f]{64}$/i.test(req.headers.get("authorization") ?? "");
   const conta = viaSessao || ident.interno
@@ -110,7 +115,7 @@ const AJUDA = [
   "  cat <arq> · head -n N <arq> · tail -n N <arq> · wc <arq> · grep <texto> <arq>",
   "  echo <texto> > arq · echo <texto> >> arq · touch arq · mkdir pasta · rm arq",
   "  cp <a> <b> · mv <a> <b> · date · whoami · help · clear",
-  "  curl <url>            (busca texto na web e mostra)",
+  "  curl <url>            (busca texto https público e mostra; anti-SSRF)",
   "Encadeie com && ou ; . Cada conta só vê a própria pasta.",
 ].join("\n");
 
@@ -231,13 +236,21 @@ async function simples(conta: string, cwd: string, linha: string): Promise<{ ok:
       return { ok: g.ok, saida: g.ok ? `${cmd}: ${de.caminho} -> ${para.caminho}` : g.erro!, cwd };
     }
     case "curl": {
-      const url = args[0] ?? "";
-      if (!/^https?:\/\//i.test(url)) return { ok: false, saida: "curl: informe uma url https", cwd };
+      // anti-SSRF igual ao abrir/computer: só https público, sem seguir
+      // redirect para host privado (redirect é mostrado, não seguido).
+      const alvo = urlPublicaHttps(args[0] ?? "");
+      if (!alvo.ok) return { ok: false, saida: alvo.erro, cwd };
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(12000), headers: { "user-agent": "skynet-sandbox/1.0" } });
+        const r = await fetch(alvo.url, {
+          signal: AbortSignal.timeout(12000),
+          redirect: "manual",
+          headers: { "user-agent": "skynet-sandbox/1.0" },
+        });
         const tipo = r.headers.get("content-type") ?? "";
+        const destino = r.headers.get("location");
         const texto = (await r.text()).slice(0, 4000);
-        return { ok: r.ok, saida: `HTTP ${r.status} · ${tipo}\n${texto}`, cwd };
+        const extra = destino ? `\nLocation: ${destino.slice(0, 300)} (redirect não seguido)` : "";
+        return { ok: r.ok, saida: `HTTP ${r.status} · ${tipo}${extra}\n${texto}`, cwd };
       } catch (e) {
         return { ok: false, saida: `curl: ${String((e as Error)?.message ?? e).slice(0, 120)}`, cwd };
       }
@@ -285,6 +298,9 @@ async function executar(conta: string, cwdInicial: string, linhaBruta: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
   const donoDaChamada = await dono(req);
   if (!donoDaChamada) return json({ ok: false, error: "Entre na sua conta para usar o sandbox." }, 401);
   // Codex fechado para free (cota 0): listar/limpar/executar, tudo 403 antes

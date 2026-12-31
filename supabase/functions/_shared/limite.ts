@@ -38,13 +38,13 @@ export async function batidas(chave: string, janela: "minute" | "hour" | "day"):
   } catch (_) { return 0; }
 }
 
-export const respostaLimite = (extra: Record<string, string> = {}) =>
-  new Response(JSON.stringify({ ok: false, error: "Muitas tentativas. Espere um pouco e tente de novo." }), {
+export const respostaLimite = (extra: Record<string, string> = {}, retryAfterSegundos = 120) =>
+  new Response(JSON.stringify({ ok: false, error: "Muitas tentativas. Espere um pouco e tente de novo.", retryAfterSegundos }), {
     status: 429,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
-      "Retry-After": "120",
+      "Retry-After": String(Math.max(1, Math.min(Math.ceil(retryAfterSegundos) || 120, 3600))),
       ...extra,
     },
   });

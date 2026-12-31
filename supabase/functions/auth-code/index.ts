@@ -4,6 +4,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import bcrypt from "npm:bcryptjs@2.4.3";
 import { ipDe } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { turnstileValidar } from "../_shared/firebase.ts";
 import { senhaInterna } from "../_shared/senha-interna.ts";
 import { formatarCodigo12, rotacaoPendente } from "../_shared/recuperacao-adm.ts";
@@ -176,6 +177,14 @@ Deno.serve(async (req) => {
   let body: any = {};
   try { body = await req.json(); } catch { return json(400, { ok: false, error: "bad_request" }); }
   const action = String(body.action || "");
+  // Manutenção: cadastro novo 503 p/ não-admin; login/recover passam
+  // (admin nunca trancado fora — break-glass p/ desligar).
+  if (action === "signup") {
+    const bloqueioManut = await guardManutencao(req, {
+      cors: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, apikey, content-type" },
+    });
+    if (bloqueioManut) return bloqueioManut;
+  }
 
   // Recuperação por código fica desativada até haver comprovação real do e-mail.
   // Nunca devolva um código novo nem uma sessão apenas com o e-mail de recuperação.
@@ -228,11 +237,35 @@ Deno.serve(async (req) => {
         await admin.auth.admin.deleteUser(created.user.id);
         return json(500, { ok: false, error: "code_store", message: "Não foi possível gerar o código agora. Tente novamente em alguns minutos." });
       }
+      // Dual identity nasce unificada: accounts já existe (mesmo código,
+      // auth_user_id vinculado) em vez de só aparecer quando a tela Conta
+      // chama auth?action=session. Sem isto, cota/memória chaveavam pelo
+      // uid do Auth e mudavam de dono no meio da vida da conta.
+      // recovery_email entra NÃO verificado (verificação é o fluxo de
+      // 8 dígitos em functions/auth); ele não libera recuperação sozinho.
+      const encConta = await cifrarCodigoConta(code);
+      const { error: aerr } = encConta
+        ? await admin.from("accounts").insert({
+          auth_user_id: created.user.id,
+          tier: "free",
+          code_enc: encConta,
+          code_hint: code.slice(-4),
+          recovery_email: recoveryEmail ? recoveryEmail.toLowerCase() : null,
+          recovery_email_verified: false,
+        })
+        : { error: new Error("CODE_ENC_KEY ausente") };
+      if (aerr) {
+        console.error("auth-code signup account_store", (aerr as any).code ?? "", aerr.message);
+        await admin.from("auth_codes").delete().eq("user_id", created.user.id);
+        await admin.auth.admin.deleteUser(created.user.id);
+        return json(500, { ok: false, error: "account_store", message: "Não foi possível criar a conta agora. Tente novamente em alguns minutos." });
+      }
       const mint = await mintSession(email);
       if (mint.error) {
         console.error("auth-code signup session", mint.error);
         // O código nunca chegou ao usuário: desfaz conta e código para não
         // deixar uma conta inacessível ocupando o lookup.
+        await admin.from("accounts").delete().eq("auth_user_id", created.user.id);
         await admin.from("auth_codes").delete().eq("user_id", created.user.id);
         await admin.auth.admin.deleteUser(created.user.id);
         return json(500, { ok: false, error: "session_create", message: "Não foi possível iniciar a sessão agora. Tente novamente em alguns minutos." });
@@ -242,20 +275,17 @@ Deno.serve(async (req) => {
     return json(500, { ok: false, error: "code_collision" });
   }
 
+  // Desligado: devolvia o código PERMANENTE a qualquer JWT válido, sem
+  // reautenticação — sessão roubada de 1h virava acesso para sempre
+  // (provado ao vivo na auditoria 2026-12-31). Frontend não usa; quem
+  // perdeu o código usa a recuperação por e-mail verificado ou gera um
+  // novo na aba Conta (new-code, que rotaciona e invalida sessões).
   if (action === "get_code") {
-    const bearer = req.headers.get("authorization") ?? "";
-    const token = bearer.replace(/^Bearer\s+/i, "");
-    if (!token) return json(401, { ok: false, error: "sem sessao" });
-    const anon = createClient(SUPA_URL, Deno.env.get("SUPABASE_ANON_KEY") ?? "", { auth: { persistSession: false, autoRefreshToken: false } });
-    const { data: u, error: uerr } = await anon.auth.getUser(token);
-    if (uerr || !u?.user) return json(401, { ok: false, error: "sessao invalida" });
-    // Item 4: JWT pré-rotação de código não lê código nenhum.
-    if (await jwtInvalidadoParaAuthUser(token, u.user.id).catch(() => false)) {
-      return json(401, { ok: false, error: "sessao invalida" });
-    }
-    const { data: row } = await admin.from("auth_codes").select("code_enc").eq("user_id", u.user.id).maybeSingle();
-    if (!row?.code_enc) return json(404, { ok: false, error: "sem codigo" });
-    return json(200, { ok: true, code: await aesDecrypt(row.code_enc) });
+    return json(410, {
+      ok: false,
+      error: "get_code_disabled",
+      message: "O código não é exibido de novo. Use a recuperação por e-mail verificado ou gere um código novo na aba Conta.",
+    });
   }
 
   // Desligado: gravava e-mail de recuperação SEM verificação. O caminho
@@ -281,6 +311,17 @@ Deno.serve(async (req) => {
     const lookup = await hmacHex(code);
     const { data: row } = await admin.from("auth_codes").select("user_id, email, code_hash").eq("code_lookup", lookup).maybeSingle();
     if (!row || !bcrypt.compareSync(code, row.code_hash)) return json(401, { ok: false, error: "codigo invalido" });
+    // Conta bloqueada não cunha sessão nova por aqui (antes o bloqueio de
+    // accounts era ignorado neste login e o JWT novo passava em tudo que
+    // só confere o Auth). Erro no lookup também recusa (fail-closed);
+    // sem linha em accounts (conta antiga só-Auth) o login segue.
+    if (row.user_id) {
+      const { data: contaBloqueio, error: erroBloqueio } = await admin
+        .from("accounts").select("blocked").eq("auth_user_id", row.user_id).maybeSingle();
+      if (erroBloqueio || contaBloqueio?.blocked) {
+        return json(403, { ok: false, error: "conta bloqueada" });
+      }
+    }
     // Código vindo de recuperação por e-mail morre neste uso. Rotaciona
     // ANTES de cunhar a sessão: a rotação invalida JWT/opacas anteriores
     // (item 4) e a sessão nova nasce depois da invalidação. Se a

@@ -8,6 +8,7 @@
 
 import { noticias, resumo, social, videos, web } from "./pesquisa.js";
 import { lerConfig } from "./agente-config.js";
+import { lancarSeCancelado, sinalComTimeout } from "./conexao.js";
 
 const normalizar = (t) =>
   String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
@@ -132,7 +133,9 @@ export function planejar(pedido) {
 /* --------------------------- leitura primária -------------------------- */
 
 /** Lê o corpo da página (via leitor com CORS) e devolve o trecho mais útil. */
-export async function lerPrimeiraMao(url, consulta, limite = 320) {
+export async function lerPrimeiraMao(url, consulta, limite = 320, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const alvo = /^https?:\/\//i.test(url) ? url : "";
   if (!alvo) return null;
   const chave = "ler:" + canonica(alvo);
@@ -140,10 +143,7 @@ export async function lerPrimeiraMao(url, consulta, limite = 320) {
   const guardado = cache.get(chave);
   if (guardado) return guardado;
   try {
-    const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), 7500);
-    const res = await fetch("https://r.jina.ai/" + alvo, { signal: ctl.signal, credentials: "omit" });
-    clearTimeout(to);
+    const res = await fetch("https://r.jina.ai/" + alvo, { signal: sinalComTimeout(sinal, 7500), credentials: "omit" });
     if (!res.ok) return null;
     const texto = (await res.text())
       .replace(/^Title:.*$/gm, "")
@@ -169,29 +169,34 @@ export async function lerPrimeiraMao(url, consulta, limite = 320) {
     }
     const trecho = (melhor.trecho || texto.slice(0, limite)).slice(0, limite).trim();
     const out = { trecho, tamanho: texto.length };
+    lancarSeCancelado(sinal);
     cache.set(chave, out);
     return out;
   } catch {
+    lancarSeCancelado(sinal);
     return null;
   }
 }
 
 /* --------------------------- pesquisa profunda ------------------------- */
 
-const comLimite = async (tarefas, limite = 4) => {
+const comLimite = async (tarefas, limite = 4, sinal) => {
   const resultados = [];
   let i = 0;
   const operarios = Array.from({ length: Math.min(limite, tarefas.length) }, async () => {
     while (i < tarefas.length) {
+      lancarSeCancelado(sinal); // não começa ramo novo após cancelar
       const idx = i++;
       try {
         resultados[idx] = await tarefas[idx]();
-      } catch {
+      } catch (e) {
+        lancarSeCancelado(sinal);
         resultados[idx] = null;
       }
     }
   });
   await Promise.all(operarios);
+  lancarSeCancelado(sinal);
   return resultados;
 };
 
@@ -200,14 +205,16 @@ const comLimite = async (tarefas, limite = 4) => {
  * lê a fonte primária das melhores e devolve tudo citável.
  * `aoPasso` recebe atualizações de progresso em tempo real.
  */
-export async function pesquisarProfundo(pedido, { aoPasso = () => {}, querVideos = false, querSocial = false } = {}) {
+export async function pesquisarProfundo(pedido, { aoPasso: aoPassoBruto = () => {}, querVideos = false, querSocial = false, signal: sinal } = {}) {
+  lancarSeCancelado(sinal);
+  const aoPasso = (e) => { if (!sinal?.aborted) aoPassoBruto(e); };
   const plano = planejar(pedido);
   aoPasso({ etapa: "plano", titulo: "Planejando a pesquisa", detalhe: plano.ramos.map((r) => r.pergunta).join(" · ").slice(0, 180) });
 
   const cfg = lerConfig();
   const porFrente = Math.max(3, Math.min(10, Number(cfg.fontesPorFrente) || 6));
   const tarefas = plano.ramos.map((ramo) => async () => {
-    const lista = await web(ramo.pergunta).catch(() => []);
+    const lista = await web(ramo.pergunta, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return []; });
     return lista.slice(0, porFrente).map((f) => ({
       titulo: f.title || f.titulo || "",
       resumo: f.snippet || f.resumo || "",
@@ -219,15 +226,15 @@ export async function pesquisarProfundo(pedido, { aoPasso = () => {}, querVideos
   });
 
   const extras = [];
-  if (querVideos) extras.push(async () => ({ tipo: "videos", itens: await videos(plano.nucleo).catch(() => []) }));
-  if (querSocial) extras.push(async () => ({ tipo: "social", itens: await social(plano.nucleo).catch(() => []) }));
+  if (querVideos) extras.push(async () => ({ tipo: "videos", itens: await videos(plano.nucleo, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return []; }) }));
+  if (querSocial) extras.push(async () => ({ tipo: "social", itens: await social(plano.nucleo, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return []; }) }));
 
-  const brutos = await comLimite(tarefas, 2);
+  const brutos = await comLimite(tarefas, 2, sinal);
   aoPasso({ etapa: "coleta", titulo: "Coletando resultados", detalhe: `${brutos.flat().filter(Boolean).length} páginas em ${plano.ramos.length} frentes` });
 
   const [extrasOk, resumoWiki] = await Promise.all([
-    extras.length ? comLimite(extras, 2) : Promise.resolve([]),
-    resumo(plano.nucleo).catch(() => null),
+    extras.length ? comLimite(extras, 2, sinal) : Promise.resolve([]),
+    resumo(plano.nucleo, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return null; }),
   ]);
 
   // dedupe + pontuação
@@ -245,7 +252,7 @@ export async function pesquisarProfundo(pedido, { aoPasso = () => {}, querVideos
   }
 
   if (mapa.size < 4) {
-    const base = await web(plano.nucleo).catch(() => []);
+    const base = await web(plano.nucleo, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return []; });
     for (const item of base) {
       const chave = canonica(item.url);
       if (!chave || mapa.has(chave)) continue;
@@ -272,13 +279,14 @@ export async function pesquisarProfundo(pedido, { aoPasso = () => {}, querVideos
   const topo = fontes.slice(0, quantasLer);
   await comLimite(
     topo.map((f) => async () => {
-      const leitura = await lerPrimeiraMao(f.url, plano.nucleo);
+      const leitura = await lerPrimeiraMao(f.url, plano.nucleo, 320, { signal: sinal });
       if (leitura) {
         f.excerto = leitura.trecho;
         f.primeiraMao = true;
       }
     }),
-    Math.max(1, quantasLer)
+    Math.max(1, quantasLer),
+    sinal
   );
   fontes = fontes
     .map((f) => ({ ...f, pontos: pontuar(plano.nucleo, f) + (f.primeiraMao ? 18 : 0) }))
@@ -294,6 +302,7 @@ export async function pesquisarProfundo(pedido, { aoPasso = () => {}, querVideos
   const videosOk = (extrasOk.find((e) => e?.tipo === "videos") || {}).itens || [];
   const socialOk = (extrasOk.find((e) => e?.tipo === "social") || {}).itens || [];
 
+  lancarSeCancelado(sinal); // dossiê tardio após cancelar não é entregue
   aoPasso({ etapa: "fim", titulo: "Dossiê pronto", detalhe: `${fontes.length} fontes · ${videosOk.length} vídeos · ${socialOk.length} perfis` });
 
   return { plano, resumo: resumoWiki, fontes, videos: videosOk, social: socialOk, quando: Date.now() };

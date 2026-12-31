@@ -12,7 +12,12 @@ delete process.env.SKYNET_MODEL_TIMEOUT_MS;
 const router = await import("../supabase/functions/_shared/router.ts");
 
 const svcSemSaude = {
-  from: () => ({ select: () => ({ limit: async () => ({ data: [] }) }) }),
+  from: () => ({
+    select: () => ({
+      order: () => ({ limit: async () => ({ data: [] }) }),
+      limit: async () => ({ data: [] }),
+    }),
+  }),
 };
 
 function catalogo(modelos: { id: string; tier: string; priority?: number }[]) {
@@ -90,6 +95,7 @@ function svcComSaude(rows: any[]) {
     from: () => ({
       select: () => ({
         eq: (_c: string, id: string) => ({ maybeSingle: async () => ({ data: mapa.get(id) ?? null }) }),
+        order: () => ({ limit: async () => ({ data: [...mapa.values()] }) }),
         limit: async () => ({ data: [...mapa.values()] }),
       }),
       upsert: async (v: any) => { mapa.set(v.model_id, { ...mapa.get(v.model_id), ...v }); return {}; },
@@ -361,4 +367,122 @@ test("cooldown por falhas consecutivas: 30s/120s/600s e reset no sucesso", async
   await esperaCooldown(30); // contador zerou no sucesso: volta ao degrau inicial
   assert.equal(row.ok, 1);
   assert.equal(row.fail, 5); // fail cumulativo continua alimentando a taxa
+});
+
+// ------------------------------------------------ frente backend 2026-12-31
+test("saudeEfetiva: histórico velho decai, taxa bayesiana, latência volta ao padrão", () => {
+  const agora = Date.now();
+  const dia = 24 * 3600 * 1000;
+  // 100 amostras perfeitas há 28 dias (4 meias-vidas): quase desconhecido
+  const velha = router.saudeEfetiva(
+    { model_id: "x", ok: 100, fail: 0, avg_ms: 500, cooldown_until: null, last_error: null,
+      updated_at: new Date(agora - 28 * dia).toISOString() },
+    agora,
+  );
+  assert.ok(velha.amostras < 7, `amostras efetivas ${velha.amostras}`);
+  assert.ok(velha.taxa < 0.92, "não continua coroado pela glória antiga");
+  assert.ok(velha.latenciaMs > 2300, "latência velha mistura p/ o padrão");
+
+  // pouca amostra não coroa nem enterra
+  const umDeUm = router.saudeEfetiva({ model_id: "x", ok: 1, fail: 0, avg_ms: 100, cooldown_until: null, last_error: null }, agora);
+  assert.ok(umDeUm.taxa > 0.85 && umDeUm.taxa < 0.9);
+  const zeroDeUm = router.saudeEfetiva({ model_id: "x", ok: 0, fail: 1, avg_ms: 0, cooldown_until: null, last_error: "e" }, agora);
+  assert.ok(zeroDeUm.taxa > 0.7, "0/1 não enterra o modelo");
+  // sem linha: prior puro
+  assert.equal(router.saudeEfetiva(undefined, agora).taxa, 0.85);
+});
+
+test("reserva reabilitada só com histórico recente (velho volta p/ reserva)", () => {
+  const m = { id: "acme/bolt-1", provider: "primary", label: "bolt", tier: "rapido" as const, priority: 0 };
+  const base = { model_id: m.id, ok: 90, fail: 10, avg_ms: 1000, cooldown_until: null, last_error: null };
+  assert.equal(router.ehReservaAgora(m, { ...base, updated_at: new Date().toISOString() }), false);
+  const velho = new Date(Date.now() - 60 * 24 * 3600 * 1000).toISOString();
+  assert.equal(router.ehReservaAgora(m, { ...base, updated_at: velho }), true);
+});
+
+test("calcularRegistroSaude: EWMA de latência, ms inválido não zera, falha não mexe na média", () => {
+  const row: any = { model_id: "x", ok: 9, fail: 1, avg_ms: 1000, cooldown_until: null, last_error: null };
+  // 10º sucesso: alfa 0,1 -> 1000*0,9 + 2000*0,1 = 1100 (antes: 1500)
+  assert.equal(router.calcularRegistroSaude(row, "x", true, 2000).avg_ms, 1100);
+  // sucesso sem ms medido mantém a média (não vira latência zero)
+  assert.equal(router.calcularRegistroSaude(row, "x", true, 0).avg_ms, 1000);
+  // falha rápida não derruba a média de quem responde
+  const falha = router.calcularRegistroSaude(row, "x", false, 50, "HTTP 500");
+  assert.equal(falha.avg_ms, 1000);
+  assert.equal(falha.fail, 2);
+  // primeira medição entra direto; ms absurdo é limitado
+  assert.equal(router.calcularRegistroSaude(null, "x", true, 999_999).avg_ms, 120_000);
+});
+
+test("registrar: RPC atômica quando existe; legado só se a função não existe", async () => {
+  const chamadas: string[] = [];
+  const svcRpc = {
+    rpc: async (nome: string) => { chamadas.push(nome); return { error: null }; },
+    from: () => { throw new Error("não deveria ler/escrever direto"); },
+  };
+  await router.registrar(svcRpc, "acme/x", true, 900);
+  assert.deepEqual(chamadas, ["registrar_saude_modelo"]);
+
+  // pré-migration (PGRST202): cai para select+upsert
+  let gravado: any = null;
+  const svcLegado = {
+    rpc: async () => ({ error: { code: "PGRST202", message: "function not found in schema cache" } }),
+    from: () => ({
+      select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null }) }) }),
+      upsert: async (v: any) => { gravado = v; return {}; },
+    }),
+  };
+  await router.registrar(svcLegado, "acme/x", false, 100, "HTTP 500");
+  assert.equal(gravado.fail, 1);
+  assert.match(gravado.last_error, /\[consec=1\]$/);
+
+  // erro transitório da RPC: NÃO escreve pelo legado (evita contagem dupla)
+  let escreveu = false;
+  const svcErro = {
+    rpc: async () => ({ error: { code: "57014", message: "statement timeout" } }),
+    from: () => { escreveu = true; throw new Error("x"); },
+  };
+  await router.registrar(svcErro, "acme/x", true, 100);
+  assert.equal(escreveu, false);
+});
+
+test("fallback: rede de outro provedor entra na janela de 6 candidatos", async () => {
+  process.env.SKYNET_PROVIDERS = JSON.stringify([
+    { id: "reserva-ext", baseUrl: "https://exemplo.invalid/v1", keyEnv: "RESERVA_EXT_KEY",
+      models: ["ext/modelo-reserva"], tier: "equilibrado" },
+  ]);
+  process.env.RESERVA_EXT_KEY = "chave-de-teste";
+  try {
+    catalogo([
+      { id: "acme/ultra-550b", tier: "potente" },
+      { id: "acme/super-vl-1", tier: "equilibrado" },
+      { id: "acme/laguna-1", tier: "equilibrado" },
+      { id: "acme/nano-omni-1", tier: "raciocinio" },
+      { id: "acme/neutro-a", tier: "equilibrado" },
+      { id: "acme/neutro-b", tier: "equilibrado" },
+      { id: "acme/neutro-c", tier: "equilibrado" },
+      { id: "acme/neutro-d", tier: "equilibrado" },
+    ]);
+    const svc = svcComSaude([]);
+    await limparCacheSaude(svc);
+    const cands = await router.candidatosFallbackTexto(svc, []);
+    const janela = cands.slice(0, 6).map((m: any) => m.id);
+    assert.ok(janela.includes("ext/modelo-reserva"),
+      `outro provedor fora da janela: ${janela.join(",")}`);
+  } finally {
+    delete process.env.SKYNET_PROVIDERS;
+    delete process.env.RESERVA_EXT_KEY;
+  }
+});
+
+test("fallback: orçamento residual irrisório não queima tentativa nem saúde", async () => {
+  let chamou = 0;
+  const r = await router.executarFallbackTexto(
+    [cand("acme/ultra-550b")],
+    async () => { chamou++; return { texto: "oi.", finishReason: "stop" }; },
+    { timeoutPorCandidatoMs: 40, orcamentoTotalMs: 100 },
+  );
+  assert.equal(chamou, 0);
+  assert.equal(r.motivoFinal, "sem-texto");
+  assert.equal(r.tentativas.length, 0);
 });

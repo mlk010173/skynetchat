@@ -1,3 +1,4 @@
+import { gravarSessao } from "./consentimento.js";
 // Registro local de erros do navegador (console) para o painel dev mostrar
 // o que quebrou nesta sessão, sem enviar nada para fora. Só mensagem curta,
 // origem e hora — nunca stack completa nem dado do usuário.
@@ -11,7 +12,7 @@ const limpar = (v, n = 180) => String(v ?? "").replace(/\s+/g, " ").trim().slice
 export function registrarErroLocal(tipo, mensagem, origem = "") {
   const item = { tipo: limpar(tipo, 24) || "erro", mensagem: limpar(mensagem) || "(sem mensagem)", origem: limpar(origem, 120), em: new Date().toISOString() };
   memoria = [item, ...memoria].slice(0, MAX);
-  try { sessionStorage.setItem(CHAVE, JSON.stringify(memoria)); } catch { /* sessão sem storage */ }
+  gravarSessao(CHAVE, JSON.stringify(memoria));
   return item;
 }
 

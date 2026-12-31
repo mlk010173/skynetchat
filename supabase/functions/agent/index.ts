@@ -7,10 +7,13 @@
 // dono ou gastam cota/chave. "terminal" (Codex) exige ainda plano liberado: PRO/dev/admin; free tem cota 0 (_shared/plano.ts).
 // A identidade do payload (email) é SEMPRE sobrescrita pela autenticada,
 // para ninguém ler/gravar memória de outra conta informando o e-mail dela.
+import { acessoAvancado, corsAutenticado, planoHeaders, resolverIdentidade } from "../_shared/identidade.ts";
 import { acessoAvancado, corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { negacaoAvancado } from "../_shared/plano.ts";
 import { AVISO_CONTEUDO_EXTERNO, contratoDa, validarPayload } from "../_shared/tool-engine.ts";
 import { ferramentaBloqueada, registrarAprovacaoLeve, ROTULOS } from "../_shared/permissoes.ts";
+import { sinalComTimeout } from "../_shared/cancelamento.ts";
 
 const CORS = corsAutenticado("POST, OPTIONS");
 
@@ -65,6 +68,8 @@ Deno.serve(async (req) => {
   if (!ident) {
     return json({ ok: false, error: "Faça login para usar as ferramentas do agente." }, 401);
   }
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, ident });
+  if (bloqueioManut) return bloqueioManut;
   if (TOOLS_PRO.has(tool) && !acessoAvancado(ident)) {
     return json(negacaoAvancado("codex", ident.tier), 403);
   }
@@ -75,7 +80,7 @@ Deno.serve(async (req) => {
   // daquela execução; leve ainda registra a aprovação do dia p/ o chat.
   if (!ident.interno) {
     const donos = [ident.id, ident.authUserId ?? "", ident.contaId ?? ""];
-    if (await ferramentaBloqueada(donos, tool).catch(() => false)) {
+    if (await ferramentaBloqueada(donos, tool).catch(() => true)) {
       return json({
         ok: false,
         codigo: "permissao_bloqueada",
@@ -103,6 +108,9 @@ Deno.serve(async (req) => {
     return json({ ok: false, error: "Payload grande demais." }, 413);
   }
 
+  if (req.signal.aborted) {
+    return json({ ok: false, codigo: "cancelado", error: "Execução cancelada." }, 499);
+  }
   try {
     const r = await fetch(`${base}/tools/${tool}`, {
       method: "POST",
@@ -110,11 +118,12 @@ Deno.serve(async (req) => {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${token}`,
         "X-Skynet-User": ident.id,
-        "X-Skynet-Tier": ident.tier,
-        "X-Skynet-Role": ident.role,
+        // plano EFETIVO: ADM por e-mail vai admin, senão o Render recusa
+        "X-Skynet-Tier": planoHeaders(ident).tier,
+        "X-Skynet-Role": planoHeaders(ident).role,
       },
       body: corpo,
-      signal: AbortSignal.timeout(contratoDa(tool)?.timeoutMs ?? TIMEOUT_PADRAO_MS),
+      signal: sinalComTimeout(req.signal, contratoDa(tool)?.timeoutMs ?? TIMEOUT_PADRAO_MS),
     });
     const dados = await r.json().catch(() => null);
     if (!r.ok) return json({ ok: false, error: `Agente respondeu HTTP ${r.status}.`, detalhe: dados }, 502);
@@ -127,6 +136,11 @@ Deno.serve(async (req) => {
         : {}),
     });
   } catch (e) {
+    // Cancelamento do cliente aborta a chamada ao Render e é cancelado,
+    // nunca timeout/falha do agente.
+    if (req.signal.aborted) {
+      return json({ ok: false, codigo: "cancelado", error: "Execução cancelada." }, 499);
+    }
     const nome = (e as Error)?.name === "TimeoutError" || (e as Error)?.name === "AbortError"
       ? "timeout"
       : "sem conexão";

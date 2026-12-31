@@ -18,6 +18,7 @@ export default function SignUp() {
   const [erro, setErro] = useState("");
   const [confirmarEmail, setConfirmarEmail] = useState(false);
   const [codigo, setCodigo] = useState("");
+  const [copiado, setCopiado] = useState(false);
 
   const forca = forcaDaSenha(senha);
   const iguais = senha && senha === repetir;
@@ -27,8 +28,10 @@ export default function SignUp() {
     e?.preventDefault?.();
     if (!podeCriar) return;
     setBusy(true); setErro("");
-    const r = await cadastrar(email, senha, nome);
-    setBusy(false);
+    let r;
+    try { r = await cadastrar(email, senha, nome); }
+    catch { r = { ok: false, erro: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (!r.ok) { setErro(r.erro); return; }
     if (r.precisaConfirmar) { setConfirmarEmail(true); return; }
     navigate("/", { replace: true });
@@ -37,8 +40,10 @@ export default function SignUp() {
   async function gerarCodigo() {
     if (busy) return;
     setBusy(true); setErro("");
-    const data = await codeAuth("signup");
-    setBusy(false);
+    let data;
+    try { data = await codeAuth("signup"); }
+    catch { data = { ok: false, error: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (data.ok && data.code) setCodigo(data.code);
     else setErro(data.error || "Não foi possível gerar o código. Tente novamente.");
   }
@@ -94,7 +99,14 @@ export default function SignUp() {
         <div className="auth-form">
           <p>Guarde este código. Ele também é uma chave de acesso:</p>
           <div className="code-reveal">{codigo.slice(0, 4)}-{codigo.slice(4, 8)}-{codigo.slice(8)}</div>
-          <p className="muted">A conta já foi criada e você entrou automaticamente.</p>
+          <button
+            type="button"
+            onClick={async () => {
+              try { await navigator.clipboard.writeText(codigo); setCopiado(true); }
+              catch { setErro("Não foi possível copiar automaticamente. Anote o código acima com calma."); }
+            }}
+          >{copiado ? "CÓDIGO COPIADO ✓" : "COPIAR CÓDIGO"}</button>
+          <p className="muted">Guarde o código num lugar seguro: ele entra na conta sem e-mail. A conta já foi criada e você entrou automaticamente.</p>
           <button type="button" onClick={() => navigate("/", { replace: true })}>ENTRAR NO CHAT</button>
         </div>
       ) : (

@@ -262,6 +262,13 @@ html.ck-banner-aberto .app {
   padding-bottom: var(--ck-banner-altura, 220px);
   box-sizing: border-box;
 }
+/* Fora da Home (login, settings, privacidade...): a reserva vai no body,
+   para o conteudo rolavel nunca ficar atras do banner fixo. Na Home o
+   .app ja reserva por dentro; body sem padding extra ali. */
+html.ck-banner-aberto body:not(:has(.app)) {
+  padding-bottom: var(--ck-banner-altura, 220px);
+  box-sizing: border-box;
+}
 
 /* --------------------------------------------------------------- painel */
 .ck-painel {

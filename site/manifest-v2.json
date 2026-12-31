@@ -22,11 +22,11 @@
       "type": "image/png"
     }
   ],
-  "id": "/",
+  "id": "./",
   "name": "SKYNETchat",
   "orientation": "any",
-  "scope": "/",
+  "scope": "./",
   "short_name": "SKYNETchat",
-  "start_url": "/",
+  "start_url": "./",
   "theme_color": "#0a0a0a"
 }

@@ -2317,8 +2317,7 @@
   font-size:9.5px;letter-spacing:.14em;color:#b34545;text-align:center;opacity:.9;
 }
 .pro-link:active{color:var(--sk-acc)}
-/* com conversa em andamento a barra de modo sai de cena (o mesmo controle vive em Motor e modelo) */
-.app:has(.thread) .modo-barra{display:none}
+
 /* estados de seleção dos chips de ferramenta */
 .m-tool[aria-pressed="true"]{color: var(--sk-fg);border-color:rgba(220,38,38,.5);background:rgba(220,38,38,.14)}
 
@@ -2497,7 +2496,7 @@
   --raio-3: 18px;
 }
 :root[data-theme="white"]{
-  --texto-corpo: var(--sk-surface-2);
+  --texto-corpo: var(--sk-fg);
   --texto-fraco: #5f5f5f;
   --texto-fraco-2: #767676;
   --superficie-1: rgba(0,0,0,.035);
@@ -2586,9 +2585,6 @@
 .bubble-actions button, .bubble-actions a{ font-size: 11px; height: 26px; border-radius: 7px; }
 
 /* ---------------------------------------------------- estado do agente */
-.modo-barra{ border: 0; background: none; padding: 0 0 6px; gap: 8px; }
-.modo-switch{ background: var(--superficie-1); border-radius: 999px; padding: 2px; }
-.modo-nota{ font-size: 10.5px; color: var(--texto-fraco-2); }
 
 /* ---------------------------------------------------- compositor */
 .m-dock{ box-shadow: 0 -18px 40px rgba(0,0,0,.45); }
@@ -2741,4 +2737,46 @@
   min-height:38px; padding:0 12px; border-radius:9px; cursor:pointer;
   font:600 12px/1 inherit; border:1px solid rgba(127,127,127,.3);
   background:transparent; color:var(--sk-fg-2);
+}
+
+/* ==========================================================================
+   inspiração 2026-12-31 — shimmer de estado + feedback de toque (CSS puro)
+   Padrão: texto de estado com brilho varrendo enquanto o agente trabalha
+   (ChatGPT/v0), sem spinner genérico; animação só existe com busy real
+   (a bolha só renderiza durante geração). Reduced-motion: texto estático.
+   ========================================================================== */
+.typing-bubble em {
+  background: linear-gradient(90deg, var(--sk-fg-3) 35%, var(--sk-fg) 50%, var(--sk-fg-3) 65%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: tbShimmer 1.6s linear infinite;
+}
+@keyframes tbShimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+/* feedback tátil visual: pressionar afunda levemente (microinteração) */
+.chip:active,
+.bubble-actions button:active {
+  transform: scale(0.97);
+}
+.chip,
+.bubble-actions button {
+  transition: transform 0.12s var(--sky-ease), background 0.16s var(--sky-ease),
+    border-color 0.16s var(--sky-ease), color 0.16s var(--sky-ease);
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-bubble em {
+    animation: none;
+    background: none;
+    -webkit-text-fill-color: currentColor;
+    color: var(--sk-fg-3);
+  }
+  .chip:active,
+  .bubble-actions button:active { transform: none; }
+  .chip,
+  .bubble-actions button { transition: none; }
 }

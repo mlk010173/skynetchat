@@ -4,6 +4,7 @@
 // Auth: sessão por código (x-session), JWT do Supabase Auth ou chamada interna
 // (service role + x-conta-id) para o chat.
 import { contaDaSessao, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -46,6 +47,9 @@ function quando(v: unknown): string | null {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
 
   const db = svc();
   const id = await dono(req);

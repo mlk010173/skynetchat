@@ -1,4 +1,5 @@
 // Edge Function: skills — biblioteca de habilidades do SKYNET
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 // Cada habilidade é um pacote de funções puras (ou de uma chamada HTTP pública).
 // GET  /functions/v1/skills            -> catálogo (sem código)
 // GET  /functions/v1/skills?pacote=..  -> catálogo filtrado
@@ -974,6 +975,9 @@ function escolher(texto: string): Habilidade | null {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
 
   if (req.method === "GET") {
     const pacote = new URL(req.url).searchParams.get("pacote");

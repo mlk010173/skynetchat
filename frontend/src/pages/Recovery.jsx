@@ -18,8 +18,10 @@ export default function Recovery() {
   async function enviarSenha() {
     if (busy || !emailValido) return;
     setBusy(true); setEstado(""); setDetalhe("");
-    const r = await recuperarSenha(email);
-    setBusy(false);
+    let r;
+    try { r = await recuperarSenha(email); }
+    catch { r = { ok: false, erro: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (r.ok) setEstado("enviado");
     else { setEstado("erro"); setDetalhe(r.erro); }
   }
@@ -27,8 +29,10 @@ export default function Recovery() {
   async function enviarCodigo() {
     if (busy || !emailValido) return;
     setBusy(true); setEstado(""); setDetalhe("");
-    const data = await contaAuth("recovery-request", { email });
-    setBusy(false);
+    let data;
+    try { data = await contaAuth("recovery-request", { email }); }
+    catch { data = { ok: false, error: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (data.ok) { setEstado("enviado"); setDetalhe(data.aviso || data.mensagem || ""); }
     else { setEstado("erro"); setDetalhe(data.error || "Não foi possível solicitar a recuperação."); }
   }

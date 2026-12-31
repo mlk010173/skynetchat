@@ -1,4 +1,5 @@
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 const TICK_TOKEN = Deno.env.get("TICK_TOKEN") || ""; // sem fallback no codigo: token hardcoded no repo e token vazado (fail-closed sem o secret)
@@ -102,6 +103,11 @@ Deno.serve(async (req: Request) => {
       headers: { ...CORS, "Content-Type": "application/json" },
     });
   }
+
+  // Manutenção: tick pausa (sistema=true bloqueia mesmo interno);
+  // automações vencidas rodam no próximo tick após o normal voltar.
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, sistema: true });
+  if (bloqueioManut) return bloqueioManut;
 
   const dbAuthHeader = SUPABASE_SERVICE_ROLE_KEY
     ? `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`

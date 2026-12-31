@@ -1,4 +1,6 @@
-# SKYNET
+# SKYNET — ALPHA
+
+> **Modo ALPHA (decisão do dono, 2026-12-31):** produto em teste ativo. Funcionalidades podem mudar, falhar ou ficar indisponíveis; limites e erros são mostrados honestamente, sem simulação. Não é lançamento estável.
 
 Chat de IA com estética de terminal (preto/vermelho), **100% código novo e próprio** — sem código,
 assets ou interface capturados de qualquer outro site. Tudo é real: servidor, banco, contas, login,

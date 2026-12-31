@@ -1,3 +1,4 @@
+import { gravarLocal } from "../consentimento.js";
 // Cliente REAL de clima para o navegador: Open-Meteo (previsão + qualidade do ar,
 // sem chave, CORS aberto) e INMET (avisos, só Brasil; ver observação abaixo).
 //
@@ -70,7 +71,7 @@ function gravarEspelho() {
   try {
     const obj = {};
     for (const [k, v] of memoria.entries()) obj[k] = v;
-    globalThis.localStorage?.setItem(CHAVE_CACHE, JSON.stringify(obj));
+    gravarLocal(CHAVE_CACHE, JSON.stringify(obj));
   } catch { /* ignora cota cheia / modo privado */ }
 }
 
@@ -177,7 +178,7 @@ export function lerPreferenciasClima() {
 export function salvarPreferenciasClima(patch = {}) {
   const atual = lerPreferenciasClima();
   const novo = { ...atual, ...patch };
-  try { globalThis.localStorage?.setItem(CHAVE_PREFS, JSON.stringify(novo)); } catch { /* ignora */ }
+  gravarLocal(CHAVE_PREFS, JSON.stringify(novo));
   return novo;
 }
 

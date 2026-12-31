@@ -30,8 +30,10 @@ export default function Login() {
     e?.preventDefault?.();
     if (busy || !/.+@.+\..+/.test(email) || senha.length < 6) return;
     setBusy(true); setErro(""); setAviso(""); setNaoConfirmado(false);
-    const r = await entrar(email, senha);
-    setBusy(false);
+    let r;
+    try { r = await entrar(email, senha); }
+    catch { r = { ok: false, erro: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (!r.ok) { setErro(r.erro); return; }
     if (r.precisaConfirmar) {
       setNaoConfirmado(true);
@@ -44,8 +46,10 @@ export default function Login() {
   async function entrarComCodigo() {
     if (digits.length !== 12 || busy) return;
     setBusy(true); setErro(""); setAviso("");
-    const data = await codeAuth("login", { code: digits });
-    setBusy(false);
+    let data;
+    try { data = await codeAuth("login", { code: digits }); }
+    catch { data = { ok: false, error: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (data.ok && data.session && data.newCode) {
       // Entrou com código de recuperação: ele morreu e este é o novo.
       // Não navega sozinho — a pessoa precisa guardar antes de seguir.

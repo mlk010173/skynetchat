@@ -1,3 +1,5 @@
+import { gravarLocal } from "./consentimento.js";
+import { apagarChaveDoUsuario, chavePorUsuario } from "./dono-local.js";
 // SKYNET · histórico local de dossiês (o "Arquivo" do agente).
 // Guarda o resultado das pesquisas para reabrir depois, sem servidor.
 const CHAVE = "skynet.agente.arquivo.v1";
@@ -5,7 +7,8 @@ const LIMITE = 60;
 
 const ler = () => {
   try {
-    const lista = JSON.parse(localStorage.getItem(CHAVE) || "[]");
+    localStorage.removeItem(CHAVE); // legado sem dono: apaga, nunca migra
+    const lista = JSON.parse(localStorage.getItem(chavePorUsuario(CHAVE)) || "[]");
     return Array.isArray(lista) ? lista : [];
   } catch {
     return [];
@@ -14,7 +17,7 @@ const ler = () => {
 
 const gravar = (lista) => {
   try {
-    localStorage.setItem(CHAVE, JSON.stringify(lista.slice(0, LIMITE)));
+    gravarLocal(chavePorUsuario(CHAVE), JSON.stringify(lista.slice(0, LIMITE)));
   } catch {}
 };
 
@@ -53,7 +56,7 @@ export function removerDossie(id) {
 }
 
 export function limparArquivo() {
-  gravar([]);
+  try { localStorage.removeItem(chavePorUsuario(CHAVE)); } catch { /* modo privado */ }
   return [];
 }
 
@@ -67,4 +70,9 @@ export function specDoArquivo(item) {
     itens: item.itens,
     rodape: "do arquivo local",
   };
+}
+
+/** Logout/troca de conta: apaga os dados locais daquele dono (e o legado). */
+export function limparArquivoDoUsuario(dono) {
+  apagarChaveDoUsuario(CHAVE, dono);
 }

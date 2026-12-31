@@ -312,7 +312,7 @@ test("pickChain respeita modo leve/máximo e mantém automático sem modo", asyn
     { id: "acme/ultra-550b", provider: "primary", tier: "potente", priority: 2 },
   ]);
   const router = await import("../supabase/functions/_shared/router.ts");
-  const svc = { from: () => ({ select: () => ({ limit: async () => ({ data: [] }) }) }) };
+  const svc = { from: () => ({ select: () => ({ order: () => ({ limit: async () => ({ data: [] }) }) }) }) };
 
   const leve = await router.pickChain(svc, "auto", { modo: "leve" });
   assert.equal(leve.modo, "leve");

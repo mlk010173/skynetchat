@@ -128,6 +128,10 @@ export default function BannerCookies() {
               da sua escolha.</b> Você pode mudar de ideia quando quiser em{" "}
               <Link className="ck-link" to="/privacidade">
                 Privacidade
+              </Link>{" "}
+              e{" "}
+              <Link className="ck-link" to="/cookies">
+                Cookies
               </Link>
               .
             </p>

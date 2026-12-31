@@ -15,6 +15,27 @@ import { criarTaskEngine } from "./engine/task-engine.mjs";
 import { negacaoAvancado, planoDosHeaders, recursoDaFerramenta } from "./plano.mjs";
 
 const run = promisify(execFile);
+
+// Cancelamento real: o sinal da requisição (cliente desconectou) chega a
+// cada handler combinado com o timeout próprio de cada fetch/processo.
+export function sinalComTimeout(sinal, ms) {
+  const timeout = AbortSignal.timeout(ms);
+  if (!sinal) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([sinal, timeout]);
+  const ctl = new AbortController();
+  for (const s of [sinal, timeout]) {
+    if (s.aborted) { ctl.abort(s.reason); break; }
+    s.addEventListener("abort", () => ctl.abort(s.reason), { once: true });
+  }
+  return ctl.signal;
+}
+export function lancarSeCancelado(sinal) {
+  if (sinal?.aborted) {
+    const e = sinal.reason instanceof Error ? sinal.reason : new Error("execução cancelada");
+    if (!e.codigo) e.codigo = "cancelado";
+    throw e;
+  }
+}
 const PORT = process.env.PORT ?? 10000;
 const TOKEN = process.env.AGENT_TOKEN ?? "";
 const SUPA_URL = process.env.SUPABASE_URL ?? "";
@@ -47,34 +68,91 @@ function agenteAutorizado(req) {
   const b = Buffer.from(TOKEN);
   return a.length === b.length && timingSafeEqual(a, b);
 }
-async function memoriaSalvar(email, texto) {
+/**
+ * Lê o corpo de uma resposta com teto de bytes (streaming, cancela o resto).
+ * Sem teto, uma página/feed gigante estourava a memória do worker free
+ * antes do slice de texto. Devolve { texto, truncado }.
+ */
+export async function lerTextoLimitado(res, maxBytes) {
+  const corpo = res?.body;
+  if (!corpo || typeof corpo.getReader !== "function") {
+    const texto = typeof res.text === "function"
+      ? String(await res.text())
+      : JSON.stringify(await res.json());
+    return { texto: texto.slice(0, maxBytes), truncado: texto.length > maxBytes };
+  }
+  const leitor = corpo.getReader();
+  const decodificador = new TextDecoder();
+  let texto = "";
+  let lidos = 0;
+  let truncado = false;
+  try {
+    for (;;) {
+      const { done, value } = await leitor.read();
+      if (done) break;
+      lidos += value.byteLength;
+      if (lidos > maxBytes) {
+        const excesso = lidos - maxBytes;
+        texto += decodificador.decode(value.subarray(0, value.byteLength - excesso), { stream: true });
+        truncado = true;
+        await leitor.cancel().catch(() => {});
+        break;
+      }
+      texto += decodificador.decode(value, { stream: true });
+    }
+  } finally {
+    try { leitor.releaseLock(); } catch { /* já liberado */ }
+  }
+  texto += decodificador.decode();
+  return { texto, truncado };
+}
+
+async function memoriaSalvar(email, texto, sinal) {
   if (!memoriaOk()) return memoriaIndisponivel();
   if (!texto || typeof texto !== "string" || !texto.trim()) return { ok: false, erro: "texto obrigatorio" };
   if (texto.length > 4000) return { ok: false, erro: "texto longo demais (max. 4000)" };
   if (email !== undefined && email !== null && (typeof email !== "string" || email.length > 200)) {
     return { ok: false, erro: "identificador invalido" };
   }
-  const r = await fetch(SUPA_URL + "/rest/v1/agent_memory", {
-    method: "POST",
-    headers: { "content-type": "application/json", apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY, prefer: "return=minimal" },
-    body: JSON.stringify({ email: email || "anonimo", texto: texto.slice(0, 4000) }),
-  });
-  if (!r.ok) return { ok: false, erro: "falha ao gravar (" + r.status + ")" };
-  return { ok: true, gravado: true };
+  lancarSeCancelado(sinal); // não grava memória após cancelar
+  try {
+    const r = await fetch(SUPA_URL.replace(/\/+$/, "") + "/rest/v1/agent_memory", {
+      method: "POST",
+      headers: { "content-type": "application/json", apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY, prefer: "return=minimal" },
+      body: JSON.stringify({ email: email || "anonimo", texto: texto.slice(0, 4000) }),
+      signal: sinalComTimeout(sinal, 10000),
+    });
+    if (!r.ok) return { ok: false, erro: "falha ao gravar (" + r.status + ")" };
+    return { ok: true, gravado: true };
+  } catch {
+    return { ok: false, erro: "falha ao gravar (timeout ou rede)" };
+  }
 }
-async function memoriaBuscar(email, consulta) {
+async function memoriaBuscar(email, consulta, sinal) {
   if (!memoriaOk()) return memoriaIndisponivel();
   if (consulta !== undefined && consulta !== null && typeof consulta !== "string") {
     return { ok: false, erro: "consulta invalida" };
   }
-  const limpo = String(consulta || "").replace(/[%_]/g, "").slice(0, 120);
-  let url = SUPA_URL + "/rest/v1/agent_memory?select=texto,criado_em&order=criado_em.desc&limit=5&texto=ilike." + encodeURIComponent("*" + limpo + "*");
+  if (email !== undefined && email !== null && (typeof email !== "string" || email.length > 200)) {
+    return { ok: false, erro: "identificador invalido" };
+  }
+  // "*" também é curinga no ilike do PostgREST: fora, junto de % e _.
+  const limpo = String(consulta || "").replace(/[%_*]/g, "").slice(0, 120);
+  let url = SUPA_URL.replace(/\/+$/, "") + "/rest/v1/agent_memory?select=texto,criado_em&order=criado_em.desc&limit=5&texto=ilike." + encodeURIComponent("*" + limpo + "*");
   if (email) url += "&email=eq." + encodeURIComponent(email);
-  const r = await fetch(url, { headers: { apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY } });
-  if (!r.ok) return { ok: false, erro: "falha na busca (" + r.status + ")" };
-  return { ok: true, resultados: await r.json() };
+  try {
+    const r = await fetch(url, {
+      headers: { apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY },
+      signal: sinalComTimeout(sinal, 10000),
+    });
+    if (!r.ok) return { ok: false, erro: "falha na busca (" + r.status + ")" };
+    const { texto } = await lerTextoLimitado(r, 128 * 1024);
+    return { ok: true, resultados: JSON.parse(texto || "[]") };
+  } catch {
+    return { ok: false, erro: "falha na busca (timeout ou rede)" };
+  }
 }
-const VERSION = "1.3.2";
+const VERSION = "1.3.3";
 const MAX_TEXTO = 9000;
 const UA = "Mozilla/5.0 (compatible; skynet-agent/" + VERSION + ")";
 
@@ -89,8 +167,29 @@ const COMANDOS = {
 };
 
 // Nenhum argumento pode apontar para segredo, credencial ou area de processo.
-const ARG_PROIBIDO = /(\.env|environ|process\.|\.ssh|id_rsa|id_ed25519|\.keystore|\.jks|\.pem|\.crt|\/proc|\/etc\/|\/root|passwd|shadow|credential|secret|token|api[_-]?key|\.git\/|\.temp\/)/i;
+const ARG_PROIBIDO = /(\.env|environ|process\.|\.ssh|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.keystore|\.jks|\.pem|\.crt|\.key\b|\.p12|\.pfx|\.keytab|\.npmrc|\.netrc|\.pgpass|\.my\.cnf|\.aws|\.azure|\.gnupg|\.kube|\.docker|\.terraform|tfstate|service[-_]?account|auth\.json|wp-config|gcloud|\/proc|\/etc\/|\/root|passwd|shadow|credential|secret|token|api[_-]?key|\.git\/|\.temp\/)/i;
 const PROIBIDO = /[;&|`$><\n\r\\'"*?~]/;
+
+// Flags que quebram o "somente leitura": recursão sem teto (grep -R . lê
+// inclusive arquivo de segredo do diretório, furando o ARG_PROIBIDO),
+// seguir arquivo (tail -f prende até o timeout), ler padrão de arquivo,
+// gravar saída (tree -o) e MUTAR o sistema (date -s / hostname <nome>).
+const FLAGS_PROIBIDAS = {
+  grep: { curtas: "rRdf", longas: ["--recursive", "--directories", "--file"] },
+  ls: { curtas: "R", longas: ["--recursive"] },
+  tail: { curtas: "fF", longas: ["--follow", "--retry"] },
+  date: { curtas: "sf", longas: ["--set", "--file"] },
+  hostname: { curtas: "F", longas: ["--file"] },
+  tree: { curtas: "o", longas: ["--output"] },
+};
+
+function flagProibida(bin, arg) {
+  const regra = FLAGS_PROIBIDAS[bin];
+  if (!regra || !arg.startsWith("-") || arg === "-") return false;
+  if (arg.startsWith("--")) return regra.longas.some((f) => arg === f || arg.startsWith(f + "="));
+  // flags curtas agrupadas: -rn, -laR, -f etc. (valor colado tipo -n5 ok)
+  return [...arg.slice(1)].some((c) => regra.curtas.includes(c));
+}
 
 export function sanitizar(texto) {
   return String(texto ?? "")
@@ -130,9 +229,22 @@ export function validarComando(linha) {
   const partes = linha.trim().split(/\s+/);
   const bin = partes[0];
   if (!COMANDOS[bin]) return { ok: false, erro: "binario fora da whitelist: " + bin };
-  const args = partes.slice(1, 9);
+  const args = partes.slice(1);
+  if (args.length > 8) return { ok: false, erro: "argumentos demais (max. 8)" };
   if (args.some((arg) => ARG_PROIBIDO.test(arg))) {
     return { ok: false, erro: "argumento aponta para arquivo sensivel: " + bin };
+  }
+  // "-" sozinho = stdin: cat/head/tail/grep ficariam presos até o timeout.
+  if (args.includes("-")) return { ok: false, erro: "stdin nao permitido" };
+  const proibida = args.find((arg) => flagProibida(bin, arg));
+  if (proibida) return { ok: false, erro: "flag nao permitida no terminal de diagnostico: " + proibida };
+  // hostname <nome> TROCA o hostname (mutação); só flags de leitura.
+  if (bin === "hostname" && args.some((arg) => !arg.startsWith("-"))) {
+    return { ok: false, erro: "hostname somente leitura (sem nome novo)" };
+  }
+  // tree é recursivo por natureza: teto de profundidade sempre.
+  if (bin === "tree" && !args.some((arg) => arg === "-L" || arg.startsWith("-L") || arg.startsWith("--level"))) {
+    args.unshift("-L", "3");
   }
   return { ok: true, bin, args };
 }
@@ -260,44 +372,45 @@ export function extrairRSS(xml, fonte, limite = 5) {
   return out;
 }
 
-async function buscarRSS(url, fonte, limite) {
+async function buscarRSS(url, fonte, limite, sinal) {
   try {
     const res = await fetch(url, {
       headers: { "user-agent": UA, accept: "application/rss+xml, application/xml, text/xml" },
-      signal: AbortSignal.timeout(12000),
+      signal: sinalComTimeout(sinal, 12000),
     });
     if (!res.ok) return [];
-    return extrairRSS(await res.text(), fonte, limite);
+    const { texto } = await lerTextoLimitado(res, 512 * 1024);
+    return extrairRSS(texto, fonte, limite);
   } catch { return []; }
 }
 
-async function buscarWikipedia(consulta) {
+async function buscarWikipedia(consulta, sinal) {
   try {
     const res = await fetch(`https://pt.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(consulta)}&format=json&utf8=1&srlimit=3`, {
-      headers: { "user-agent": UA }, signal: AbortSignal.timeout(10000),
+      headers: { "user-agent": UA }, signal: sinalComTimeout(sinal, 10000),
     });
-    const d = await res.json();
+    const d = JSON.parse((await lerTextoLimitado(res, 256 * 1024)).texto || "{}");
     return (d?.query?.search ?? []).map((r) => ({
       titulo: r.title,
       url: "https://pt.wikipedia.org/wiki/" + encodeURIComponent(String(r.title).replace(/ /g, "_")),
       trecho: htmlParaTexto(r.snippet).slice(0, 260),
       fonte: "wikipedia",
     }));
-  } catch { return []; }
+  } catch { lancarSeCancelado(sinal); return []; }
 }
 
-async function buscarDuckDuckGo(consulta) {
+async function buscarDuckDuckGo(consulta, sinal) {
   for (const alvo of ["https://html.duckduckgo.com/html/", "https://lite.duckduckgo.com/lite/"]) {
     try {
       const res = await fetch(alvo, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": UA },
         body: new URLSearchParams({ q: consulta }).toString(),
-        signal: AbortSignal.timeout(12000),
+        signal: sinalComTimeout(sinal, 12000),
       });
-      const achados = extrairResultados(await res.text(), 4).map((r) => ({ ...r, fonte: "duckduckgo" }));
+      const achados = extrairResultados((await lerTextoLimitado(res, 512 * 1024)).texto, 4).map((r) => ({ ...r, fonte: "duckduckgo" }));
       if (achados.length) return achados;
-    } catch { /* tenta o proximo */ }
+    } catch { lancarSeCancelado(sinal); /* tenta o proximo */ }
   }
   return [];
 }
@@ -336,8 +449,8 @@ export function dataDePublicacao(bruta) {
   return d;
 }
 
-async function buscarNoticias(consulta, limite = 10) {
-  const blocos = await Promise.all(FEEDS_NOTICIAS.map((f) => buscarRSS(f.url, f.fonte, 6)));
+async function buscarNoticias(consulta, limite = 10, sinal) {
+  const blocos = await Promise.all(FEEDS_NOTICIAS.map((f) => buscarRSS(f.url, f.fonte, 6, sinal)));
   const termos = termosDaConsulta(consulta);
   const todas = [];
   blocos.forEach((lista, i) => {
@@ -370,18 +483,20 @@ async function buscarNoticias(consulta, limite = 10) {
 
 const PEDE_NOTICIA = /\b(not[ií]cia|not[ií]cias|manchete|manchetes|jornal|governo|planalto|congresso|stf|pol[ií]tica|economia|infla[cç][aã]o|d[oó]lar|hoje|agora|atuais|recentes)\b/i;
 
-async function pesquisarWeb(consulta) {
+async function pesquisarWeb(consulta, sinal) {
   const q = String(consulta ?? "").trim().slice(0, 300);
   if (!q) return { ok: false, erro: "consulta vazia" };
   const enc = encodeURIComponent(q);
   const querNoticia = PEDE_NOTICIA.test(q);
+  lancarSeCancelado(sinal);
   const [noticias, web, wiki] = await Promise.all([
-    buscarNoticias(q, querNoticia ? 10 : 4),
-    buscarRSS(`https://www.bing.com/search?q=${enc}&format=rss&setlang=pt-BR`, "web", 5),
-    buscarWikipedia(q),
+    buscarNoticias(q, querNoticia ? 10 : 4, sinal),
+    buscarRSS(`https://www.bing.com/search?q=${enc}&format=rss&setlang=pt-BR`, "web", 5, sinal),
+    buscarWikipedia(q, sinal),
   ]);
+  lancarSeCancelado(sinal); // sem reserva DuckDuckGo após cancelar
   let resultados = [...noticias, ...web, ...wiki];
-  if (!resultados.length) resultados = await buscarDuckDuckGo(q);
+  if (!resultados.length) resultados = await buscarDuckDuckGo(q, sinal);
   const vistos = new Set();
   const unicos = [];
   for (const r of resultados) {
@@ -402,7 +517,7 @@ async function pesquisarWeb(consulta) {
 
 const SUPA_FN = "https://rkgwhhtenfozdwzpvxjj.supabase.co/functions/v1";
 
-export async function gerarImagem(prompt, aspect) {
+export async function gerarImagem(prompt, aspect, sinal) {
   const p = String(prompt ?? "").trim().slice(0, 1200);
   if (!p) return { ok: false, erro: "prompt vazio" };
   try {
@@ -410,9 +525,9 @@ export async function gerarImagem(prompt, aspect) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ prompt: p, aspect_ratio: aspect || "1:1" }),
-      signal: AbortSignal.timeout(90000),
+      signal: sinalComTimeout(sinal, 90000),
     });
-    const d = await r.json();
+    const d = JSON.parse((await lerTextoLimitado(r, 8 * 1024 * 1024)).texto || "{}");
     if (!d?.ok) return { ok: false, erro: String(d?.error ?? d?.detalhe ?? "falha na geracao").slice(0, 200) };
     // A edge /imagem não devolve mais imagem_base64 (duplicava o payload):
     // usa tamanho_base64 quando vem e, no caminho Pollinations (sem o campo),
@@ -423,22 +538,24 @@ export async function gerarImagem(prompt, aspect) {
       : (dataUrl.includes(",") ? dataUrl.length - dataUrl.indexOf(",") - 1 : 0);
     return { ok: true, modelo: d.modelo, formato: d.formato, seed: d.seed, data_url: dataUrl, tamanho_base64: tamanho };
   } catch (e) {
+    lancarSeCancelado(sinal);
     return { ok: false, erro: sanitizar(e?.message ?? "falha ao gerar imagem") };
   }
 }
 
-async function abrirPagina(alvo) {
+async function abrirPagina(alvo, sinal) {
   const primeira = urlPermitida(alvo);
   if (!primeira.ok) return { ok: false, erro: primeira.erro };
   let destino = primeira.url;
   // Cada salto de redirecionamento é validado ANTES de fazer a próxima requisição.
   for (let salto = 0; salto <= 5; salto++) {
+    lancarSeCancelado(sinal); // não segue redirect após cancelar
     const segura = await urlRedePermitida(destino);
     if (!segura.ok) return { ok: false, erro: segura.erro };
     try {
       const res = await fetch(segura.url, {
         headers: { "user-agent": UA },
-        signal: AbortSignal.timeout(15000),
+        signal: sinalComTimeout(sinal, 15000),
         redirect: "manual",
       });
       if (res.status >= 300 && res.status < 400) {
@@ -455,11 +572,12 @@ async function abrirPagina(alvo) {
       }
       const tipo = res.headers.get("content-type") ?? "";
       if (!/text\/html|text\/plain|application\/json/i.test(tipo)) return { ok: false, erro: "conteudo nao textual: " + tipo };
-      const bruto = await res.text();
+      const { texto: bruto, truncado } = await lerTextoLimitado(res, 1024 * 1024);
       const texto = /json/i.test(tipo) ? bruto.slice(0, MAX_TEXTO) : htmlParaTexto(bruto).slice(0, MAX_TEXTO);
       const titulo = (bruto.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "").trim().slice(0, 140);
-      return { ok: true, url: segura.url, status: res.status, titulo, texto };
+      return { ok: true, url: segura.url, status: res.status, titulo, texto, ...(truncado ? { truncado: true } : {}) };
     } catch (e) {
+      lancarSeCancelado(sinal);
       return { ok: false, erro: sanitizar(e?.message ?? "falha ao abrir") };
     }
   }
@@ -470,13 +588,19 @@ function memoriaIndisponivel() {
   return { ok: false, erro: "memoria de longo prazo nao configurada neste servidor (defina as variaveis do Supabase no Render)" };
 }
 
-async function executar(linha) {
+async function executar(linha, sinal) {
   const v = validarComando(linha);
   if (!v.ok) return { ok: false, erro: v.erro };
   try {
-    const { stdout, stderr } = await run(v.bin, v.args, { timeout: 8000, maxBuffer: 200 * 1024, cwd: process.cwd() });
+    const { stdout, stderr } = await run(v.bin, v.args, {
+      timeout: 8000, killSignal: "SIGKILL", maxBuffer: 200 * 1024, cwd: process.cwd(),
+      // Ambiente mínimo: o filho não herda AGENT_TOKEN/chaves do processo.
+      env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8", TZ: "America/Sao_Paulo" },
+      ...(sinal ? { signal: sinal } : {}),
+    });
     return { ok: true, saida: sanitizar(stdout).slice(0, 8000), erro_saida: sanitizar(stderr).slice(0, 2000) };
   } catch (e) {
+    lancarSeCancelado(sinal);
     return { ok: false, erro: sanitizar(e?.message ?? "falha ao executar") };
   }
 }
@@ -556,29 +680,29 @@ export function calcular(expr) {
   } catch { return { ok: false, erro: "expressao invalida" }; }
 }
 
-async function converterMoeda(de, para, valor) {
+async function converterMoeda(de, para, valor, sinal) {
   const base = String(de || "USD").toUpperCase(), alvo = String(para || "BRL").toUpperCase();
   const qtd = Number(valor ?? 1) || 1;
   if (!/^[A-Z]{3}$/.test(base) || !/^[A-Z]{3}$/.test(alvo)) return { ok: false, erro: "use codigos de 3 letras (USD, BRL, EUR)" };
   try {
-    const r = await fetch("https://open.er-api.com/v6/latest/" + base, { signal: AbortSignal.timeout(8000) });
-    const d = await r.json();
+    const r = await fetch("https://open.er-api.com/v6/latest/" + base, { signal: sinalComTimeout(sinal, 8000) });
+    const d = JSON.parse((await lerTextoLimitado(r, 128 * 1024)).texto || "{}");
     const taxa = d?.rates?.[alvo];
     if (!taxa) return { ok: false, erro: "moeda nao encontrada" };
     return { ok: true, de: base, para: alvo, valor: qtd, taxa, resultado: +(qtd * taxa).toFixed(4), atualizado: d.time_last_update_utc };
-  } catch { return { ok: false, erro: "falha ao consultar a cotacao" }; }
+  } catch { lancarSeCancelado(sinal); return { ok: false, erro: "falha ao consultar a cotacao" }; }
 }
 
-async function clima(cidade) {
+async function clima(cidade, sinal) {
   const c = String(cidade || "").trim();
   if (!c) return { ok: false, erro: "informe a cidade" };
   try {
-    const r = await fetch("https://wttr.in/" + encodeURIComponent(c) + "?format=j1", { signal: AbortSignal.timeout(9000), headers: { "user-agent": "curl/8.0" } });
-    const d = await r.json();
+    const r = await fetch("https://wttr.in/" + encodeURIComponent(c) + "?format=j1", { signal: sinalComTimeout(sinal, 9000), headers: { "user-agent": "curl/8.0" } });
+    const d = JSON.parse((await lerTextoLimitado(r, 256 * 1024)).texto || "{}");
     const cur = d?.current_condition?.[0];
     if (!cur) return { ok: false, erro: "sem dados de clima" };
     return { ok: true, cidade: c, temperatura_c: cur.temp_C, sensacao_c: cur.FeelsLikeC, umidade: cur.humidity, vento_kmh: cur.windspeedKmph, descricao: cur.weatherDesc?.[0]?.value };
-  } catch { return { ok: false, erro: "falha ao consultar o clima" }; }
+  } catch { lancarSeCancelado(sinal); return { ok: false, erro: "falha ao consultar o clima" }; }
 }
 
 export function agora() {
@@ -587,7 +711,7 @@ export function agora() {
 }
 
 // ---------- inteligencia: o agente pensa usando o backend de IA ----------
-async function perguntar(pergunta, email, execucaoId) {
+async function perguntar(pergunta, email, execucaoId, sinal) {
   const p = String(pergunta || "").trim();
   if (!p) return { ok: false, erro: "informe a pergunta" };
   if (!SUPA_URL) return { ok: false, erro: "backend de IA nao configurado" };
@@ -599,13 +723,14 @@ async function perguntar(pergunta, email, execucaoId) {
         ...(execucaoIdValido(execucaoId) ? { "x-execucao-id": execucaoId } : {}),
       },
       body: JSON.stringify({ content: p, email, ...(execucaoIdValido(execucaoId) ? { execucaoId } : {}) }),
-      signal: AbortSignal.timeout(60000),
+      signal: sinalComTimeout(sinal, 60000),
     });
-    const txt = await r.text();
+    const txt = (await lerTextoLimitado(r, 512 * 1024)).texto;
     const deltas = [...txt.matchAll(/"delta":"((?:[^"\\]|\\.)*)"/g)].map((m) => { try { return JSON.parse('"' + m[1] + '"'); } catch { return ""; } });
     const resposta = deltas.join("");
+    lancarSeCancelado(sinal); // resposta tardia do chat não é entregue
     return resposta ? { ok: true, pergunta: p, resposta } : { ok: false, erro: "sem resposta da IA" };
-  } catch { return { ok: false, erro: "falha ao consultar a IA" }; }
+  } catch { lancarSeCancelado(sinal); return { ok: false, erro: "falha ao consultar a IA" }; }
 }
 
 
@@ -620,27 +745,27 @@ const DEFINICOES = [
   { id: "web_pesquisar", nome: "Pesquisar na web", permissao: "READ", timeoutMs: 30000, conteudoExterno: true,
     descricao: "Pesquisa agora: notícias RSS (Agência Brasil, G1, Poder360, Folha), Bing RSS e Wikipédia, com DuckDuckGo de reserva; devolve título, link, trecho e data quando há",
     inputSchema: { type: "object", properties: { consulta: str(300), q: str(300) }, anyOf: [{ required: ["consulta"] }, { required: ["q"] }], anyOfMensagem: "consulta vazia", additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => pesquisarWeb(a.consulta ?? a.q) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => pesquisarWeb(a.consulta ?? a.q, ctx?.signal) },
   { id: "abrir", nome: "Abrir página", permissao: "READ", timeoutMs: 60000, conteudoExterno: true,
     descricao: "Abre uma página https pública (anti-SSRF: bloqueia localhost/IP privado e redirect para host privado) e devolve título e texto principal",
     inputSchema: { type: "object", properties: { url: str(2000) }, required: ["url"], additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => abrirPagina(a.url) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => abrirPagina(a.url, ctx?.signal) },
   { id: "imagem", nome: "Gerar imagem", permissao: "WRITE", timeoutMs: 95000,
     descricao: "Gera imagem pela edge /imagem (NVIDIA flux, Pollinations de reserva) e devolve data_url + tamanho_base64",
     inputSchema: { type: "object", properties: { prompt: str(1200), p: str(1200), aspect_ratio: { type: "string", enum: ["1:1", "16:9", "9:16", "4:3", "3:4"] } }, anyOf: [{ required: ["prompt"] }, { required: ["p"] }], anyOfMensagem: "prompt vazio", additionalProperties: false },
-    limite: { max: 20, janelaMs: 60000 }, handler: (a) => gerarImagem(a.prompt ?? a.p, a.aspect_ratio) },
+    limite: { max: 20, janelaMs: 60000 }, handler: (a, ctx) => gerarImagem(a.prompt ?? a.p, a.aspect_ratio, ctx?.signal) },
   { id: "terminal", nome: "Terminal (diagnóstico)", permissao: "ADMIN", timeoutMs: 10000, sensivel: true,
     descricao: "Diagnóstico somente-leitura do servidor: binário de whitelist fixa (ls, cat, head, tail, grep, wc, df, free, uptime, hostname, uname, id, whoami, nproc, date, pwd, tree, lsb_release); sem shell, sem node/python/git e sem ler segredos",
     inputSchema: { type: "object", properties: { cmd: str(300) }, required: ["cmd"], additionalProperties: false },
-    limite: { max: 30, janelaMs: 60000 }, handler: (a) => executar(a.cmd) },
+    limite: { max: 30, janelaMs: 60000 }, handler: (a, ctx) => executar(a.cmd, ctx?.signal) },
   { id: "memoria_salvar", nome: "Salvar memória", permissao: "WRITE", timeoutMs: 15000,
     descricao: "Grava um fato na tabela agent_memory do Supabase (exige SUPABASE_URL/chave no servidor; sem isso responde indisponível)",
     inputSchema: { type: "object", properties: { texto: str(4000), email: { type: "string", maxLength: 200 } }, required: ["texto"], additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => memoriaSalvar(a.email, a.texto) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => memoriaSalvar(a.email, a.texto, ctx?.signal) },
   { id: "memoria_buscar", nome: "Buscar memória", permissao: "READ", timeoutMs: 15000,
     descricao: "Busca fatos na tabela agent_memory do Supabase por trecho de texto (exige SUPABASE_URL/chave no servidor)",
     inputSchema: { type: "object", properties: { consulta: { type: "string", maxLength: 120 }, email: { type: "string", maxLength: 200 } }, additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => memoriaBuscar(a.email, a.consulta) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => memoriaBuscar(a.email, a.consulta, ctx?.signal) },
   { id: "calcular", nome: "Calcular", permissao: "READ", timeoutMs: 5000,
     descricao: "Calculadora própria com parser seguro (+ - * / ( ) % ^), sem eval",
     inputSchema: { type: "object", properties: { expressao: str(200), expr: str(200), q: str(200) }, anyOf: [{ required: ["expressao"] }, { required: ["expr"] }, { required: ["q"] }], anyOfMensagem: "expressao vazia", additionalProperties: false },
@@ -648,11 +773,11 @@ const DEFINICOES = [
   { id: "moeda", nome: "Cotação de moeda", permissao: "READ", timeoutMs: 10000, conteudoExterno: true,
     descricao: "Cotação de moedas via open.er-api.com (ex.: de USD para BRL)",
     inputSchema: { type: "object", properties: { de: { type: "string", pattern: "^[A-Za-z]{3}$" }, para: { type: "string", pattern: "^[A-Za-z]{3}$" }, valor: { type: "number", minimum: 0 } }, additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => converterMoeda(a.de, a.para, a.valor) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => converterMoeda(a.de, a.para, a.valor, ctx?.signal) },
   { id: "clima", nome: "Clima", permissao: "READ", timeoutMs: 12000, conteudoExterno: true,
     descricao: "Clima atual de uma cidade via wttr.in (temperatura, sensação, umidade, vento)",
     inputSchema: { type: "object", properties: { cidade: str(120), q: str(120) }, anyOf: [{ required: ["cidade"] }, { required: ["q"] }], anyOfMensagem: "cidade vazia", additionalProperties: false },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => clima(a.cidade ?? a.q) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => clima(a.cidade ?? a.q, ctx?.signal) },
   { id: "hora", nome: "Hora atual", permissao: "READ", timeoutMs: 5000,
     descricao: "Data e hora atuais do servidor (America/Sao_Paulo e UTC); sem entrada",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -660,11 +785,11 @@ const DEFINICOES = [
   { id: "perguntar", nome: "Perguntar à IA", permissao: "WRITE", timeoutMs: 65000,
     descricao: "Pergunta em linguagem natural ao cérebro de IA do SKYNET (edge /chat do Supabase) e devolve a resposta em texto",
     inputSchema: { type: "object", properties: { pergunta: str(4000), q: str(4000), prompt: str(4000), email: { type: "string", maxLength: 200 } }, anyOf: [{ required: ["pergunta"] }, { required: ["q"] }, { required: ["prompt"] }], anyOfMensagem: "pergunta vazia", additionalProperties: false },
-    limite: { max: 30, janelaMs: 60000 }, handler: (a, ctx) => perguntar(a.pergunta ?? a.q ?? a.prompt, a.email, ctx?.execucaoId) },
+    limite: { max: 30, janelaMs: 60000 }, handler: (a, ctx) => perguntar(a.pergunta ?? a.q ?? a.prompt, a.email, ctx?.execucaoId, ctx?.signal) },
   { id: "computer", nome: "Computer (navegador)", permissao: "ADMIN", timeoutMs: 60000, sensivel: true, conteudoExterno: true,
     descricao: "SKYNET Computer (Playwright anti-SSRF): ações de /compute/<acao> — iniciar, navegar, clique, digitar, tecla, rolar, estado, tela, abas, inspecionar, logs, encerrar etc. Ação sensível: exige aprovação",
     inputSchema: { type: "object", properties: { acao: { type: "string", enum: ACOES_COMPUTADOR } }, required: ["acao"] },
-    limite: { max: 60, janelaMs: 60000 }, handler: (a) => executarAcao(a.acao, a) },
+    limite: { max: 60, janelaMs: 60000 }, handler: (a, ctx) => executarAcao(a.acao, a, ctx?.signal) },
 ];
 // A edge `agent` injeta `email` (identidade autenticada) em todo payload:
 // o campo é aceito em todas as ferramentas, mesmo nas que o ignoram.
@@ -703,6 +828,7 @@ for (const f of FERRAMENTAS) {
 }
 
 const json = (res, code, body) => {
+  if (res.writableEnded || res.destroyed) return; // cliente já foi embora
   res.writeHead(code, {
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
@@ -715,11 +841,18 @@ const json = (res, code, body) => {
 
 const MAX_CORPO = 64 * 1024;
 async function lerCorpo(req) {
-  let corpo = "";
+  const partes = [];
+  let bytes = 0;
+  const inicio = Date.now();
   for await (const c of req) {
-    corpo += c;
-    if (corpo.length > MAX_CORPO) return null; // corpo grande demais: JSON invalido p/ a rota
+    const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+    bytes += buf.byteLength;
+    // Teto em BYTES (não caracteres) e prazo total: corpo pingando devagar
+    // não segura a conexão além do requestTimeout do servidor.
+    if (bytes > MAX_CORPO || Date.now() - inicio > 15000) return null;
+    partes.push(buf);
   }
+  const corpo = Buffer.concat(partes).toString("utf8");
   try {
     const dados = JSON.parse(corpo || "{}");
     return dados && typeof dados === "object" && !Array.isArray(dados) ? dados : null;
@@ -733,7 +866,39 @@ async function lerCorpo(req) {
  * ctx padrão = chamador com AGENT_TOKEN (serviço interno; a aprovação do
  * usuário e o tier são checados antes, na edge agent/permissoes).
  */
+// Manutenção (Render direto): lê o estado real no Supabase (cache 15s,
+// fail-open se não medir). Admin/dev repassado pela edge passa; chamada
+// direta só com token do agente pausa junto (sistema). /health não passa
+// por aqui e segue respondendo.
+let manutCache = { em: 0, modo: null };
+export async function modoManutencaoRender(agora = Date.now()) {
+  if (agora - manutCache.em < 15_000) return manutCache.modo;
+  let modo = null;
+  try {
+    if (SUPA_URL && SUPA_KEY) {
+      const r = await fetch(SUPA_URL.replace(/\/+$/, "") + "/rest/v1/manutencao_estado?id=eq.1&select=modo,expira_em", {
+        headers: { apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (r.ok) {
+        const linhas = JSON.parse((await lerTextoLimitado(r, 16 * 1024)).texto || "[]");
+        const linha = Array.isArray(linhas) ? linhas[0] : null;
+        if (linha && !(linha.expira_em && new Date(linha.expira_em).getTime() <= agora)) modo = linha.modo ?? null;
+        else if (linha) modo = "normal";
+      }
+    }
+  } catch { modo = null; }
+  manutCache = { em: agora, modo };
+  return modo;
+}
 export async function executarFerramenta(nome, args = {}, ctx = {}) {
+  const tierCtx = String(ctx?.plano?.tier ?? "").toLowerCase();
+  if (!["admin", "dev", "owner", "dono"].includes(tierCtx)) {
+    const modo = await modoManutencaoRender();
+    if (modo === "manutencao" || modo === "somente_leitura") {
+      return { ok: false, erro: "SKYNETchat em manutenção: ferramentas pausadas.", codigo: modo, status: 503 };
+    }
+  }
   const recurso = recursoDaFerramenta(nome);
   if (recurso && ctx?.plano && !ctx.plano.pode) return negacaoAvancado(recurso, ctx.plano.tier);
   const r = await toolRegistry.executar(nome, args ?? {}, {
@@ -749,13 +914,23 @@ export async function executarFerramenta(nome, args = {}, ctx = {}) {
   return { ok: false, erro: r.erro?.mensagem ?? "falha na ferramenta", codigo: r.erro?.codigo ?? r.status };
 }
 
-function contextoDaRequisicao(req) {
+function contextoDaRequisicao(req, res) {
+  // Um controlador por requisição: cliente desconectar (res close antes de
+  // terminar / req aborted) aborta a ferramenta em voo, não só a resposta.
+  if (req && !req._ctrlCancelamento) {
+    const ctl = new AbortController();
+    req._ctrlCancelamento = ctl;
+    const aoFechar = () => { if (!res?.writableEnded) ctl.abort(new Error("execução cancelada")); };
+    if (typeof res?.on === "function") res.on("close", aoFechar);
+    if (typeof req.on === "function") req.on("aborted", aoFechar);
+  }
   return {
     userId: String(req?.headers?.["x-skynet-user"] ?? "agent-token").slice(0, 120),
     permissao: "ADMIN",
     aprovado: true,
     execucaoId: req?.execucaoId,
     plano: planoDosHeaders(req?.headers ?? {}),
+    signal: req?._ctrlCancelamento?.signal,
   };
 }
 
@@ -805,16 +980,32 @@ export const handler = async (req, res) => {
   if (url.pathname === "/mcp" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { jsonrpc: "2.0", error: { code: -32001, message: "nao autorizado" } });
     const msg = await lerCorpo(req);
-    if (!msg) return json(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: "JSON invalido" } });
-    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: f.inputSchema })) } });
+    if (!msg || typeof msg.method !== "string") return json(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON invalido" } });
+    const id = msg.id ?? null;
+    if (msg.method === "initialize") {
+      return json(res, 200, { jsonrpc: "2.0", id, result: {
+        protocolVersion: typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "2025-03-26",
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: "skynet-agent", version: VERSION },
+      } });
+    }
+    if (msg.method === "notifications/initialized" || msg.method === "notifications/cancelled") {
+      return json(res, 202, {});
+    }
+    if (msg.method === "tools/list") return json(res, 200, { jsonrpc: "2.0", id, result: { tools: FERRAMENTAS.map((f) => ({ name: f.nome, description: f.desc, inputSchema: f.inputSchema })) } });
     if (msg.method === "tools/call") {
       const nome = msg.params?.name;
       const args = msg.params?.arguments ?? {};
-      const r = await executarFerramenta(nome, args, contextoDaRequisicao(req));
-      return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(r).slice(0, 12000) }], isError: !r.ok } });
+      // Só o catálogo anunciado: "computer" não está na vitrine do MCP e
+      // não pode ser chamado por aqui (rota própria /compute + engine).
+      if (!FERRAMENTAS.some((f) => f.nome === nome) || !args || typeof args !== "object" || Array.isArray(args)) {
+        return json(res, 200, { jsonrpc: "2.0", id, error: { code: -32602, message: "ferramenta nao anunciada neste MCP: " + String(nome ?? "") } });
+      }
+      const r = await executarFerramenta(nome, args, contextoDaRequisicao(req, res));
+      return json(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(r).slice(0, 12000) }], isError: !r.ok } });
     }
-    if (msg.method === "ping") return json(res, 200, { jsonrpc: "2.0", id: msg.id, result: {} });
-    return json(res, 200, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "metodo nao suportado" } });
+    if (msg.method === "ping") return json(res, 200, { jsonrpc: "2.0", id, result: {} });
+    return json(res, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: "metodo nao suportado" } });
   }
 
   if (url.pathname === "/tools/terminal" && req.method === "POST") {
@@ -822,67 +1013,67 @@ export const handler = async (req, res) => {
     if (recusarPlano(req, res, "codex")) return;
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executarFerramenta("terminal", dados, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("terminal", dados, contextoDaRequisicao(req, res)));
   }
 
   if (url.pathname === "/tools/web_pesquisar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executarFerramenta("web_pesquisar", dados, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("web_pesquisar", dados, contextoDaRequisicao(req, res)));
   }
 
   if (url.pathname === "/tools/imagem" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executarFerramenta("imagem", dados, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("imagem", dados, contextoDaRequisicao(req, res)));
   }
 
   if (url.pathname === "/tools/abrir" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executarFerramenta("abrir", dados, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("abrir", dados, contextoDaRequisicao(req, res)));
   }
 
   if (url.pathname === "/tools/calcular" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("calcular", b ?? {}, contextoDaRequisicao(req)));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("calcular", b ?? {}, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/moeda" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("moeda", b ?? {}, contextoDaRequisicao(req)));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("moeda", b ?? {}, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/clima" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("clima", b ?? {}, contextoDaRequisicao(req)));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("clima", b ?? {}, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/hora") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    return json(res, 200, await executarFerramenta("hora", {}, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("hora", {}, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/perguntar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("perguntar", b ?? {}, contextoDaRequisicao(req)));
+    const b = await lerCorpo(req); return json(res, 200, await executarFerramenta("perguntar", b ?? {}, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/memoria_salvar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const b = await lerCorpo(req);
     if (!b) return json(res, 400, { ok: false, erro: "JSON invalido" });
-    return json(res, 200, await executarFerramenta("memoria_salvar", b, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("memoria_salvar", b, contextoDaRequisicao(req, res)));
   }
   if (url.pathname === "/tools/memoria_buscar" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
     const b = await lerCorpo(req);
-    return json(res, 200, await executarFerramenta("memoria_buscar", b ?? {}, contextoDaRequisicao(req)));
+    return json(res, 200, await executarFerramenta("memoria_buscar", b ?? {}, contextoDaRequisicao(req, res)));
   }
 
 
   // ---- Tool Engine / agentes / Task Engine (formato estruturado) ----
   if (url.pathname.startsWith("/engine/")) {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
-    const ctx = contextoDaRequisicao(req);
+    const ctx = contextoDaRequisicao(req, res);
     if (url.pathname === "/engine/tools" && req.method === "GET") {
       return json(res, 200, { ok: true, total: toolRegistry.listar().length, ferramentas: toolRegistry.listar() });
     }
@@ -940,6 +1131,15 @@ export const handler = async (req, res) => {
         return tarefa ? json(res, 200, { ok: true, tarefa }) : json(res, 404, { ok: false, erro: "tarefa não encontrada" });
       }
       if (acao && req.method === "POST") {
+        // aprovar/retentar executa o passo: plano free repassado não aprova
+        // terminal/computer criado antes (a criação já recusava; sem isto,
+        // bastava aprovar depois com headers free).
+        if (acao !== "cancel") {
+          const existente = taskEngine.obterTarefa(id);
+          const passoAvancado = (existente?.passos ?? [])
+            .map((p) => recursoDaFerramenta(p?.toolId)).find(Boolean);
+          if (recusarPlano(req, res, passoAvancado ?? null)) return;
+        }
         const b = (await lerCorpo(req)) ?? {};
         const r = acao === "cancel" ? taskEngine.cancelar(id, b.motivo)
           : acao === "approve" ? await taskEngine.aprovar(id, { indice: b.indice, por: ctx.userId })
@@ -954,6 +1154,12 @@ export const handler = async (req, res) => {
 };
 
 export const server = createServer(handler);
+// Slowloris/corpo pingando: prazo p/ headers e p/ receber a requisição
+// inteira (não limita o handler: imagem/computer podem levar ~95s depois
+// do corpo recebido). Keep-alive curto libera socket no worker free.
+server.headersTimeout = 15000;
+server.requestTimeout = 30000;
+server.keepAliveTimeout = 5000;
 if (process.env.SKYNET_AGENT_NO_LISTEN !== "1") {
   server.listen(PORT, () => console.log("skynet-agent v" + VERSION + " ouvindo na porta " + PORT));
 }

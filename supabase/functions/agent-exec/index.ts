@@ -2,28 +2,39 @@
 // É execução de comando: exige autenticação (x-session do login por código
 // ou JWT do Supabase) E tier PRO (pro/admin), igual ao terminal da função
 // agent. Antes, qualquer usuário logado (free) executava.
+import { acessoAvancado, corsAutenticado, planoHeaders, resolverIdentidade } from "../_shared/identidade.ts";
 import { acessoAvancado, corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { negacaoAvancado } from "../_shared/plano.ts";
 import { ipDe, liberar } from "../_shared/limite.ts";
+import { sinalComTimeout } from "../_shared/cancelamento.ts";
 
 const AGENT_TOKEN = Deno.env.get("AGENT_TOKEN") || "";
 const AGENT_URL = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
 
+// Mesma whitelist do servidor (server/agent.mjs COMANDOS): somente
+// diagnóstico de leitura. node/python3/git/npm/find/echo/du NÃO entram —
+// antes a edge anunciava esses binários e o servidor recusava (contrato
+// mentindo); se um dia o servidor afrouxar, a edge continua barrando.
 const WHITELIST = new Set([
   "ls",
+  "pwd",
+  "df",
+  "free",
+  "uptime",
   "cat",
-  "grep",
-  "find",
   "head",
   "tail",
+  "grep",
   "wc",
-  "echo",
-  "node",
-  "python3",
-  "git",
-  "npm",
-  "df",
-  "du",
+  "hostname",
+  "uname",
+  "id",
+  "whoami",
+  "nproc",
+  "date",
+  "lsb_release",
+  "tree",
 ]);
 
 const CORS_HEADERS = corsAutenticado("POST, OPTIONS");
@@ -46,6 +57,8 @@ Deno.serve(async (req: Request) => {
   if (!ident) {
     return jsonRes(401, { ok: false, error: "sem sessao" });
   }
+  const bloqueioManut = await guardManutencao(req, { cors: CORS_HEADERS, ident });
+  if (bloqueioManut) return bloqueioManut;
   if (!acessoAvancado(ident)) {
     return jsonRes(403, negacaoAvancado("codex", ident.tier));
   }
@@ -63,9 +76,14 @@ Deno.serve(async (req: Request) => {
     return jsonRes(400, { ok: false, error: "bad json" });
   }
 
-  const command = String(body.command || body.cmd || "").trim().slice(0, 2000);
+  const command = String(body.command || body.cmd || "").trim();
   if (!command) {
     return jsonRes(400, { ok: false, error: "comando vazio" });
+  }
+  // Recusa em vez de truncar: executar comando cortado é executar outro
+  // comando. O servidor aceita no máximo 300 caracteres.
+  if (command.length > 300) {
+    return jsonRes(400, { ok: false, error: "comando longo demais (max. 300)" });
   }
 
   // Sem encadeamento/redirecionamento de shell: ; | & < > ` $( e quebras.
@@ -92,11 +110,12 @@ Deno.serve(async (req: Request) => {
         Authorization: `Bearer ${AGENT_TOKEN}`,
         "Content-Type": "application/json",
         "X-Skynet-User": ident.id,
-        "X-Skynet-Tier": ident.tier,
-        "X-Skynet-Role": ident.role,
+        // plano EFETIVO: ADM por e-mail vai admin, senão o Render recusa
+        "X-Skynet-Tier": planoHeaders(ident).tier,
+        "X-Skynet-Role": planoHeaders(ident).role,
       },
       body: JSON.stringify({ cmd: command }),
-      signal: AbortSignal.timeout(20_000),
+      signal: sinalComTimeout(req.signal, 20_000),
     });
 
     const ms = Date.now() - startTime;
@@ -118,6 +137,9 @@ Deno.serve(async (req: Request) => {
     return jsonRes(200, { ok, stdout, stderr, exit, ms });
   } catch (err: any) {
     const ms = Date.now() - startTime;
+    if (req.signal.aborted) {
+      return jsonRes(499, { ok: false, codigo: "cancelado", stdout: "", stderr: "execução cancelada", exit: 1, ms });
+    }
     return jsonRes(504, {
       ok: false,
       stdout: "",

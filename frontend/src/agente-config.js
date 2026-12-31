@@ -3,6 +3,7 @@
 // íntegra, se vídeos e Instagram entram, e por quanto tempo o cache vale.
 
 const CHAVE = "skynet.agente.config.v1";
+import { gravarLocal } from "./consentimento.js";
 
 export const PADRAO = {
   profundidade: "equilibrada", // rapida | equilibrada | profunda
@@ -62,7 +63,7 @@ export function lerConfig() {
 export function salvarConfig(patch) {
   atual = { ...lerConfig(), ...patch };
   try {
-    localStorage.setItem(CHAVE, JSON.stringify(atual));
+    gravarLocal(CHAVE, JSON.stringify(atual));
   } catch {
     /* modo privado: segue em memória */
   }

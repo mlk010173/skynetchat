@@ -103,7 +103,7 @@ describe("persistência", () => {
     const gravado = mod.salvarConsentimento({ preferencias: true, analiticos: true }, "personalizar");
 
     const bruto = JSON.parse(globalThis.localStorage.getItem(CHAVE));
-    expect(bruto.versao).toBe(1);
+    expect(bruto.versao).toBe(2);
     expect(bruto.categorias).toEqual({
       essenciais: true,
       preferencias: true,
@@ -316,5 +316,50 @@ describe("exportação", () => {
     expect(dados.inventario.some((i) => i.nome === "skynet-theme-bg")).toBe(true);
     expect(dados.tamanhoAproximadoBytes).toBeGreaterThan(0);
     expect(() => JSON.parse(mod.exportarMeusDadosJSON())).not.toThrow();
+  });
+});
+
+describe("enforcement aplicado (gravarLocal/aplicarEnforcement)", () => {
+  it("sem decisão, gravarLocal barra não-essencial e libera essencial", () => {
+    expect(mod.gravarLocal("skynet-theme-bg", "white")).toBe(false);
+    expect(globalThis.localStorage.getItem("skynet-theme-bg")).toBeNull();
+    expect(mod.gravarLocal("skynet.sites.v1:u1", "[]")).toBe(true);
+    expect(mod.gravarSessao("skynet-erros-locais", "[]")).toBe(false);
+    expect(mod.categoriaDaChave("skynet-erros-locais")).toBe("analiticos");
+    expect(mod.categoriaDaChave("skynet-cache:chat")).toBe("preferencias");
+  });
+
+  it("aceitar tudo libera; só essenciais apaga legado pré-decisão", () => {
+    globalThis.localStorage.setItem("skynet-theme-bg", "white"); // legado, sem decisão
+    globalThis.localStorage.setItem("skynet-session", "sessao");
+    globalThis.document.cookie = "_ga=GA1.2; path=/";
+    mod.salvarConsentimento(mod.categoriasPadrao(), "so-essenciais");
+    expect(globalThis.localStorage.getItem("skynet-theme-bg")).toBeNull();
+    expect(globalThis.document.cookie).not.toContain("_ga");
+    expect(globalThis.localStorage.getItem("skynet-session")).toBe("sessao");
+    expect(mod.gravarLocal("skynet-theme-bg", "white")).toBe(false);
+
+    mod.salvarConsentimento({ preferencias: true, analiticos: true, marketing: true }, "aceitar-tudo");
+    expect(mod.gravarLocal("skynet-theme-bg", "white")).toBe(true);
+    expect(mod.gravarSessao("skynet-erros-locais", "[]")).toBe(true);
+  });
+
+  it("personalizar respeita categoria a categoria e limpa a desligada", () => {
+    mod.salvarConsentimento({ preferencias: true, analiticos: true, marketing: true }, "aceitar-tudo");
+    mod.gravarLocal("skynet-theme-bg", "white");
+    mod.gravarSessao("skynet-erros-locais", "[]");
+    mod.salvarConsentimento({ preferencias: true, analiticos: false, marketing: false }, "personalizar");
+    expect(globalThis.localStorage.getItem("skynet-theme-bg")).toBe("white");
+    expect(globalThis.sessionStorage.getItem("skynet-erros-locais")).toBeNull();
+    expect(mod.permitido("preferencias")).toBe(true);
+    expect(mod.permitido("analiticos")).toBe(false);
+  });
+
+  it("aplicarEnforcement na abertura limpa o não liberado e preserva sessão", () => {
+    globalThis.localStorage.setItem("skynet.agente.memoria.v1", "[]");
+    globalThis.localStorage.setItem("sb-projeto-auth-token", "y");
+    const removidos = mod.aplicarEnforcement();
+    expect(removidos).toContain("skynet.agente.memoria.v1");
+    expect(globalThis.localStorage.getItem("sb-projeto-auth-token")).toBe("y");
   });
 });

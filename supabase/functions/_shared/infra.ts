@@ -2,7 +2,9 @@
 // Usado pela ferramenta "infra" do chat e pela ferramenta MCP skynet_infra.
 // Nenhuma chave é devolvida ao cliente: só nome de variável e presença (true/false).
 
-const j = (t: number) => AbortSignal.timeout(t);
+import { lancarSeCancelado, sinalComTimeout } from "./cancelamento.ts";
+
+const j = (t: number, sinal?: AbortSignal | null) => sinalComTimeout(sinal, t);
 
 const env = (k: string) => (Deno.env.get(k) ?? "").trim();
 
@@ -29,7 +31,7 @@ async function comTempo<T>(fn: () => Promise<T>, limite = 12000): Promise<{ valo
 
 /* ------------------------------- Supabase ------------------------------- */
 
-export async function infraSupabase(): Promise<Resultado> {
+export async function infraSupabase(sinal?: AbortSignal | null): Promise<Resultado> {
   const ref = env("SKYNET_PROJECT_REF") || "rkgwhhtenfozdwzpvxjj";
   const pat = env("SKYNET_MGMT_TOKEN") || env("SUPABASE_MGMT_TOKEN") || env("SUPABASE_ACCESS_TOKEN");
   const base = env("SUPABASE_URL").replace(/\/+$/, "");
@@ -40,7 +42,7 @@ export async function infraSupabase(): Promise<Resultado> {
     const contar = async (tabela: string) => {
       const r = await fetch(`${base}/rest/v1/${tabela}?select=id&limit=1`, {
         headers: { ...headers, Prefer: "count=exact", Range: "0-0" },
-        signal: j(8000),
+        signal: j(8000, sinal),
       });
       const faixa = r.headers.get("content-range") ?? "";
       const total = Number(faixa.split("/")[1] ?? 0);
@@ -71,9 +73,9 @@ export async function infraSupabase(): Promise<Resultado> {
   const mgmt = async () => {
     const h = { Authorization: `Bearer ${pat}` };
     const [proj, fns] = await Promise.all([
-      fetch(`https://api.supabase.com/v1/projects/${ref}`, { headers: h, signal: j(12000) })
+      fetch(`https://api.supabase.com/v1/projects/${ref}`, { headers: h, signal: j(12000, sinal) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`https://api.supabase.com/v1/projects/${ref}/functions`, { headers: h, signal: j(12000) })
+      fetch(`https://api.supabase.com/v1/projects/${ref}/functions`, { headers: h, signal: j(12000, sinal) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     return {
@@ -101,7 +103,7 @@ export async function infraSupabase(): Promise<Resultado> {
 
 /* -------------------------------- Vercel -------------------------------- */
 
-export async function infraVercel(): Promise<Resultado> {
+export async function infraVercel(sinal?: AbortSignal | null): Promise<Resultado> {
   const token = env("VERCEL_TOKEN");
   const projeto = env("VERCEL_PROJECT_ID") || "prj_xSftuMTlFSHIMtg5tnIbeRCeLsPd";
   const siteUrl = env("SITE_URL") || "https://skynetchat-xi.vercel.app";
@@ -111,13 +113,13 @@ export async function infraVercel(): Promise<Resultado> {
   const h = { Authorization: `Bearer ${token}` };
   const dados = async () => {
     const [proj, deploys, envs, siteStatus] = await Promise.all([
-      fetch(`https://api.vercel.com/v9/projects/${projeto}`, { headers: h, signal: j(12000) })
+      fetch(`https://api.vercel.com/v9/projects/${projeto}`, { headers: h, signal: j(12000, sinal) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`https://api.vercel.com/v6/deployments?projectId=${projeto}&limit=3`, { headers: h, signal: j(12000) })
+      fetch(`https://api.vercel.com/v6/deployments?projectId=${projeto}&limit=3`, { headers: h, signal: j(12000, sinal) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`https://api.vercel.com/v9/projects/${projeto}/env?decrypt=false`, { headers: h, signal: j(12000) })
+      fetch(`https://api.vercel.com/v9/projects/${projeto}/env?decrypt=false`, { headers: h, signal: j(12000, sinal) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(siteUrl, { method: "HEAD", signal: j(9000) }).then((r) => r.status).catch(() => 0),
+      fetch(siteUrl, { method: "HEAD", signal: j(9000, sinal) }).then((r) => r.status).catch(() => 0),
     ]);
     return {
       projeto: proj ? { nome: proj.name, framework: proj.framework, atualizado: proj.updatedAt } : null,
@@ -158,13 +160,13 @@ type ServicoRender = {
   erros_nos_logs?: number;
 };
 
-export async function infraRender(): Promise<Resultado> {
+export async function infraRender(sinal?: AbortSignal | null): Promise<Resultado> {
   const agente = (env("AGENT_URL") || "https://skynet-agent.onrender.com").replace(/\/+$/, "");
   const token = env("RENDER_API_KEY");
 
   const saude = async () => {
     const t0 = Date.now();
-    const r = await fetch(`${agente}/health`, { signal: j(12000) });
+    const r = await fetch(`${agente}/health`, { signal: j(12000, sinal) });
     const corpo = await r.json().catch(() => null);
     return { ok: r.ok, status: r.status, ms: Date.now() - t0, corpo };
   };
@@ -172,7 +174,7 @@ export async function infraRender(): Promise<Resultado> {
   const lerServicos = async (): Promise<ServicoRender[]> => {
     const r = await fetch("https://api.render.com/v1/services?limit=20", {
       headers: { Authorization: `Bearer ${token}`, accept: "application/json" },
-      signal: j(12000),
+      signal: j(12000, sinal),
     });
     if (!r.ok) throw new Error(`render API ${r.status}`);
     const lista = await r.json();
@@ -192,7 +194,7 @@ export async function infraRender(): Promise<Resultado> {
       try {
         const d = await fetch(`https://api.render.com/v1/services/${sv.id}/deploys?limit=1`, {
           headers: { Authorization: `Bearer ${token}`, accept: "application/json" },
-          signal: j(10000),
+          signal: j(10000, sinal),
         });
         if (!d.ok) return;
         const arr = await d.json();
@@ -209,7 +211,7 @@ export async function infraRender(): Promise<Resultado> {
     // logs recentes do agente (só as últimas linhas, sem cores ANSI)
     const owner = await fetch("https://api.render.com/v1/owners?limit=1", {
       headers: { Authorization: `Bearer ${token}`, accept: "application/json" },
-      signal: j(10000),
+      signal: j(10000, sinal),
     }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
     const ownerId = (Array.isArray(owner) ? owner[0] : null)?.owner?.id;
     const alvoLogs = base.find((s) => /agent/i.test(s.nome ?? ""));
@@ -217,7 +219,7 @@ export async function infraRender(): Promise<Resultado> {
       try {
         const lg = await fetch(
           `https://api.render.com/v1/logs?ownerId=${ownerId}&resource=${alvoLogs.id}&limit=30`,
-          { headers: { Authorization: `Bearer ${token}`, accept: "application/json" }, signal: j(12000) },
+          { headers: { Authorization: `Bearer ${token}`, accept: "application/json" }, signal: j(12000, sinal) },
         );
         if (lg.ok) {
           const dados = await lg.json();
@@ -236,7 +238,7 @@ export async function infraRender(): Promise<Resultado> {
       try {
         const e = await fetch(`https://api.render.com/v1/services/${alvo.id}/env-vars?limit=50`, {
           headers: { Authorization: `Bearer ${token}`, accept: "application/json" },
-          signal: j(10000),
+          signal: j(10000, sinal),
         });
         if (e.ok) {
           const arr = await e.json();
@@ -286,7 +288,7 @@ export async function infraRender(): Promise<Resultado> {
 
 /* ------------------------------ as três ------------------------------ */
 
-export async function infraTudo(): Promise<{
+export async function infraTudo(sinal?: AbortSignal | null): Promise<{
   ok: boolean;
   supabase: Resultado;
   vercel: Resultado;
@@ -295,7 +297,8 @@ export async function infraTudo(): Promise<{
   ms: number;
 }> {
   const t0 = Date.now();
-  const [supabase, vercel, render] = await Promise.all([infraSupabase(), infraVercel(), infraRender()]);
+  const [supabase, vercel, render] = await Promise.all([infraSupabase(sinal), infraVercel(sinal), infraRender(sinal)]);
+  lancarSeCancelado(sinal); // sondas abortadas não viram relatório tardio
   return {
     ok: supabase.ok || vercel.ok || render.ok,
     supabase, vercel, render,

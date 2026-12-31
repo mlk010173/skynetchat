@@ -28,11 +28,32 @@ export function podeDecidir(perm) {
 }
 
 /**
+ * Rótulo imediato do botão clicado. Antes, clicar em "Negar" mostrava
+ * "Registrando…" no botão de AUTORIZAR (o rótulo não sabia a escolha).
+ * Agora a transição "decidindo" guarda `escolha` e cada botão sabe se
+ * foi ele: "Autorizando…" / "Negando…" com spinner no clicado, o outro
+ * só desabilitado.
+ */
+export function rotuloBotaoDecisao(perm, autorizar) {
+  if (estadoCartao(perm) === "decidindo" && perm.escolha === (autorizar ? "autorizar" : "negar")) {
+    return autorizar ? "Autorizando…" : "Negando…";
+  }
+  return autorizar ? "Autorizar e executar" : "Negar";
+}
+
+/** O spinner vai só no botão que a pessoa clicou. */
+export function decisaoEmCurso(perm, autorizar) {
+  return estadoCartao(perm) === "decidindo" && perm.escolha === (autorizar ? "autorizar" : "negar");
+}
+
+/**
  * Aplica uma transição ao cartão da mensagem dona do pedido.
  * Devolve a MESMA lista quando nada muda (evita re-render à toa).
  * transicao: "decidindo" | "autorizado" | "negado" | "erro" (+ mensagem)
+ * `escolha` ("autorizar" | "negar") acompanha o "decidindo" para o
+ * feedback imediato cair no botão certo.
  */
-export function aplicarTransicao(messages, pedidoId, transicao, erro = null) {
+export function aplicarTransicao(messages, pedidoId, transicao, erro = null, escolha = null) {
   if (!Array.isArray(messages) || !pedidoId) return messages;
   let mudou = false;
   const proxima = messages.map((m) => {
@@ -40,13 +61,13 @@ export function aplicarTransicao(messages, pedidoId, transicao, erro = null) {
     const atual = m.permissao;
     let permissao = atual;
     if (transicao === "decidindo") {
-      permissao = { ...atual, decidindo: true, erroDecisao: null };
+      permissao = { ...atual, decidindo: true, erroDecisao: null, escolha: escolha === "negar" ? "negar" : "autorizar" };
     } else if (transicao === "autorizado") {
-      permissao = { ...atual, decidindo: false, resolvido: true, negado: false, erroDecisao: null };
+      permissao = { ...atual, decidindo: false, resolvido: true, negado: false, erroDecisao: null, escolha: null };
     } else if (transicao === "negado") {
-      permissao = { ...atual, decidindo: false, resolvido: true, negado: true, erroDecisao: null };
+      permissao = { ...atual, decidindo: false, resolvido: true, negado: true, erroDecisao: null, escolha: null };
     } else if (transicao === "erro") {
-      permissao = { ...atual, decidindo: false, erroDecisao: String(erro || "Não consegui registrar a decisão.") };
+      permissao = { ...atual, decidindo: false, escolha: null, erroDecisao: String(erro || "Não consegui registrar a decisão.") };
     }
     if (permissao === atual) return m;
     mudou = true;

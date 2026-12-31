@@ -5,7 +5,9 @@
 // POST /permissoes?action=reset         -> volta tudo ao padrão
 import { contaDaSessao, contaPorAuthUserId, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
 import { decidir, matrizDoModo, modoDaConta, painel, PADROES } from "../_shared/permissoes.ts";
+import { escolhaPermitida } from "../_shared/politica.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -31,6 +33,9 @@ const POLITICAS = new Set(["livre", "leve", "critico", "bloqueado"]);
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
+
   // identidade: sessão do login por código (x-session) ou JWT do Supabase Auth
   const conta = await contaDaSessao(req);
   let dono = conta?.id ?? "";
@@ -51,15 +56,16 @@ Deno.serve(async (req) => {
     const dados = await painel(dono);
     // matriz honesta do modo atual (backend manda; a página só exibe)
     let tier = conta?.tier ?? "free";
-    let papel = conta?.role === "admin" ? "dev" : "user";
+    let role = conta?.role ?? "user";
     if (!conta) {
       const donoConta = await contaPorAuthUserId(dono).catch(() => null);
       if (donoConta) {
         tier = donoConta.role === "admin" ? "admin" : donoConta.tier;
-        if (donoConta.role === "admin") papel = "dev";
+        role = donoConta.role ?? "user";
       }
     }
-    const matriz = matrizDoModo(modoDaConta({ logado: true, papel, tier }));
+    const papel = ["admin", "dev", "owner", "dono"].includes(role) ? "dev" : "user";
+    const matriz = matrizDoModo(modoDaConta({ logado: true, papel, tier, role }));
     return json({ ok: true, conta: conta?.nickname ?? null, tier, papel, matriz, ...dados });
   }
 
@@ -72,11 +78,15 @@ Deno.serve(async (req) => {
     if (!ferramenta || !POLITICAS.has(politica)) {
       return json({ ok: false, error: "Informe 'ferramenta' e 'politica' (livre, leve, critico ou bloqueado)." }, 400);
     }
+    // piso: terminal/sandbox/deploy/mcp/devtool não descem de "critico"
+    // (nem infra de "leve") — desligar o cartão não é uma escolha da conta.
+    const escolha = escolhaPermitida(ferramenta, politica);
+    if (!escolha.ok) return json({ ok: false, error: escolha.erro, codigo: "politica_abaixo_do_piso" }, 400);
     const { error } = await db().from("acc_permissoes").upsert({
       dono,
       ferramenta,
       politica,
-      aprovado_em: politica === "leve" ? new Date().toISOString() : null,
+      aprovado_em: null, // escolher "leve" no painel não é a autorização do dia
       atualizado_em: new Date().toISOString(),
     }, { onConflict: "dono,ferramenta" });
     if (error) return json({ ok: false, error: "Não consegui salvar a política." }, 500);
@@ -86,7 +96,11 @@ Deno.serve(async (req) => {
   if (acao === "decidir") {
     const id = String(corpo.id ?? "").trim();
     if (!id) return json({ ok: false, error: "Faltou o id do pedido." }, 400);
-    const r = await decidir(dono, id, corpo.autorizar !== false);
+    // autorizar precisa ser booleano explícito: omitir não autoriza
+    if (typeof corpo.autorizar !== "boolean") {
+      return json({ ok: false, error: "Informe 'autorizar' (true ou false)." }, 400);
+    }
+    const r = await decidir(dono, id, corpo.autorizar);
     return json(r, r.ok ? 200 : 404);
   }
 

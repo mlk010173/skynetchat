@@ -12,7 +12,7 @@
       (SSR, testes em Node, navegador com armazenamento desativado).
    ========================================================================== */
 
-export const VERSAO = 1;
+export const VERSAO = 2;
 export const CHAVE = "skynet.consentimento.v1";
 export const CHAVE_USO_PERMISSOES = "skynet.permissoes.uso.v1";
 export const DIAS_VALIDADE = 180;
@@ -53,9 +53,9 @@ export const CATEGORIAS = [
     sempre: false,
     resumo: "Ajudam a entender erros e uso.",
     descricao:
-      "Servem para medir uso e diagnosticar falhas. O SKYNETchat não tem hoje um serviço de analytics contratado: se aparecer alguma chave nesta categoria, ela é listada no inventário abaixo com o nome real.",
+      "Servem para diagnosticar falhas e guardar histórico local de performance. Inclui o Sentry (erros, só com seu aceite) e o histórico de telemetria neste navegador.",
     finalidade: "Medição e diagnóstico",
-    exemplos: "métricas de uso, quando existirem",
+    exemplos: "Sentry de erros, histórico local de performance",
   },
   {
     id: "marketing",
@@ -103,12 +103,29 @@ const CONHECIDOS = {
     finalidade: "Lembrar o tema claro ou escuro escolhido.",
     validade: "até você trocar",
   },
+  "skynet-telemetria-v1": {
+    categoria: "analiticos",
+    party: "propria",
+    finalidade: "Histórico local agregado de performance (latência, vitals e FPS), sem conteúdo de conversa.",
+    validade: "7 dias",
+  },
   "skynet-modo": {
     categoria: "preferencias",
     party: "propria",
     finalidade: "Lembrar o modo de resposta selecionado.",
     validade: "até você trocar",
   },
+  "skynet-erros-locais": {
+    categoria: "analiticos",
+    party: "propria",
+    finalidade: "Registro local de erros desta sessão, para diagnóstico no painel dev.",
+    validade: "só nesta sessão",
+  },
+  "skynet-inteligencia": { categoria: "preferencias", party: "propria", finalidade: "Modo de inteligência escolhido (automático/leve/máximo).", validade: "até você trocar" },
+  "skynet-agente-selecionado-v1": { categoria: "preferencias", party: "propria", finalidade: "Agente especialista selecionado.", validade: "até você trocar" },
+  "skynet-artefatos": { categoria: "preferencias", party: "propria", finalidade: "Artefatos guardados neste navegador.", validade: "até você apagar" },
+  "skynet-conversa-ativa-v1": { categoria: "preferencias", party: "propria", finalidade: "Última conversa aberta, para retomar de onde parou.", validade: "até você trocar" },
+  "skynet-sidebar-compacta": { categoria: "preferencias", party: "propria", finalidade: "Menu lateral compacto ou expandido.", validade: "até você trocar" },
   "skynet-menu-fechados": {
     categoria: "preferencias",
     party: "propria",
@@ -119,6 +136,20 @@ const CONHECIDOS = {
 
 /** Regras por prefixo, para famílias de chaves que crescem. */
 const POR_PREFIXO = [
+  {
+    prefixo: "skynet.sites.v1",
+    categoria: "essenciais",
+    party: "propria",
+    finalidade: "Lista de sites conectados por conta e o estado das sessões isoladas.",
+    validade: "até você remover",
+  },
+  {
+    prefixo: "skynet-cache:",
+    categoria: "preferencias",
+    party: "propria",
+    finalidade: "Cache local de respostas, para abrir mais rápido.",
+    validade: "curta (cache)",
+  },
   {
     prefixo: "skynet.agente.",
     categoria: "preferencias",
@@ -362,10 +393,13 @@ export function salvarConsentimento(categorias, acao = "salvar") {
   const novas = normalizarCategorias(categorias);
   const agora = new Date();
 
-  // revogação por categoria: apaga antes de gravar a nova decisão
+  // Enforcement de verdade: TODA categoria desligada tem as chaves apagadas
+  // na hora, inclusive chaves gravadas antes de qualquer decisão (legado) ou
+  // que nunca estiveram ligadas nesta decisão. "Só essenciais" limpa tudo o
+  // que não é essencial, não só o que acabou de ser desligado.
   for (const id of IDS_CATEGORIAS) {
     if (id === "essenciais") continue;
-    if (anterior.categorias[id] && !novas[id]) apagarCategoria(id);
+    if (!novas[id]) apagarCategoria(id);
   }
 
   const registroInterno = {
@@ -620,6 +654,57 @@ export function apagarItem(nome, onde) {
   } catch {
     return false;
   }
+}
+
+
+/* ------------------------------------------------- gravação com enforcement */
+
+/** Categoria de uma chave de armazenamento/cookie, pela mesma classificação do inventário. */
+export function categoriaDaChave(nome) {
+  return classificar(String(nome || ""), "localStorage").categoria;
+}
+
+/**
+ * ÚNICO caminho permitido para gravar em localStorage/sessionStorage fora
+ * deste módulo: classifica a chave e só grava se a categoria estiver
+ * liberada (essenciais sempre; o resto exige aceite válido). Devolve
+ * true se gravou, false se o consentimento barrou ou o storage falhou.
+ * `storage` opcional permite injetar um armazenamento em testes.
+ */
+export function gravarArmazenamento(tipo, nome, valor, storage) {
+  if (!nome) return false;
+  if (!permitido(categoriaDaChave(nome))) return false;
+  const st = storage || armazem(tipo);
+  if (!st) return false;
+  try {
+    st.setItem(nome, String(valor));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function gravarLocal(nome, valor, storage) {
+  return gravarArmazenamento("local", nome, valor, storage);
+}
+
+export function gravarSessao(nome, valor, storage) {
+  return gravarArmazenamento("session", nome, valor, storage);
+}
+
+/**
+ * Aplica a decisão atual ao que já existe no navegador: apaga as chaves de
+ * toda categoria não liberada (sem decisão, expirada ou desligada).
+ * Chamado na abertura do app, antes de qualquer serviço não essencial.
+ * @returns {string[]} nomes removidos
+ */
+export function aplicarEnforcement() {
+  const removidos = [];
+  for (const id of IDS_CATEGORIAS) {
+    if (id === "essenciais" || permitido(id)) continue;
+    removidos.push(...apagarCategoria(id));
+  }
+  return removidos;
 }
 
 /* -------------------------------------------------------------- exportação */

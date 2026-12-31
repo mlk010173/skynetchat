@@ -1,71 +1,73 @@
-// Sentry — monitoramento de erros do SKYNETchat (frontend).
-// O DSN é público por design (chave de cliente do Sentry). Sem VITE_SENTRY_DSN
-// no build nada é iniciado nem enviado: o app segue exatamente como antes.
-// O SDK entra por import dinâmico: fora do caminho inicial da
-// abertura, ele baixa em paralelo depois que o app já montou. Erros
-// capturados enquanto o SDK ainda baixa ficam na fila e são enviados
-// assim que ele inicia — nada se perde na janela de carregamento.
+// Sentry — monitoramento de erros, SOMENTE com consentimento "analiticos".
+// Sem aceite: SDK não baixa, fila não acumula e nada sai do navegador.
+// Revogar para a captura e fecha o cliente. URLs vão sem query/fragmento,
+// breadcrumbs de console são descartados e contexto extra é allowlist.
+import { aoMudarConsentimento, permitido } from "./consentimento.js";
 
-/** DSN do build (frontend/.env.production) ou string vazia. */
 export const SENTRY_DSN = import.meta.env?.VITE_SENTRY_DSN ?? "";
 
-/** DSN só vale no formato https://<chave>@<host>/<id>. */
 export function dsnValido(dsn) {
   return typeof dsn === "string" && /^https:\/\/[0-9a-f]{32}@[^/\s]+\/\d+$/.test(dsn.trim());
 }
 
-let iniciado = false;
-let iniciando = false;
-let sdk = null;
+const CHAVES_CONTEXTO = new Set(["origem", "rota", "acao", "statusHttp", "codigo"]);
+export function limparUrl(valor) {
+  if (typeof valor !== "string") return valor;
+  try { const u = new URL(valor); u.search = ""; u.hash = ""; return u.toString(); }
+  catch { return valor.split(/[?#]/)[0].slice(0, 300); }
+}
+export function limparEvento(evento) {
+  if (!evento || typeof evento !== "object") return evento;
+  const e = { ...evento };
+  if (e.request) e.request = { ...e.request, url: limparUrl(e.request.url), headers: undefined, cookies: undefined, data: undefined, query_string: undefined };
+  if (Array.isArray(e.breadcrumbs)) e.breadcrumbs = e.breadcrumbs.filter((b) => b?.category !== "console").map((b) => ({ ...b, message: undefined, data: b?.data?.url ? { url: limparUrl(b.data.url) } : undefined }));
+  if (e.extra) e.extra = Object.fromEntries(Object.entries(e.extra).filter(([k]) => CHAVES_CONTEXTO.has(k)));
+  delete e.user;
+  return e;
+}
+const contextoSeguro = (ctx = {}) => Object.fromEntries(Object.entries(ctx ?? {}).filter(([k]) => CHAVES_CONTEXTO.has(k)));
+
+let iniciado = false, iniciando = false, sdk = null, assinado = false;
 const fila = [];
 
-/**
- * Inicia o Sentry uma única vez, baixando o SDK em segundo plano.
- * Sem DSN válido devolve false e não faz nada (nem baixa o SDK).
- * Com DSN válido devolve true: a iniciação foi aceita e está em curso;
- * `sentryIniciado()` só vira true quando o SDK termina de carregar.
- */
 export function iniciarSentry(opcoes = {}) {
   const dsn = opcoes.dsn ?? SENTRY_DSN;
-  if (iniciado || iniciando) return false;
-  if (!dsnValido(dsn)) return false;
-  iniciando = true;
-  import("./sentry-sdk.js")
-    .then((Sentry) => {
-      Sentry.init({
-        dsn: dsn.trim(),
-        environment: opcoes.environment ?? import.meta.env?.MODE ?? "production",
-        tracesSampleRate: 0.1,
-        sendDefaultPii: false,
-      });
-      sdk = Sentry;
-      iniciado = true;
-      iniciando = false;
-      for (const [erro, contexto] of fila.splice(0)) {
-        Sentry.captureException(erro, { extra: contexto });
-      }
-    })
-    .catch(() => {
-      // Sem rede/chunk: o app segue sem Sentry, como sem DSN.
-      iniciando = false;
-      fila.length = 0;
+  if (!assinado && typeof window !== "undefined") {
+    assinado = true;
+    aoMudarConsentimento(() => {
+      if (permitido("analiticos")) iniciarSentry(opcoes);
+      else pararSentry();
     });
+  }
+  if (opcoes.exigirConsentimento !== false && !permitido("analiticos")) return false;
+  if (iniciado || iniciando || !dsnValido(dsn)) return false;
+  iniciando = true;
+  import("./sentry-sdk.js").then((Sentry) => {
+    if (opcoes.exigirConsentimento !== false && !permitido("analiticos")) { iniciando = false; fila.length = 0; return; }
+    Sentry.init({
+      dsn: dsn.trim(),
+      environment: opcoes.environment ?? import.meta.env?.MODE ?? "production",
+      tracesSampleRate: 0,
+      sendDefaultPii: false,
+      beforeSend: (e)=>(permitido("analiticos")?limparEvento(e):null),
+      beforeBreadcrumb: (b) => b?.category === "console" ? null : { ...b, message: undefined, data: b?.data?.url ? { url: limparUrl(b.data.url) } : undefined },
+    });
+    sdk = Sentry; iniciado = true; iniciando = false;
+    for (const [erro, contexto] of fila.splice(0)) Sentry.captureException(erro, { extra: contextoSeguro(contexto) });
+  }).catch(() => { iniciando = false; fila.length = 0; });
   return true;
 }
 
-/** Captura um erro já tratado (ex.: falha de chamada de API). */
-export function capturarErro(erro, contexto = {}) {
-  if (sdk) {
-    sdk.captureException(erro, { extra: contexto });
-    return true;
-  }
-  if (iniciando) {
-    fila.push([erro, contexto]);
-    return true;
-  }
-  return false;
+export function pararSentry() {
+  fila.length = 0;
+  const atual = sdk; sdk = null; iniciado = false; iniciando = false;
+  try { atual?.close?.(0); } catch { /* já fechado */ }
 }
 
-export function sentryIniciado() {
-  return iniciado;
+export function capturarErro(erro, contexto = {}) {
+  if (!permitido("analiticos")) return false;
+  if (sdk) { sdk.captureException(erro, { extra: contextoSeguro(contexto) }); return true; }
+  if (iniciando) { fila.push([erro, contextoSeguro(contexto)]); return true; }
+  return false;
 }
+export function sentryIniciado() { return iniciado; }

@@ -21,6 +21,7 @@ import {
   baixarArquivo,
 } from "./habilidades.js";
 import { lerConfig } from "./agente-config.js";
+import { lancarSeCancelado } from "./conexao.js";
 import "./artefatos.css";
 
 const limpar = (t) => String(t == null ? "" : t).replace(/\s+/g, " ").trim();
@@ -911,12 +912,15 @@ const tema = (t, extras = []) => {
  * Retorna { tipo, titulo, subtitulo, itens, dados, rodape } ou null.
  */
 export async function montarArtefato(pedido, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const bruto = String(pedido || "");
   const p = norm(bruto);
   const imagens = (opcoes.imagens || []).filter(Boolean);
   const aoPasso = opcoes.aoPasso || (() => {});
   const etapas = [];
   const passo = (e) => {
+    if (sinal?.aborted) return; // nenhum passo após cancelar
     const anterior = etapas.findIndex((x) => x.titulo === e.titulo);
     const item = { titulo: e.titulo, detalhe: e.detalhe || "" };
     if (anterior >= 0) etapas[anterior] = item;
@@ -936,7 +940,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (/clima|temperatura|previsao|chuva|frio|calor/.test(p)) {
     const m = bruto.match(/\b(?:em|no|na|de|para)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’ ]{2,28})/i);
     const cidade = (m ? m[1] : "São Paulo").replace(/\b(agora|hoje|amanha|nessa semana|por favor)\b.*$/i, "").trim() || "São Paulo";
-    const dados = await clima(cidade);
+    const dados = await clima(cidade, { signal: sinal });
     return [{ tipo: "clima", titulo: `Clima · ${cidade}`, subtitulo: dados ? dados.local : "buscando…", dados, rodape: "Open-Meteo · ao vivo" }];
   }
 
@@ -944,7 +948,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (/github|repositorio|repositórios|open source|opensource/.test(p)) {
     const q = tema(bruto, ["github", "repositorio", "repositorios", "repositórios", "open", "source", "opensource", "melhores", "sobre"]);
     passo({ etapa: "coleta", titulo: "Buscando repositórios", detalhe: q || bruto });
-    const itens = await github(q || bruto, 6);
+    const itens = await github(q || bruto, 6, { signal: sinal });
     passo({ etapa: "fim", titulo: "Repositórios encontrados", detalhe: `${itens.length} projetos` });
     return [{ tipo: "repos", titulo: `GitHub · ${q || bruto}`, subtitulo: "ordenado por estrelas", itens, rodape: "api.github.com" }];
   }
@@ -952,21 +956,21 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (/arxiv|paper|papers|artigo cient|estudo|estudos|academi|pesquisa cientifica|publicac/.test(p)) {
     const q = tema(bruto, ["arxiv", "paper", "papers", "artigo", "artigos", "cientifico", "estudo", "estudos", "academico", "sobre"]);
     passo({ etapa: "coleta", titulo: "Buscando estudos", detalhe: q || bruto });
-    const itens = await papers(q || bruto, 5);
+    const itens = await papers(q || bruto, 5, { signal: sinal });
     passo({ etapa: "fim", titulo: "Estudos reunidos", detalhe: `${itens.length} publicações` });
     return [{ tipo: "papers", titulo: `Estudos · ${q || bruto}`, subtitulo: "mais recentes primeiro", itens, rodape: "OpenAlex" }];
   }
 
   if (/bitcoin|cripto|ethereum|solana|dogecoin|bnb|ripple|criptomoeda/.test(p)) {
     passo({ etapa: "coleta", titulo: "Consultando cotações", detalhe: "CoinGecko" });
-    const itens = await cripto(bruto);
+    const itens = await cripto(bruto, { signal: sinal });
     passo({ etapa: "fim", titulo: "Cotações atualizadas", detalhe: `${itens.length} ativos` });
     if (itens.length) return [{ tipo: "numeros", titulo: "Cripto agora", subtitulo: "dólar, real e variação 24h", itens, rodape: "CoinGecko · ao vivo" }];
   }
 
   if (/dolar|dólar|euro|cambio|câmbio|moeda|libra|iene/.test(p)) {
     passo({ etapa: "coleta", titulo: "Consultando câmbio", detalhe: "open.er-api.com" });
-    const d = await cambio(bruto);
+    const d = await cambio(bruto, { signal: sinal });
     passo({ etapa: "fim", titulo: "Câmbio atualizado", detalhe: d ? `${d.itens.length} moedas` : "sem dados" });
     if (d && d.itens.length) return [{ tipo: "numeros", formato: "cambio", titulo: "Câmbio agora", subtitulo: "base USD · " + d.quando, itens: d.itens, rodape: "open.er-api.com" }];
   }
@@ -976,7 +980,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
     const m = limpo.match(/\b(?:pacote|biblioteca|modulo|módulo)\s+([\w@/.-]{2,40})/i) || limpo.match(/\b([\w@/.-]{2,40})\b/);
     const nome = ((m ? m[1] : "") || "react").replace(/^(pacote|biblioteca|do|da|de|o|a)$/i, "").trim() || "react";
     passo({ etapa: "coleta", titulo: "Consultando o npm", detalhe: nome });
-    const d = await pacote(nome);
+    const d = await pacote(nome, { signal: sinal });
     passo({ etapa: "fim", titulo: "Pacote encontrado", detalhe: d ? `${d.nome} v${d.versao}` : "não encontrado" });
     if (d) return [{ tipo: "pacote", titulo: `npm · ${d.nome}`, subtitulo: "registro oficial", pacote: d }];
   }
@@ -984,7 +988,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (/hacker news|ycombinator|\bhn\b/.test(p)) {
     const q = tema(bruto, ["hacker", "news", "ycombinator", "hn", "sobre"]);
     passo({ etapa: "coleta", titulo: "Lendo o Hacker News", detalhe: q || bruto });
-    const itens = await hackernews(q || bruto, 6);
+    const itens = await hackernews(q || bruto, 6, { signal: sinal });
     passo({ etapa: "fim", titulo: "Discussões reunidas", detalhe: `${itens.length} tópicos` });
     return [{ tipo: "topicos", titulo: `Hacker News · ${q || bruto}`, subtitulo: "por relevância", itens, rodape: "hn.algolia.com" }];
   }
@@ -992,7 +996,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (/stack ?overflow|erro ao|como resolver|como corrigir/.test(p)) {
     const q = tema(bruto, ["stack", "overflow", "erro", "resolver", "corrigir", "como"]);
     passo({ etapa: "coleta", titulo: "Procurando no Stack Overflow", detalhe: q || bruto });
-    const itens = await stackoverflow(q || bruto, 5);
+    const itens = await stackoverflow(q || bruto, 5, { signal: sinal });
     passo({ etapa: "fim", titulo: "Respostas encontradas", detalhe: `${itens.length} perguntas` });
     if (itens.length) return [{ tipo: "topicos", titulo: `Stack Overflow · ${q || bruto}`, subtitulo: "perguntas com voto", itens, rodape: "api.stackexchange.com" }];
   }
@@ -1008,7 +1012,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
   if (querNoticia && !querVideos && !querSocial) {
     const q = tema(bruto, ["noticia", "noticias", "manchete", "manchetes", "jornal", "ultimas"]);
     passo({ etapa: "coleta", titulo: "Buscando notícias", detalhe: q || bruto });
-    const itens = await noticias(q || bruto).catch(() => []);
+    const itens = await noticias(q || bruto, { signal: sinal }).catch((e) => { lancarSeCancelado(sinal); return []; });
     if (itens.length) {
       passo({ etapa: "fim", titulo: "Notícias reunidas", detalhe: `${itens.length} publicações` });
       return [
@@ -1027,7 +1031,8 @@ export async function montarArtefato(pedido, opcoes = {}) {
     aoPasso: (e) => passo(e),
     querVideos,
     querSocial,
-  }).catch(() => null);
+    signal: sinal,
+  }).catch((e) => { lancarSeCancelado(sinal); return null; });
 
   if (!dossie) return null;
   const specs = [];
@@ -1062,6 +1067,7 @@ export async function montarArtefato(pedido, opcoes = {}) {
       rodape: `pesquisa em ${dossie.plano.ramos.length} frentes · ${new Date(dossie.quando).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`,
     });
   }
+  lancarSeCancelado(sinal); // artefato tardio após cancelar não é entregue
   return specs.length ? specs : null;
 }
 
