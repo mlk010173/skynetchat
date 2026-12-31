@@ -186,19 +186,31 @@ Deno.serve(async (req: Request) => {
         detalhe: "aguarda secret AGENT_TOKEN",
       };
 
-  // 5. E-mail (GMAIL_ACCESS_TOKEN Deno.env)
-  const emailStatus: IntegracaoStatus = GMAIL_ACCESS_TOKEN.trim()
+  // 5. E-mail (Gmail do dono): refresh automático só com o trio
+  // GMAIL_REFRESH_TOKEN/CLIENT_ID/CLIENT_SECRET; só o access token
+  // fixo expira em ~1h — o detalhe diz isso em vez de fingir "online"
+  // permanente. Só presença/nomes, nunca valores.
+  const temRefreshGmail = ["GMAIL_REFRESH_TOKEN", "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET"]
+    .every((n) => (Deno.env.get(n) || "").trim());
+  const emailStatus: IntegracaoStatus = temRefreshGmail
     ? {
         id: "email",
         nome: "E-mail (Gmail API)",
         estado: "online",
-        detalhe: "Token GMAIL_ACCESS_TOKEN configurado",
+        detalhe: "Refresh automatico configurado (trio GMAIL_* presente)",
+      }
+    : GMAIL_ACCESS_TOKEN.trim()
+    ? {
+        id: "email",
+        nome: "E-mail (Gmail API)",
+        estado: "online",
+        detalhe: "So GMAIL_ACCESS_TOKEN (expira ~1h, sem refresh; docs/GMAIL-REFRESH.md)",
       }
     : {
         id: "email",
         nome: "E-mail (Gmail API)",
         estado: "pendente_configuracao",
-        detalhe: "aguarda token GMAIL_ACCESS_TOKEN",
+        detalhe: "aguarda secrets GMAIL_* (docs/GMAIL-REFRESH.md)",
       };
 
   const integracoes: IntegracaoStatus[] = [

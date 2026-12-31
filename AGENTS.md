@@ -137,7 +137,7 @@ Regras do contrato:
 
 ## 5. Variáveis de ambiente (nomes — valores nunca no repo)
 - Frontend (build Vite, públicas): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_AGENT_URL` (opcional), `VITE_BASE`. Valores de produção em `frontend/.env.production`; modelo em `.env.example`.
-- Supabase (edge functions, secrets do painel): `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY` (chave do provedor/NVIDIA), `OPENAI_BASE_URL`, `SKYNET_MODELS` e demais `SKYNET_*`, `AUTH_CODE_PEPPER`, `CODE_ENC_KEY`, `AGENT_TOKEN`, `AGENT_URL`, `TICK_TOKEN`, `ADMIN_EMAILS`, `SKYNET_OPS_KEY`, `TURNSTILE_SECRET`, `RESEND_API_KEY`/`RESEND_FROM`, `MAIL_FROM`/`MAIL_SUPPORT`, `GMAIL_ACCESS_TOKEN`, `HF_TOKEN`, `FIREBASE_SERVICE_ACCOUNT`, `SITE_URL`.
+- Supabase (edge functions, secrets do painel): `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY` (chave do provedor/NVIDIA), `OPENAI_BASE_URL`, `SKYNET_MODELS` e demais `SKYNET_*`, `AUTH_CODE_PEPPER`, `CODE_ENC_KEY`, `AGENT_TOKEN`, `AGENT_URL`, `TICK_TOKEN`, `ADMIN_EMAILS`, `SKYNET_OPS_KEY`, `TURNSTILE_SECRET`, `RESEND_API_KEY`/`RESEND_FROM`, `MAIL_FROM`/`MAIL_SUPPORT`, `GMAIL_ACCESS_TOKEN`/`GMAIL_REFRESH_TOKEN`/`GMAIL_CLIENT_ID`/`GMAIL_CLIENT_SECRET` (refresh: docs/GMAIL-REFRESH.md), `HF_TOKEN`, `FIREBASE_SERVICE_ACCOUNT`, `SITE_URL`.
 - Render (agente): `PORT`, `AGENT_TOKEN`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`.
 
 ## 6. Deploy (push na `main` publica)
