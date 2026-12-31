@@ -61,6 +61,9 @@ const tFim = (meta: unknown) => enc.encode(`d:${JSON.stringify({ finishReason: "
 import { resolverMidia } from "../_shared/midia.ts";
 import { capturarTela } from "../_shared/print.ts";
 import { buscarClima } from "../_shared/clima.ts";
+import {
+  pedidoConversao, quadroConversor, quadroRelogio, textoConversor, textoRelogio,
+} from "../_shared/widget-chat.ts";
 
 const ROTULOS: Record<string, string> = {
   web_pesquisar: "Pesquisar na web",
@@ -377,13 +380,14 @@ function detectTools(text: string): DetectedTool[] {
     tools.push({ name: "web_pesquisar", payload: { consulta } });
   }
 
-  // 3. 'cotação/dólar/euro/BTC' -> moeda
-  if (/\b(cotação|cotacao|dólar|dolar|euro|btc|bitcoin)\b/i.test(text)) {
-    let de = "USD";
-    let para = "BRL";
-    if (/\beuro\b/i.test(text)) de = "EUR";
-    else if (/\b(btc|bitcoin)\b/i.test(text)) de = "BTC";
-    tools.push({ name: "moeda", payload: { de, para } });
+  // 3. 'cotação/dólar/euro/BTC' e conversão com valor -> moeda (widget conversor)
+  // "converter 100 dólares para reais" / "quanto é 50 euros em reais" /
+  // "100 USD em BRL": o parse puro devolve de/para/valor reais do pedido.
+  if (/\b(cotação|cotacao|dólar|dolar|euro|btc|bitcoin|converter|conversão|conversao)\b/i.test(text)
+    || /\bquanto\s+(é|e|vale|dá|da|custa)\b/i.test(text)) {
+    const pedido = pedidoConversao(text);
+    if (pedido) tools.push({ name: "moeda", payload: { ...pedido } });
+    else if (/\b(cotação|cotacao)\b/i.test(text)) tools.push({ name: "moeda", payload: { de: "USD", para: "BRL", valor: 1 } });
   }
 
   // 3f. widget: "cria um widget/painel de X"
@@ -2329,6 +2333,14 @@ Deno.serve(async (req) => {
                   return `Clima em **${r.cidade ?? "sua cidade"}** agora: ${partes.join(", ")}.${faixa} O gráfico interativo está na conversa.`;
                 })(),
               };
+            }
+            if (tool.name === "moeda" && toolResult?.ok) {
+              const quadro = quadroConversor(toolResult, tool.payload as Record<string, unknown>);
+              if (quadro) entregaDireta = { quadro, texto: textoConversor(quadro) };
+            }
+            if (tool.name === "hora" && toolResult?.ok) {
+              const quadro = quadroRelogio(toolResult);
+              if (quadro) entregaDireta = { quadro, texto: textoRelogio(quadro) };
             }
             if (tool.name === "devtool" && toolResult?.ok) {
               const r = toolResult as Record<string, any>;

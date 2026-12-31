@@ -274,6 +274,8 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
               handlers.onPermissao({ id: it.id, ferramenta: it.ferramenta, rotulo: it.rotulo, politica: it.politica, resumo: it.resumo });
             } else if (it.tipo === "clima" && handlers.onClima) {
               handlers.onClima(it.dados ?? it);
+            } else if ((it.tipo === "conversor" || it.tipo === "relogio") && handlers.onWidgetChat) {
+              handlers.onWidgetChat({ tipo: it.tipo, dados: it.dados ?? it });
             } else if (it.tipo === "devtool" && handlers.onDevtool) {
               handlers.onDevtool(it.dados ?? it);
             } else if (it.tipo === "lembrete" && handlers.onLembrete) {

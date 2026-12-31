@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   lerModoInteligencia,
+  modoDeLegado,
   modeloLeve,
   normalizarCatalogo,
   normalizarModo,
@@ -132,5 +133,32 @@ describe("resumoFallback (fallback exibido, sem inventar)", () => {
   });
   it("pedido específico trocado pelo roteador é fallback mesmo sem lista", () => {
     expect(resumoFallback({ modeloPedido: "a/b", modeloUsado: "x/y", tentativas: [] })?.usado).toBe("x/y");
+  });
+});
+
+describe("migração do seletor legado 4.0/4.5", () => {
+  const storageDe = (inicial) => {
+    const memoria = new Map(Object.entries(inicial));
+    return { memoria, getItem: (k) => memoria.get(k) ?? null, setItem: (k, v) => memoria.set(k, v) };
+  };
+
+  it("4.0 vira Leve e 4.5/4.5pro viram Máximo, gravando na chave nova", () => {
+    expect(modoDeLegado("4.0")).toBe("leve");
+    expect(modoDeLegado("4.5")).toBe("maximo");
+    expect(modoDeLegado("4.5pro")).toBe("maximo");
+    expect(modoDeLegado("turbo")).toBeNull();
+    const st = storageDe({ "skynet-modo": "4.0" });
+    expect(lerModoInteligencia(st)).toBe("leve");
+    expect(st.memoria.get("skynet-inteligencia")).toBe("leve");
+    expect(st.memoria.get("skynet-modo")).toBe("4.0"); // legado intacto p/ rollback
+    expect(lerModoInteligencia(storageDe({ "skynet-modo": "4.5pro" }))).toBe("maximo");
+  });
+
+  it("preferência nova já salva vence o legado; sem nada, Automático", () => {
+    expect(lerModoInteligencia(storageDe({ "skynet-inteligencia": "automatico", "skynet-modo": "4.5" })))
+      .toBe("automatico");
+    expect(lerModoInteligencia(storageDe({ "skynet-inteligencia": "especifico", "skynet-modo": "4.0" })))
+      .toBe("especifico");
+    expect(lerModoInteligencia(storageDe({}))).toBe("automatico");
   });
 });

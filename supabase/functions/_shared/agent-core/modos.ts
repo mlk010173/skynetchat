@@ -50,6 +50,11 @@ const ALIASES: Record<string, ModoInteligencia> = {
   best: "maximo",
   pro: "maximo",
   profundo: "maximo",
+  // legado 4.0/4.5 (seletor antigo da UI): quem ainda mandar o valor velho
+  // cai no modo equivalente — 4.0 era chat rápido, 4.5 era o modelo forte.
+  "4.0": "leve",
+  "4.5": "maximo",
+  "4.5pro": "maximo",
 };
 
 /** Normaliza a preferência vinda do cliente; desconhecido/ausente = automatico. */
