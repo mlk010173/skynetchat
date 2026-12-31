@@ -137,7 +137,9 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
   // sem percentual mensurável a barra é indeterminada em qualquer
   // desfecho: sem a classe, a barra sem width ocupava 100% do trilho
   // e erro/cancelado pareciam "100% concluído" em vermelho/cinza
-  const classe = (prog.percentual === 100 || prog.concluido
+  const classe = (prog.concluido && prog.terminouComErro
+    ? " aa-erro" // terminou com erro sem recuperação: não é sucesso verde/100%
+    : prog.percentual === 100 || prog.concluido
     ? " aa-concluido"
     : prog.cancelado
       ? " aa-cancelado"
@@ -300,18 +302,18 @@ export function Toasts({ toasts = [], aoFechar = null }) {
 // memo: durante o streaming a mensagem muda a cada delta, mas o estado
 // de atividade só muda em evento de atividade — sem isto o feed inteiro
 // era recalculado por delta em todas as mensagens da conversa.
-export const AgentActivityManager = memo(function AgentActivityManager({ estado = null, compacto = false, abertoInicial = false }) {
+export const AgentActivityManager = memo(function AgentActivityManager({ estado = null, compacto = false, abertoInicial = false, trabalhoExternoRodando = false }) {
   // Derivações memoizadas por estado: com replay paginado (milhares de
   // eventos) recalcular feed/status/progresso a cada render da mensagem
   // pesaria; itens já derivados vão prontos para o feed.
   const derivado = useMemo(() => {
     if (!estado?.eventos?.length) return null;
     return {
-      atual: statusAtual(estado),
-      progresso: progressoAtividade(estado),
-      itens: itensFeed(estado),
+      atual: statusAtual(estado, { trabalhoExternoRodando }),
+      progresso: progressoAtividade(estado, { trabalhoExternoRodando }),
+      itens: itensFeed(estado, { trabalhoExternoRodando }),
     };
-  }, [estado]);
+  }, [estado, trabalhoExternoRodando]);
   if (!derivado) return null;
   return (
     <div className={`aa-manager${compacto ? " aa-compacto" : ""}`}>

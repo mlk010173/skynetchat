@@ -211,8 +211,43 @@ test("avaliarTextoFinal: vazio, só-raciocínio, truncado e respostas boas", () 
   }).ok);
 });
 
+test("avaliarTextoFinal: eco da chamada em JSON não é resposta (produção 2026-12-31)", () => {
+  // as duas variantes persistidas como resposta no reteste logado
+  for (const eco of [
+    '{\n  "name": "calcular",\n  "arguments: {\n    "expressao": "10/0"\n  }\n}',
+    '{"name":"calcular","arguments":{"expressao":"10/0"}}',
+    '{\n  "expressao": "10/0"\n}',
+    '```json\n{"tool":"calcular","args":{"expressao":"10/0"}}\n```',
+    // pesquisa reproduzida 2026-12-31
+    '{"acao": "buscar", "consulta": "último jogo do Flamengo resultado placar 2026"}',
+    '{"consulta": "notícias de hoje"}',
+  ]) {
+    const a = router.avaliarTextoFinal({ texto: eco, finishReason: "stop" });
+    assert.equal(a.ok, false, eco);
+    assert.equal(a.motivo, "json-ferramenta", eco);
+  }
+  // JSON legítimo e texto que cita JSON seguem válidos
+  assert.ok(router.avaliarTextoFinal({ texto: '{"cidade":"Vitória","temp":30}', finishReason: "stop" }).ok);
+  assert.ok(router.avaliarTextoFinal({ texto: 'O resultado é {"expressao":"10/0"} não definido.', finishReason: "stop" }).ok);
+  assert.ok(router.avaliarTextoFinal({ texto: "Divisão por zero não é definida.", finishReason: "stop" }).ok);
+});
+
 const cand = (id: string) => ({ id });
 const rapido = { timeoutPorCandidatoMs: 40, orcamentoTotalMs: 500 };
+
+test("fallback de texto: eco em JSON cai para o saudável e nunca vira parcial", async () => {
+  const eco = async () => ({ texto: '{"name":"calcular","arguments":{"expressao":"10/0"}}', finishReason: "stop" });
+  const r = await router.executarFallbackTexto(
+    [cand("acme/bolt-1"), cand("acme/ultra-550b")],
+    async (c: any) => (c.id.includes("bolt") ? eco() : { texto: "Divisão por zero não é definida.", finishReason: "stop" }),
+    rapido,
+  );
+  assert.equal(r.motivoFinal, "ok");
+  assert.equal(r.texto, "Divisão por zero não é definida.");
+  const soEco = await router.executarFallbackTexto([cand("acme/bolt-1")], eco, rapido);
+  assert.equal(soEco.texto, null);
+  assert.equal(soEco.motivoFinal, "sem-texto");
+});
 
 test("fallback de texto: só-raciocínio, vazio e truncado caem para o saudável", async () => {
   const saudavel = async () => ({ texto: "Resposta final completa.", finishReason: "stop" });
