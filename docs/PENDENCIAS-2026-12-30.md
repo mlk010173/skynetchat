@@ -24,16 +24,19 @@ nem em chat).
 - Não dá para confirmar daqui qual das duas é a intenção; por isso nada
   foi mexido em código.
 
-## 2. Gmail sem refresh — BLOQUEADO por secret novo (OAuth do dono)
+## 2. Gmail sem refresh — código pronto (branch fix/gmail-refresh), BLOQUEADO por secret novo (OAuth do dono)
 
 - `supabase/functions/email` usa só `GMAIL_ACCESS_TOKEN`, que expira em
   ~1h. Sem refresh, o e-mail do dono volta a `token_expirado` sozinho.
 - Refresh de verdade exige secrets novos que só o dono pode gerar no
   Google Cloud: `GMAIL_REFRESH_TOKEN` + `GMAIL_CLIENT_ID` +
   `GMAIL_CLIENT_SECRET` (fluxo OAuth com consentimento da conta dona,
-  escopo Gmail). Como a frente não cria secret novo, **não foi
-  implementado código morto esperando esses nomes** — fica o bloqueio
-  registrado.
+  escopo Gmail). **Atualização 2026-12-31 (frente 4):** o código de
+  refresh foi implementado e testado com mock rotulado
+  (`_shared/gmail.ts`, `tests/gmail-refresh.test.mts`), pronto para a
+  credencial, com erro honesto enquanto ela não existe. Passo exato
+  do dono: `docs/GMAIL-REFRESH.md`. O bloqueio que resta é só gerar
+  os três secrets.
 - Quando o dono gerar os três secrets no painel do Supabase, a
   implementação é pequena: em `email/index.ts`, trocar o token fixo por
   uma função que, em 401 (ou antes, com cache do expiry), faz POST em

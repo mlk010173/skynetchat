@@ -1,17 +1,17 @@
-// email — Gmail do DONO (secret GMAIL_ACCESS_TOKEN). Não é a caixa de cada
+// email — Gmail do DONO (secrets GMAIL_*; refresh em _shared/gmail.ts,
+// passo do dono em docs/GMAIL-REFRESH.md). Não é a caixa de cada
 // usuário: só quem está na allowlist pode listar/ler/rascunhar/enviar.
 // Allowlist: e-mail verificado em ADMIN_EMAILS, conta role/tier admin ou
 // chamada interna com service role (ver _shared/identidade.ts). Sem
 // ADMIN_EMAILS no painel e sem conta admin, ninguém passa (fail-closed).
 // Aceita sessão x-session (login por código) além do JWT do Supabase.
 import { corsAutenticado, ehAdmin, resolverIdentidade } from "../_shared/identidade.ts";
+import { clienteGmailPadrao, configGmail, faltandoRefresh } from "../_shared/gmail.ts";
 
 const CORS_HEADERS = {
   ...corsAutenticado("GET, POST, OPTIONS"),
   "Content-Type": "application/json",
 };
-
-const TIMEOUT_GMAIL_MS = 15_000;
 
 const jsonRes = (status: number, data: any) =>
   new Response(JSON.stringify(data), {
@@ -93,13 +93,16 @@ Deno.serve(async (req: Request) => {
     return jsonRes(403, { ok: false, error: "sem permissao para o e-mail do dono" });
   }
 
-  // 2. Verify Gmail Access Token Secret
-  const gmailAccessToken = Deno.env.get("GMAIL_ACCESS_TOKEN") || "";
-  if (!gmailAccessToken) {
+  // 2. Gmail configurado? Vale access token fixo (legado, expira ~1h)
+  // OU o trio de refresh (renova sozinho). Sem nenhum: erro honesto
+  // com os nomes que faltam, sem fingir leitura/envio.
+  const cfgGmail = configGmail();
+  if (!cfgGmail.accessToken && faltandoRefresh(cfgGmail).length > 0) {
     return jsonRes(200, {
       ok: false,
       estado: "pendente_configuracao",
-      error: "Secret GMAIL_ACCESS_TOKEN nao configurado",
+      error: "Gmail nao configurado (ver docs/GMAIL-REFRESH.md)",
+      faltando: faltandoRefresh(cfgGmail),
     });
   }
 
@@ -131,46 +134,32 @@ Deno.serve(async (req: Request) => {
   const idBruto = String(body.id || idParam || "");
   const id = /^[A-Za-z0-9_-]{1,128}$/.test(idBruto) ? idBruto : "";
 
-  // Helper for Gmail API fetch with 401 handling
-  const fetchGmail = async (endpoint: string, options: RequestInit = {}) => {
-    const headers = {
-      Authorization: `Bearer ${gmailAccessToken}`,
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    };
-    const response = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me${endpoint}`,
-      { ...options, headers, signal: AbortSignal.timeout(TIMEOUT_GMAIL_MS) }
-    );
-
-    if (response.status === 401) {
-      return { is401: true, data: null, response };
-    }
-
-    let data = null;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
-    return { is401: false, data, response };
-  };
+  // Gmail com refresh automático quando o trio GMAIL_* existe;
+  // sem ele, comportamento legado + erro honesto no 401.
+  const fetchGmail = clienteGmailPadrao().fetchGmail;
+  const respostaFalhaGmail = (r: Awaited<ReturnType<typeof fetchGmail>>) =>
+    jsonRes(200, {
+      ok: false,
+      estado: r.estado || "token_expirado",
+      error: r.error || "Token do Gmail expirado",
+      ...(r.faltando?.length ? { faltando: r.faltando } : {}),
+    });
 
   try {
     if (action === "search" || (action === "list" && q)) {
       // Search messages with query q
       const queryStr = q ? `&q=${encodeURIComponent(q)}` : "";
-      const { is401, data, response } = await fetchGmail(
+      const rGmail = await fetchGmail(
         `/messages?maxResults=10${queryStr}`
       );
-      if (is401) {
-        return jsonRes(200, { ok: false, estado: "token_expirado", error: "Token do Gmail expirado" });
+      if (rGmail.is401) {
+        return respostaFalhaGmail(rGmail);
       }
-      if (!response.ok) {
-        return jsonRes(response.status, { ok: false, error: data?.error?.message || "Erro no Gmail API" });
+      if (!rGmail.response?.ok) {
+        return jsonRes(rGmail.response?.status ?? 502, { ok: false, error: rGmail.data?.error?.message || "Erro no Gmail API" });
       }
 
-      const rawMessages = data?.messages || [];
+      const rawMessages = rGmail.data?.messages || [];
       const messages = await Promise.all(
         rawMessages.map(async (msg: { id: string }) => {
           const detailRes = await fetchGmail(`/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`);
@@ -194,15 +183,15 @@ Deno.serve(async (req: Request) => {
 
     if (action === "list") {
       // List messages (maxResults=10)
-      const { is401, data, response } = await fetchGmail(`/messages?maxResults=10`);
-      if (is401) {
-        return jsonRes(200, { ok: false, estado: "token_expirado", error: "Token do Gmail expirado" });
+      const rGmail = await fetchGmail(`/messages?maxResults=10`);
+      if (rGmail.is401) {
+        return respostaFalhaGmail(rGmail);
       }
-      if (!response.ok) {
-        return jsonRes(response.status, { ok: false, error: data?.error?.message || "Erro no Gmail API" });
+      if (!rGmail.response?.ok) {
+        return jsonRes(rGmail.response?.status ?? 502, { ok: false, error: rGmail.data?.error?.message || "Erro no Gmail API" });
       }
 
-      const rawMessages = data?.messages || [];
+      const rawMessages = rGmail.data?.messages || [];
       const messages = await Promise.all(
         rawMessages.map(async (msg: { id: string }) => {
           const detailRes = await fetchGmail(`/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`);
@@ -228,25 +217,25 @@ Deno.serve(async (req: Request) => {
       if (!id) {
         return jsonRes(400, { ok: false, error: "id e obrigatorio para read" });
       }
-      const { is401, data, response } = await fetchGmail(`/messages/${id}?format=full`);
-      if (is401) {
-        return jsonRes(200, { ok: false, estado: "token_expirado", error: "Token do Gmail expirado" });
+      const rGmail = await fetchGmail(`/messages/${id}?format=full`);
+      if (rGmail.is401) {
+        return respostaFalhaGmail(rGmail);
       }
-      if (!response.ok) {
-        return jsonRes(response.status, { ok: false, error: data?.error?.message || "Erro ao ler e-mail" });
+      if (!rGmail.response?.ok) {
+        return jsonRes(rGmail.response?.status ?? 502, { ok: false, error: rGmail.data?.error?.message || "Erro ao ler e-mail" });
       }
 
-      const headers = data.payload?.headers || [];
-      const bodyText = extractBody(data.payload) || data.snippet || "";
+      const headers = rGmail.data.payload?.headers || [];
+      const bodyText = extractBody(rGmail.data.payload) || rGmail.data.snippet || "";
 
       return jsonRes(200, {
         ok: true,
-        id: data.id,
-        threadId: data.threadId,
+        id: rGmail.data.id,
+        threadId: rGmail.data.threadId,
         from: getHeader(headers, "From"),
         subject: getHeader(headers, "Subject"),
         date: getHeader(headers, "Date"),
-        snippet: data.snippet || "",
+        snippet: rGmail.data.snippet || "",
         body: bodyText,
       });
     }
@@ -264,23 +253,23 @@ Deno.serve(async (req: Request) => {
       const rawEmail = `To: ${to}\r\nSubject: ${subject}\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${emailBody}`;
       const rawBase64 = encodeBase64Url(rawEmail);
 
-      const { is401, data, response } = await fetchGmail(`/drafts`, {
+      const rGmail = await fetchGmail(`/drafts`, {
         method: "POST",
         body: JSON.stringify({ message: { raw: rawBase64 } }),
       });
 
-      if (is401) {
-        return jsonRes(200, { ok: false, estado: "token_expirado", error: "Token do Gmail expirado" });
+      if (rGmail.is401) {
+        return respostaFalhaGmail(rGmail);
       }
-      if (!response.ok) {
-        return jsonRes(response.status, { ok: false, error: data?.error?.message || "Erro ao criar rascunho" });
+      if (!rGmail.response?.ok) {
+        return jsonRes(rGmail.response?.status ?? 502, { ok: false, error: rGmail.data?.error?.message || "Erro ao criar rascunho" });
       }
 
       return jsonRes(200, {
         ok: true,
-        id: data.id,
-        messageId: data.message?.id,
-        draft: data,
+        id: rGmail.data.id,
+        messageId: rGmail.data.message?.id,
+        draft: rGmail.data,
       });
     }
 
@@ -289,22 +278,22 @@ Deno.serve(async (req: Request) => {
         return jsonRes(400, { ok: false, error: "id do draft e obrigatorio para send" });
       }
 
-      const { is401, data, response } = await fetchGmail(`/drafts/send`, {
+      const rGmail = await fetchGmail(`/drafts/send`, {
         method: "POST",
         body: JSON.stringify({ id }),
       });
 
-      if (is401) {
-        return jsonRes(200, { ok: false, estado: "token_expirado", error: "Token do Gmail expirado" });
+      if (rGmail.is401) {
+        return respostaFalhaGmail(rGmail);
       }
-      if (!response.ok) {
-        return jsonRes(response.status, { ok: false, error: data?.error?.message || "Erro ao enviar rascunho" });
+      if (!rGmail.response?.ok) {
+        return jsonRes(rGmail.response?.status ?? 502, { ok: false, error: rGmail.data?.error?.message || "Erro ao enviar rascunho" });
       }
 
       return jsonRes(200, {
         ok: true,
-        id: data.id,
-        send: data,
+        id: rGmail.data.id,
+        send: rGmail.data,
       });
     }
 
