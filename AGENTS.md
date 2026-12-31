@@ -60,7 +60,7 @@ Edge Functions em `supabase/functions/` (30 pastas em 2026-12-30). Principais:
 | `/functions/v1/chat` | POST | chat streaming (SSE AI SDK; `?protocol=legacy` = SSE canônico). Eventos de atividade `2:[{tipo:"atividade",evento}]` — contrato em `docs/agent-activity-ui.md` |
 | `/functions/v1/models` | GET | catálogo de modelos |
 | `/functions/v1/modelos-provedor` | GET | modelos do provedor configurado |
-| `/functions/v1/conversations` | GET/POST | listar/criar conversas; `?id=` devolve mensagens (`role, content, created_at, payload`) |
+| `/functions/v1/conversations` | GET/POST | listar/criar conversas; `?id=` devolve mensagens (`id, role, content, created_at, payload`; coluna criada pela migration `20261231030000_messages_payload.sql` — sem ela a função cai para o select sem `payload` em vez de 500) |
 | `/functions/v1/auth-code` | POST | `{action: signup\|login\|recover\|newcode}` — código de 12 dígitos, devolve `code` + `session` |
 | `/functions/v1/auth` | GET/POST | conta (`?action=…`): cadastro/login/recuperação por e-mail |
 | `/functions/v1/imagem` `/functions/v1/midia` `/functions/v1/video` | POST | geração de imagem/mídia/vídeo (503 honesto se o provedor não tiver o endpoint) |
@@ -83,9 +83,13 @@ Tabelas principais (migrations + schema): `accounts`, `conversations`, `messages
 `user_integrations`, `sandbox_arquivos`/`sandbox_historico`, `task_queue`,
 `acc_*` (conta/permissões/uso), `knowledge_documents`/`knowledge_chunks`.
 `agent_activity_events` existe como migration
-(`20261230010000_agent_activity_events.sql`) **ainda não aplicada em produção**:
-o chat grava fail-soft e o frontend lê com replay fail-soft, então nada quebra
-antes de aplicar — mas também nada persiste até lá.
+(`20261230010000_agent_activity_events.sql`, + `20261231020000` cancelled/
+message_id e `20261231030000` retenção diária pg_cron) **ainda não aplicada
+em produção**: o chat grava fail-soft via `EdgeRuntime.waitUntil`
+(`supabase/functions/_shared/atividade-emissor.ts`: planning único,
+model.fallback com origem/destino reais) e o frontend lê com replay
+fail-soft, então nada quebra antes de aplicar — mas também nada persiste
+nem a retenção roda até lá.
 
 ### Render — agente (`https://skynet-agent.onrender.com`)
 | Rota | Método | Uso |

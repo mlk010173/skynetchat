@@ -7,6 +7,12 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { contaDaSessao } from "../_shared/sessao.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
 import { criarLimitador, ehUuid, validarTexto } from "../_shared/seguranca.ts";
+import {
+  ehErroPayloadAusente,
+  resumoErroBanco,
+  SELECT_MENSAGENS,
+  SELECT_MENSAGENS_SEM_PAYLOAD,
+} from "../_shared/mensagens.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -34,6 +40,16 @@ Deno.serve(async (req) => {
       status,
       headers: { ...CORS, ...headersCorrelacao(execucaoId), "Content-Type": "application/json" },
     });
+  };
+  // 500 com causa no log do servidor (código+mensagem do banco): sem isso o
+  // episódio do payload ausente ficou invisível — o cliente só via a frase
+  // genérica e nenhum log guardava o erro original.
+  const falhar = (mensagem: string, error: unknown) => {
+    registrarLog({
+      servico: "conversations", evento: "erro_banco", execucaoId, nivel: "error",
+      metodo: req.method, status: 500, ...resumoErroBanco(error),
+    });
+    return json({ ok: false, error: mensagem }, 500);
   };
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: { ...CORS, ...headersCorrelacao(execucaoId) } });
@@ -111,7 +127,7 @@ Deno.serve(async (req) => {
       conversations = r.data as ConvRow[] | null;
       error = r.error;
     }
-    if (error) return json({ ok: false, error: "Falha ao listar conversas." }, 500);
+    if (error) return falhar("Falha ao listar conversas.", error);
     return json({ ok: true, conversations });
   }
 
@@ -124,13 +140,24 @@ Deno.serve(async (req) => {
   if (!conv) return json({ ok: false, error: "Conversa não encontrada." }, 404);
 
   if (req.method === "GET") {
-    const { data: messages, error } = await svc
-      .from("messages")
-      .select("role, content, created_at, payload")
-      .eq("conversation_id", id)
-      .order("created_at", { ascending: true })
-      .limit(500);
-    if (error) return json({ ok: false, error: "Falha ao carregar mensagens." }, 500);
+    const buscar = (colunas: string) =>
+      svc
+        .from("messages")
+        .select(colunas)
+        .eq("conversation_id", id)
+        .order("created_at", { ascending: true })
+        .limit(500);
+    let { data: messages, error } = await buscar(SELECT_MENSAGENS);
+    if (error && ehErroPayloadAusente(error)) {
+      // Schema atrasado (migration 20261231030000 ainda não aplicada):
+      // abre o histórico sem os extras de mídia/clima em vez de 500.
+      registrarLog({
+        servico: "conversations", evento: "payload_ausente_fallback", execucaoId,
+        nivel: "warn", ...resumoErroBanco(error),
+      });
+      ({ data: messages, error } = await buscar(SELECT_MENSAGENS_SEM_PAYLOAD));
+    }
+    if (error) return falhar("Falha ao carregar mensagens.", error);
     return json({ ok: true, messages });
   }
 
@@ -139,13 +166,13 @@ Deno.serve(async (req) => {
     const title = typeof body?.title === "string" ? body.title.trim().slice(0, 120) : "";
     if (!title) return json({ ok: false, error: "Título inválido." }, 400);
     const { error } = await dono(svc.from("conversations").update({ title }).eq("id", id));
-    if (error) return json({ ok: false, error: "Falha ao renomear." }, 500);
+    if (error) return falhar("Falha ao renomear.", error);
     return json({ ok: true });
   }
 
   if (req.method === "DELETE") {
     const { error } = await dono(svc.from("conversations").delete().eq("id", id));
-    if (error) return json({ ok: false, error: "Falha ao apagar." }, 500);
+    if (error) return falhar("Falha ao apagar.", error);
     return json({ ok: true });
   }
 
