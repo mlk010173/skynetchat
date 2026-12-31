@@ -9,6 +9,16 @@
 // quota nem pendurar. Se a RPC de quota falhar, degrada para o Pollinations
 // (grátis) em vez de 503 — a chave NVIDIA só é usada com quota confirmada.
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  classificarErroImagem,
+  corpoImagemNvidia,
+  dimensoesFlux2,
+  formatoDeContentType,
+  MODELOS_IMAGEM,
+  prepararPrompt,
+  validarArtefatoImagem,
+} from "../_shared/midia-geracao.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { corpoImagemNvidia, dimensoesFlux2, MODELOS_IMAGEM, prepararPrompt } from "../_shared/midia-geracao.ts";
 import { resolverIdentidade } from "../_shared/identidade.ts";
 import { ferramentaBloqueada, registrarAprovacaoLeve } from "../_shared/permissoes.ts";
@@ -82,7 +92,7 @@ async function porPollinations(
   prompt: string,
   aspecto: string,
   timeoutMs: number,
-): Promise<{ ok: boolean; data_url?: string; modelo?: string }> {
+): Promise<{ ok: boolean; data_url?: string; modelo?: string; formato?: string }> {
   if (timeoutMs < 1_000) return { ok: false };
   const [w, h] = DIMENSOES[aspecto] ?? DIMENSOES["1:1"];
   try {
@@ -94,7 +104,7 @@ async function porPollinations(
     if (!tipo.startsWith("image/")) return { ok: false };
     const buf = new Uint8Array(await r.arrayBuffer());
     if (buf.length < 1000) return { ok: false };
-    return { ok: true, modelo: "pollinations/turbo", data_url: `data:${tipo};base64,${base64De(buf)}` };
+    return { ok: true, modelo: "pollinations/turbo", formato: formatoDeContentType(tipo), data_url: `data:${tipo};base64,${base64De(buf)}` };
   } catch {
     return { ok: false };
   }
@@ -106,6 +116,9 @@ Deno.serve(async (req) => {
 
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (req.method !== "POST") return json(405, { ok: false, error: "metodo nao suportado" });
+  // Manutenção antes de corpo/quota/provedor: 503+Retry-After.
+  const bloqueioManut = await guardManutencao(req, { cors });
+  if (bloqueioManut) return bloqueioManut;
 
   // 1) Valida o corpo ANTES da quota (POST vazio = 400 imediato).
   let body: Record<string, unknown> = {};
@@ -128,7 +141,7 @@ Deno.serve(async (req) => {
   const ident = await resolverIdentidade(req).catch(() => null);
   if (ident && !ident.interno) {
     const donos = [ident.id, ident.authUserId ?? "", ident.contaId ?? ""];
-    if (await ferramentaBloqueada(donos, "imagem").catch(() => false)) {
+    if (await ferramentaBloqueada(donos, "imagem").catch(() => true)) {
       return json(403, {
         ok: false,
         codigo: "permissao_bloqueada",
@@ -139,25 +152,55 @@ Deno.serve(async (req) => {
   }
 
   const nomeModelo = String(body.modelo ?? body.model ?? MODELO_PADRAO);
-  const qual = MODELOS[nomeModelo] ?? MODELOS[MODELO_PADRAO];
+  if (!(nomeModelo in MODELOS)) {
+    // Antes modelo desconhecido caía calado no flux2: o cliente achava que
+    // gerou com o modelo pedido. Erro honesto com a lista real.
+    return json(400, {
+      ok: false,
+      codigo: "modelo_desconhecido",
+      error: `modelo de imagem desconhecido: ${nomeModelo.slice(0, 60)}`,
+      disponiveis: Object.keys(MODELOS),
+    });
+  }
+  const qual = MODELOS[nomeModelo];
   const aspectoPedido = String(body.aspect_ratio ?? body.aspecto ?? "1:1");
   const aspecto = aspectoPedido in DIMENSOES ? aspectoPedido : "1:1";
-  // "hf"/"huggingface" caem no Pollinations: a etapa HF não existe mais.
+  // "hf"/"huggingface" são apelido legado do Pollinations (a etapa HF não
+  // existe mais); a resposta diz o provedor real. Provedor desconhecido é
+  // 400 — antes caía calado no "auto" e gerava por outro caminho.
   const pedido = String(body.provedor ?? body.provider ?? "auto").toLowerCase();
+  if (!["auto", "nvidia", "pollinations", "hf", "huggingface"].includes(pedido)) {
+    return json(400, {
+      ok: false,
+      codigo: "provedor_desconhecido",
+      error: `provedor de imagem desconhecido: ${pedido.slice(0, 60)}`,
+      disponiveis: ["auto", "nvidia", "pollinations"],
+    });
+  }
   const qualidade = String(body.qualidade ?? body.quality ?? "padrao");
   // Prompt enriquecido de verdade (_shared/prompt-imagem.ts via midia-geracao):
   // contagens/cores/fundo/estilo viram reforços; se algo falhar, vai o cru.
   const preparado = prepararPrompt(prompt, { aspecto, qualidade });
   const promptFinal = preparado.final || prompt;
 
-  const responderPollinations = async () => {
+  const responderPollinations = async (fallbackDe?: { codigo: string; mensagem: string }) => {
     const po = await porPollinations(
       promptFinal,
       aspecto,
       Math.min(TIMEOUT_POLLINATIONS_MS, restante()),
     );
     if (po.ok) {
-      return json(200, { ok: true, provedor: "pollinations", modelo: po.modelo, formato: "jpeg", aspecto, atributos: preparado.atributos, data_url: po.data_url });
+      return json(200, {
+        ok: true,
+        provedor: "pollinations",
+        modelo: po.modelo,
+        formato: po.formato ?? "jpeg",
+        aspecto,
+        atributos: preparado.atributos,
+        // quem pediu NVIDIA/auto sabe que quem gerou foi o fallback, e por quê
+        ...(fallbackDe ? { fallback_de: "nvidia", nvidia_erro: fallbackDe } : {}),
+        data_url: po.data_url,
+      });
     }
     return null;
   };
@@ -178,7 +221,10 @@ Deno.serve(async (req) => {
   }
 
   // 3) NVIDIA dentro do orçamento; falhou, Pollinations com o que restar.
-  let erroNvidia = "";
+  let erroNvidia: { codigo: string; mensagem: string } = {
+    codigo: "falha_provedor",
+    mensagem: "A geração de imagem falhou no provedor.",
+  };
   try {
     const timeout = Math.min(TIMEOUT_NVIDIA_MS, restante() - 1_000);
     if (timeout < 1_000) throw new Error("sem orcamento para a NVIDIA");
@@ -189,8 +235,10 @@ Deno.serve(async (req) => {
       signal: AbortSignal.timeout(timeout),
     });
     const d: any = await r.json().catch(() => null);
-    const artefato = d?.artifacts?.[0];
-    if (r.ok && artefato?.base64) {
+    // 200 não basta: artefato filtrado/placeholder não é imagem gerada, e o
+    // formato sai dos magic bytes (antes era sempre "jpeg", mesmo p/ PNG).
+    const artefato = r.ok ? validarArtefatoImagem(d) : null;
+    if (artefato?.ok) {
       // Só data_url: imagem_base64 duplicava o payload inteiro na resposta.
       // Quem lia imagem_base64 (só o tamanho, no agente) usa tamanho_base64.
       return json(200, {
@@ -198,20 +246,43 @@ Deno.serve(async (req) => {
         provedor: "nvidia",
         modelo: qual,
         disponiveis: Object.keys(MODELOS),
-        formato: "jpeg",
-        seed: artefato.seed ?? null,
+        formato: artefato.formato,
+        seed: artefato.seed,
         aspecto,
         ...(qual === MODELOS.flux2 ? { dimensoes: dimensoesFlux2(aspecto) } : {}),
         atributos: preparado.atributos,
-        tamanho_base64: String(artefato.base64).length,
-        data_url: `data:image/jpeg;base64,${artefato.base64}`,
+        tamanho_base64: artefato.base64.length,
+        data_url: `data:image/${artefato.formato};base64,${artefato.base64}`,
       });
     }
-    erroNvidia = `HTTP ${r.status}`;
+    erroNvidia = artefato && !artefato.ok
+      ? { codigo: artefato.codigo, mensagem: artefato.mensagem }
+      : classificarErroImagem(r.status);
   } catch (e) {
-    erroNvidia = String(e).slice(0, 120);
+    const estourou = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+    erroNvidia = estourou
+      ? { codigo: "timeout_provedor", mensagem: "A NVIDIA demorou demais para gerar a imagem." }
+      : { codigo: "falha_rede", mensagem: "Falha de rede ao chamar a NVIDIA para gerar a imagem." };
   }
 
-  return (await responderPollinations()) ??
-    json(502, { ok: false, error: "geracao falhou", modelo: qual, detalhe: erroNvidia.slice(0, 220) });
+  // Pedido explícito por NVIDIA não é trocado calado pelo fallback: se ela
+  // falhou, o erro dela é a resposta. "auto" pode cair no Pollinations,
+  // dizendo que caiu (fallback_de/nvidia_erro na resposta de sucesso).
+  if (pedido === "nvidia") {
+    const status = erroNvidia.codigo === "pedido_recusado" || erroNvidia.codigo === "conteudo_filtrado"
+      ? 422
+      : erroNvidia.codigo === "limite_provedor" ? 429
+      : erroNvidia.codigo === "timeout_provedor" ? 504
+      : erroNvidia.codigo === "sem_acesso" || erroNvidia.codigo === "endpoint_nao_provisionado" ? 503
+      : 502;
+    return json(status, { ok: false, codigo: erroNvidia.codigo, error: erroNvidia.mensagem, modelo: qual, provedor: "nvidia" });
+  }
+  return (await responderPollinations(erroNvidia)) ??
+    json(502, {
+      ok: false,
+      codigo: "geracao_falhou",
+      error: "Nenhum provedor conseguiu gerar a imagem agora.",
+      modelo: qual,
+      nvidia_erro: erroNvidia,
+    });
 });

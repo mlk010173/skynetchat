@@ -6,6 +6,7 @@
 // (liberar falha fechada, como nas outras funções públicas).
 import { resolverMidia } from "../_shared/midia.ts";
 import { ipDe, liberar, respostaLimite } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const LIMITE_MIDIA_MIN = 30;
 
@@ -19,6 +20,8 @@ const json = (body: unknown, status = 200) =>
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return json({ ok: true });
+  const bloqueioManut = await guardManutencao(req, { cors });
+  if (bloqueioManut) return bloqueioManut;
   if (!(await liberar("midia:" + ipDe(req), LIMITE_MIDIA_MIN, "minute"))) {
     return respostaLimite(cors);
   }

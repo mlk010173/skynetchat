@@ -1,6 +1,7 @@
 // Captura sob demanda de uma página (usada pelo navegador ao vivo do chat).
 // Público, com limite simples por IP para não virar gerador de carga.
 import { capturarTela } from "../_shared/print.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -21,6 +22,9 @@ function liberado(ip: string): boolean {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+
+  const bloqueioManut = await guardManutencao(req, { cors: cors, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
   const url = new URL(req.url);
   let alvo = url.searchParams.get("url") ?? "";
   let largura = Number(url.searchParams.get("w") ?? 1280);

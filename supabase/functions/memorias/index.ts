@@ -28,6 +28,7 @@ import {
 } from "../_shared/memoria.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
 import { criarLimitador, ehObjeto, idValido, limitarInteiro, validarAcao, validarTexto } from "../_shared/seguranca.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
@@ -72,8 +73,12 @@ Deno.serve(async (req: Request) => {
   };
 
   if (req.method === "OPTIONS") {
+
     return new Response(null, { headers: { ...CORS_HEADERS, ...headersCorrelacao(execucaoId) } });
   }
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS_HEADERS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
   if (!["GET", "POST", "DELETE"].includes(req.method)) {
     fim("metodo", 405);
     return jsonRes(405, { ok: false, error: "Método não suportado" });

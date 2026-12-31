@@ -17,12 +17,14 @@
 // reusando a RPC consume_image_quota com chave prefixada "video:" (contador
 // separado do de imagem, sem migration nova).
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import {
   classificarErroVideo,
   corpoVideoCosmos,
   MODELO_VIDEO,
   prepararPrompt,
   URL_VIDEO_NVIDIA,
+  validarVideoBase64,
 } from "../_shared/midia-geracao.ts";
 
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
@@ -68,6 +70,9 @@ Deno.serve(async (req) => {
 
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   if (req.method !== "POST") return json(405, { ok: false, error: "metodo nao suportado" });
+  // Manutenção antes de corpo/quota/provedor: 503+Retry-After.
+  const bloqueioManut = await guardManutencao(req, { cors });
+  if (bloqueioManut) return bloqueioManut;
 
   // 1) Valida o corpo ANTES da quota (POST vazio = 400 imediato).
   let body: Record<string, unknown> = {};
@@ -135,7 +140,8 @@ Deno.serve(async (req) => {
     const texto = await r.text().catch(() => "");
     let d: any = null;
     try { d = JSON.parse(texto); } catch { /* 404 do gateway vem em texto puro */ }
-    if (r.ok && typeof d?.b64_video === "string" && d.b64_video.length > 1000) {
+    // b64 longo não basta: só é vídeo se for MP4 de verdade (caixa ftyp)
+    if (r.ok && validarVideoBase64(d?.b64_video)) {
       return json(200, {
         ok: true,
         provedor: "nvidia",
@@ -153,17 +159,19 @@ Deno.serve(async (req) => {
       return json(502, {
         ok: false,
         codigo: "resposta_sem_video",
-        error: "A NVIDIA respondeu sem vídeo (b64_video ausente). Nenhum vídeo foi gerado.",
+        error: "A NVIDIA respondeu sem vídeo válido (b64_video ausente ou não é MP4). Nenhum vídeo foi gerado.",
         modelo: MODELO_VIDEO,
       });
     }
     const erro = classificarErroVideo(r.status);
+    const retryAfter = r.headers.get("retry-after");
     return json(erro.status, {
       ok: false,
       codigo: erro.codigo,
       error: erro.mensagem,
       modelo: MODELO_VIDEO,
       detalhe: `HTTP ${r.status}`,
+      ...(retryAfter ? { retry_after: retryAfter.slice(0, 30) } : {}),
     });
   } catch (e) {
     const estourou = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");

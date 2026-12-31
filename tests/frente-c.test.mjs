@@ -34,16 +34,18 @@ test('calcular não transforma documento/data/telefone em conta', () => {
 });
 
 /* ---------------------------------------------------------- item 4 */
-test('config.toml: 28 funções de produção + conectores (deploy pendente), verify_jwt=true só em 4', () => {
+test('config.toml: 31 entradas contáveis por regex (incl. conectores/manutencao/video), verify_jwt=true só em 4', () => {
   const cfg = ler('supabase/config.toml');
   const blocos = [...cfg.matchAll(/\[functions\.([\w-]+)\]\s*\nverify_jwt = (true|false)/g)]
     .map((m) => [m[1], m[2] === 'true']);
-  assert.equal(blocos.length, 29);
+  assert.equal(blocos.length, 31);
+  assert.ok(blocos.some(([n, v]) => n === 'manutencao' && v === false),
+    'manutencao: GET público + POST admin com x-session, verify_jwt=false');
   assert.deepEqual(blocos.filter(([, v]) => v).map(([n]) => n).sort(),
     ['agent-exec', 'conectores', 'email', 'integracoes']);
   const nomes = blocos.map(([n]) => n);
-  assert.ok(!nomes.includes('video') && !nomes.includes('mock-llm'),
-    'video/mock-llm não estão deployadas: fora do config');
+  assert.ok(nomes.includes('video'), 'video está deployada (v2): entrada no config');
+  assert.ok(!nomes.includes('mock-llm'), 'mock-llm não deployada: fora do config');
 });
 
 test('modelos-provedor: OPTIONS e chave só no header x-ops-key', () => {

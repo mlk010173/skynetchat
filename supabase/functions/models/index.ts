@@ -41,8 +41,13 @@ async function montarCorpo(): Promise<string> {
       label: m.label,
       tier: m.tier,
       provider: m.provider,
-      latencia_ms: h?.avg_ms ?? null,
+      // avg_ms 0 = nunca respondeu: latência desconhecida, não 0ms.
+      // amostras/atualizado_em deixam o cliente distinguir medição de
+      // hoje de histórico velho (a taxa é cumulativa, sem janela).
+      latencia_ms: h?.avg_ms && h.avg_ms > 0 ? h.avg_ms : null,
       taxa_sucesso: total ? Math.round(((h!.ok ?? 0) / total) * 100) : null,
+      amostras: total,
+      atualizado_em: h?.updated_at ?? null,
       em_cooldown: !!h?.cooldown_until && new Date(h.cooldown_until).getTime() > Date.now(),
     };
   });

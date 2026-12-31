@@ -1,7 +1,8 @@
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
-const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "";
-const AGENT_TOKEN = Deno.env.get("AGENT_TOKEN") || "";
-const GMAIL_ACCESS_TOKEN = Deno.env.get("GMAIL_ACCESS_TOKEN") || "";
+// Secrets lidos POR REQUEST (não no load do isolate): rotação no
+// painel vale sem esperar o isolate reciclar. Só presença, nunca valor.
+import { ipDe, liberar, respostaLimite } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
+const env = (n: string) => (Deno.env.get(n) || "").trim();
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -16,10 +17,25 @@ interface IntegracaoStatus {
   detalhe: string;
 }
 
+// Cada chamada dispara 4 probes externos; cache curto do isolate +
+// limite por IP evitam virar amplificador contra Render/modelos.
+let cacheStatus: { em: number; corpo: string } | null = null;
+const CACHE_MS = 30_000;
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
+
     return new Response("ok", { headers: CORS });
   }
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
+  if (cacheStatus && Date.now() - cacheStatus.em < CACHE_MS) {
+    return new Response(cacheStatus.corpo, { headers: { ...CORS, "Content-Type": "application/json", "X-Cache": "hit" } });
+  }
+  if (!(await liberar("integracoes:" + ipDe(req), 30, "minute"))) return respostaLimite(CORS, 60);
+  const SUPABASE_URL = env("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
+  const SUPABASE_ANON_KEY = env("SUPABASE_ANON_KEY");
 
   // Execute explicit lookups in parallel
   const [agenteRes, iaRes, webRes, bancoRes] = await Promise.allSettled([
@@ -172,7 +188,7 @@ Deno.serve(async (req: Request) => {
   ]);
 
   // 4. Terminal (AGENT_TOKEN Deno.env)
-  const terminalStatus: IntegracaoStatus = AGENT_TOKEN.trim()
+  const terminalStatus: IntegracaoStatus = env("AGENT_TOKEN")
     ? {
         id: "terminal",
         nome: "Terminal Agent Exec",
@@ -199,7 +215,7 @@ Deno.serve(async (req: Request) => {
         estado: "online",
         detalhe: "Refresh automatico configurado (trio GMAIL_* presente)",
       }
-    : GMAIL_ACCESS_TOKEN.trim()
+    : env("GMAIL_ACCESS_TOKEN")
     ? {
         id: "email",
         nome: "E-mail (Gmail API)",
@@ -213,16 +229,35 @@ Deno.serve(async (req: Request) => {
         detalhe: "aguarda secrets GMAIL_* (docs/GMAIL-REFRESH.md)",
       };
 
+  // 5b. Resend (provedor 1 do transacional; Gmail é o fallback).
+  // Presença da chave NÃO prova domínio verificado — o detalhe diz isso.
+  const resendStatus: IntegracaoStatus = env("RESEND_API_KEY")
+    ? {
+        id: "resend",
+        nome: "E-mail transacional (Resend)",
+        estado: "online",
+        detalhe: "RESEND_API_KEY presente (dominio remetente precisa estar verificado; senao cai p/ Gmail)",
+      }
+    : {
+        id: "resend",
+        nome: "E-mail transacional (Resend)",
+        estado: "pendente_configuracao",
+        detalhe: "sem RESEND_API_KEY; envio usa o fallback Gmail do dono",
+      };
+
   const integracoes: IntegracaoStatus[] = [
     agenteRes.status === "fulfilled" ? agenteRes.value : { id: "agente", nome: "Agente Skynet (Render)", estado: "indisponivel", detalhe: "Erro interno" },
     iaRes.status === "fulfilled" ? iaRes.value : { id: "ia", nome: "Inteligência Artificial (OpenAI / Nemotron)", estado: "indisponivel", detalhe: "Erro interno" },
     webRes.status === "fulfilled" ? webRes.value : { id: "web", nome: "Busca Web (Serp/Google/Bing)", estado: "indisponivel", detalhe: "Erro interno" },
     terminalStatus,
     emailStatus,
+    resendStatus,
     bancoRes.status === "fulfilled" ? bancoRes.value : { id: "banco", nome: "Banco de Dados (Supabase PostgreSQL)", estado: "indisponivel", detalhe: "Erro interno" },
   ];
 
-  return new Response(JSON.stringify({ ok: true, integracoes }), {
+  const corpo = JSON.stringify({ ok: true, integracoes });
+  cacheStatus = { em: Date.now(), corpo };
+  return new Response(corpo, {
     headers: { ...CORS, "Content-Type": "application/json" },
   });
 });
