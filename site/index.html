@@ -58,5 +58,25 @@
         O SKYNETchat precisa de JavaScript ativado para funcionar. Ative o JavaScript no navegador e recarregue a página.
       </p>
     </noscript>
+    <script>
+      // watchdog de boot: se o bundle/chunk falhar (404, rede), o skeleton não
+      // pode prender o visitante para sempre — mostra erro honesto + recarregar.
+      (function () {
+        function falhou() {
+          var sk = document.querySelector(".sk-skeleton");
+          if (!sk) return;
+          sk.setAttribute("role", "alert");
+          sk.innerHTML =
+            '<img src="./skynet-logo-vermelha.png" alt="" width="56" height="56" />' +
+            "<span>Não foi possível carregar o SKYNETchat. Verifique sua conexão e tente de novo.</span>" +
+            '<button type="button" onclick="location.reload()" style="min-height:48px;padding:12px 28px;border:0;border-radius:12px;background:#dc2626;color:#fff;font:600 16px system-ui,sans-serif;cursor:pointer">Recarregar</button>';
+        }
+        window.__skynetBootWatchdog = setTimeout(falhou, 15000);
+        window.addEventListener("error", function (e) {
+          var t = e && e.target;
+          if (t && (t.tagName === "SCRIPT" || t.tagName === "LINK")) falhou();
+        }, true);
+      })();
+    </script>
   </body>
 </html>
