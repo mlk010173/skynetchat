@@ -32,7 +32,7 @@ import {
 } from "../inteligencia.js";
 import {
   cancelarPassos, ferramentasUsadas, mesclarFontes, modeloUsadoDe,
-  normalizarFontes, progressoExecucao, tentativasDe,
+  normalizarFontes, progressoExecucao, tentativasDe, textoLegivel,
 } from "../execucao.js";
 import * as voz from "../voz.js";
 import RichText from "../rich.jsx";
@@ -62,6 +62,10 @@ import { iniciarGravacao, duracaoLegivel } from "../gravador.js";
 import { baixarArquivo, paraMarkdown } from "../habilidades.js";
 import { camadaDeComportamento } from "../comportamento.js";
 import { lerMemoria, memoriaParaPrompt } from "../memoria.js";
+import {
+  buscarMensagensConversa, criarControleGeracao, deveRestaurarConversa,
+  guardarConversaAtiva, lerConversaAtiva,
+} from "../conversas.js";
 
 const actions = [
   { label: "Pesquisar na web agora", icon: IconGlobe, color: "#60a5fa", desc: "fontes primárias e notícias ao vivo" },
@@ -269,6 +273,20 @@ export default function Home() {
   const micTimer = useRef(null);
   const micRef = useRef(null);
   const convIdRef = useRef(null);
+  // geração atual: só ela pode desligar o "gerando" (cancelar e já enviar
+  // outra não pode fazer o envio antigo apagar o botão parar do novo)
+  const geracaoRef = useRef(criarControleGeracao());
+  const midiaAbortRef = useRef(null); // imagem/vídeo em curso (cancelável)
+  const busyRef = useRef(false);
+  const totalMensagensRef = useRef(0);
+  const aberturaSeqRef = useRef(0); // ignora abertura antiga que chega tarde
+  const tentouRestaurarRef = useRef(false);
+  // conversa ativa persiste só o id: reload relê mensagens + replay do
+  // servidor (estado real), nunca um retrato inventado no navegador.
+  const definirConvId = useCallback((id) => {
+    convIdRef.current = id ?? null;
+    guardarConversaAtiva(id ?? null);
+  }, []);
   const stageRef = useRef(null);
   const gerenteRef = useRef(null); // um gerenciador de eventos por geração
   const lendoAntigoRef = useRef(false);
@@ -292,11 +310,55 @@ export default function Home() {
     if (!eventos.length || convIdRef.current !== convId) return;
     setMessages((prev) => associarHistoricoMensagens(prev, eventos, { conversationId: convId }));
   }, []);
+  // Abre (ou relê) uma conversa do servidor: mensagens reais + replay da
+  // atividade. Devolve "ok" | "nao-encontrada" | "erro" | "rede" para quem
+  // chama decidir (restaurar só limpa o id guardado se ela sumiu de vez;
+  // queda de rede mantém o id para tentar de novo).
+  const abrirConversa = useCallback(async (id) => {
+    if (!id) return "erro";
+    const seq = ++aberturaSeqRef.current;
+    setCarregandoConversa(true);
+    // api primeiro (id+payload no backend atual); se a função falhar,
+    // buscarMensagensConversa lê direto pela RLS, com id p/ o replay.
+    const resultado = await buscarMensagensConversa(id, { chamarApi: api, cliente: supabase });
+    if (seq !== aberturaSeqRef.current) return "erro"; // outra abertura venceu
+    setCarregandoConversa(false);
+    if (resultado.ok) {
+      definirConvId(id);
+      setMessages(resultado.mensagens);
+      void replayAtividade(id);
+      return "ok";
+    }
+    return resultado.motivo;
+  }, [definirConvId, replayAtividade]);
+
+  // Reload: logado e tela vazia, restaura a conversa ativa guardada.
   useEffect(() => {
-    const aoVoltarOnline = () => { void replayAtividade(convIdRef.current); };
+    if (!logged || tentouRestaurarRef.current) return;
+    tentouRestaurarRef.current = true;
+    const id = lerConversaAtiva();
+    if (!deveRestaurarConversa({ logado: logged, idGuardado: id, totalMensagens: messages.length, gerando: busyRef.current })) return;
+    void abrirConversa(id).then((resultado) => {
+      if (resultado === "nao-encontrada") definirConvId(null);
+    });
+    // messages/busy lidos uma vez na restauração, de propósito
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [logged, abrirConversa, definirConvId]);
+
+  // Reconexão: recupera o estado real sem apagar o que só existe nesta
+  // tela (resposta local/cancelada ainda não persistida). Tela vazia
+  // relê mensagens + replay; com conversa aberta, o replay mescla os
+  // eventos persistidos e o incompleto já declarado continua honesto.
+  useEffect(() => {
+    const aoVoltarOnline = () => {
+      const id = convIdRef.current;
+      if (!id) return;
+      if (busyRef.current || totalMensagensRef.current > 0) { void replayAtividade(id); return; }
+      void abrirConversa(id);
+    };
     window.addEventListener("online", aoVoltarOnline);
     return () => window.removeEventListener("online", aoVoltarOnline);
-  }, [replayAtividade]);
+  }, [abrirConversa, replayAtividade]);
 
   // sugestões dos artefatos caem no campo de texto (sem enviar sozinho)
   useEffect(() => {
@@ -310,6 +372,8 @@ export default function Home() {
     window.addEventListener("skynet:sugestao", aoSugerir);
     return () => window.removeEventListener("skynet:sugestao", aoSugerir);
   }, []);
+  useEffect(() => { busyRef.current = busy; }, [busy]);
+  useEffect(() => { totalMensagensRef.current = messages.length; }, [messages.length]);
   useEffect(() => { const t = setInterval(() => setPh((p) => (p + 1) % PLACEHOLDERS.length), 6000); return () => clearInterval(t); }, []);
   // o indicador caminha sozinho: análise → geração
   useEffect(() => {
@@ -414,14 +478,18 @@ export default function Home() {
 
   async function gerarImagem() {
     if (!imgPrompt || imgPrompt.trim().length < 3 || imgBusy) return;
+    const ctl = new AbortController();
+    midiaAbortRef.current = ctl;
     setImgBusy(true);
     setMessages((prev) => [...prev, { role: "user", text: "Criar imagem: " + imgPrompt.trim() }, { role: "assistant", text: "", image: null, imgBusy: true }]);
     setPlusOpen(false);
     try {
       // nunca chamar o Render direto (ele exige AGENT_TOKEN); usa o backend, que tem fila de provedores
-      let d = await api("imagem", { method: "POST", body: { prompt: imgPrompt.trim() } }).catch(() => null);
+      let d = await api("imagem", { method: "POST", body: { prompt: imgPrompt.trim() }, signal: ctl.signal }).catch(() => null);
+      if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
       if (!d || !d.ok) {
-        const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: imgPrompt.trim() } } }).catch(() => null);
+        const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: imgPrompt.trim() } }, signal: ctl.signal }).catch(() => null);
+        if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
         if (ponte && ponte.ok) d = ponte;
       }
       const linkImagem = imagemDeResposta(d);
@@ -433,7 +501,8 @@ export default function Home() {
         return copy;
       });
     } catch (e) {
-      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: "> agente indisponível (dormindo no plano free — tente de novo em 1 min)" }; return copy; });
+      const cancelada = ctl.signal.aborted || e?.name === "AbortError";
+      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: cancelada ? "Geração de imagem cancelada." : "> agente indisponível (dormindo no plano free — tente de novo em 1 min)", imgBusy: false, cancelada }; return copy; });
     }
     setImgPrompt(null);
     setImgBusy(false);
@@ -442,13 +511,16 @@ export default function Home() {
   async function gerarVideo() {
     if (!vidPrompt || vidPrompt.trim().length < 3 || vidBusy) return;
     const descricao = vidPrompt.trim();
+    const ctl = new AbortController();
+    midiaAbortRef.current = ctl;
     setVidBusy(true);
     setMessages((prev) => [...prev, { role: "user", text: "Criar vídeo: " + descricao }, { role: "assistant", text: "Gerando vídeo… pode levar até ~2 min.", video: null, imgBusy: true }]);
     setPlusOpen(false);
     try {
       // função `video` (Cosmos3 Nano): se a conta não tiver o endpoint
       // provisionado, ela devolve erro claro — mostramos como veio, sem fingir.
-      const d = await api("video", { method: "POST", body: { prompt: descricao, aspect_ratio: "16:9" }, timeoutMs: 130000 }).catch(() => null);
+      const d = await api("video", { method: "POST", body: { prompt: descricao, aspect_ratio: "16:9" }, timeoutMs: 130000, signal: ctl.signal }).catch(() => null);
+      if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
       setMessages((prev) => {
         const copy = [...prev];
         const last = copy[copy.length - 1];
@@ -456,8 +528,9 @@ export default function Home() {
         else copy[copy.length - 1] = { ...last, text: "> " + (d?.error || d?.erro || "falha ao gerar vídeo"), imgBusy: false };
         return copy;
       });
-    } catch {
-      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: "> vídeo indisponível agora — tente de novo em instantes", imgBusy: false }; return copy; });
+    } catch (e) {
+      const cancelada = ctl.signal.aborted || e?.name === "AbortError";
+      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: cancelada ? "Geração de vídeo cancelada." : "> vídeo indisponível agora — tente de novo em instantes", imgBusy: false, cancelada }; return copy; });
     }
     setVidPrompt(null);
     setVidBusy(false);
@@ -579,6 +652,8 @@ export default function Home() {
       },
     ]);
     gerenteRef.current = criarGerenciador();
+    const geracao = geracaoRef.current.iniciar();
+    busyRef.current = true;
     setBusy(true);
     canceladoRef.current = false;
     setFase(anexos.some((a) => /^image\//.test(a.tipo || "")) ? "imagem"
@@ -640,7 +715,7 @@ export default function Home() {
         ferramenta: "navegar",
         titulo: "Navegando no site",
         detalhe: alvo || "procurando o site",
-        entrada: JSON.stringify(alvo ? { url: alvo } : { consulta: text.slice(0, 120) }),
+        entrada: alvo || text.slice(0, 120),
         estado: "executando",
         fontes: [],
         ms: 0,
@@ -742,7 +817,7 @@ export default function Home() {
         fundamentada: itens.length,
         traco: aplicarEvento(tracoVazio(), { tipo: "abrir", chave: "fontes", detalhe: `${itens.length} fontes lidas` }),
       }]);
-      setBusy(true);
+      if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = true; setBusy(true); }
       await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: abortRef.current?.signal }, {
         // a resposta fundamentada é uma execução real: sem onAtividade os
         // eventos dela eram descartados e só apareciam (talvez) no replay
@@ -778,7 +853,7 @@ export default function Home() {
           return copy;
         }),
       }).catch(() => {});
-      setBusy(false);
+      if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
     };
 
     if (!opcoes.continuar) {
@@ -871,13 +946,16 @@ export default function Home() {
         const passo = {
           chave,
           ferramenta: toolEv.tool || "",
-          titulo: toolEv.titulo || rotuloDoPasso(toolEv.tool),
-          detalhe: toolEv.detalhe || "",
-          entrada: toolEv.entrada || last.entrada || "",
-          saida: toolEv.saida || "",
+          titulo: textoLegivel(toolEv.titulo) || rotuloDoPasso(toolEv.tool),
+          // entrada/saída/detalhe do backend podem vir como JSON bruto
+          // da ação: só texto legível entra na trilha (ver textoLegivel)
+          detalhe: textoLegivel(toolEv.detalhe),
+          entrada: textoLegivel(toolEv.entrada),
+          saida: textoLegivel(toolEv.saida),
           estado: toolEv.status || "executando",
           ms: toolEv.ms || 0,
-          erro: toolEv.erro || "",
+          erro: textoLegivel(toolEv.erro),
+          quando: toolEv.quando || Date.now(),
           fontes: Array.isArray(toolEv.fontes) ? toolEv.fontes : [],
         };
         const anterior = passos.findIndex((p) => p.ferramenta === passo.ferramenta && p.estado === "executando");
@@ -1032,7 +1110,7 @@ export default function Home() {
         return copy;
       }),
       onDone: (info) => {
-        if (info.conversationId) convIdRef.current = info.conversationId;
+        if (info.conversationId) definirConvId(info.conversationId);
         stream1Ativo = false;
         setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid);
@@ -1089,7 +1167,7 @@ export default function Home() {
         void replayAtividade(convIdRef.current);
       },
       onIncompleto: (motivo) => {
-        setBusy(false);
+        if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
         setMessages((prev) => {
           const copy = [...prev];
           const last = copy[copy.length - 1];
@@ -1186,8 +1264,8 @@ export default function Home() {
         if (/limite/i.test(message)) setLimitHit(true);
       },
     });
-    setBusy(false);
-  }, [draft, busy, model, inteligencia, catalogo, say, prints]);
+    if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
+  }, [draft, busy, model, inteligencia, catalogo, say, prints, definirConvId]);
 
   // Ditado: Whisper local (transformers.js) com o reconhecedor do navegador como reserva.
   const stopMic = useCallback(() => {
@@ -1266,7 +1344,12 @@ export default function Home() {
 
   const pick = (label) => {
     setActive(label);
-    if (label === "Novo chat") { convIdRef.current = null; setMessages([]); }
+    if (label === "Novo chat") {
+      // parar antes de limpar: stream antigo não escreve na conversa nova
+      if (busyRef.current || imgBusy || vidBusy) pararGeracao();
+      definirConvId(null);
+      setMessages([]);
+    }
     else if (label === "Codex") navigate("/codex");
     else if (["Indique e Ganhe", "Monetize com SKYNETchat", "Imagens", "Conversas em grupo", "Projetos"].includes(label)) soon(label);
   };
@@ -1408,7 +1491,7 @@ export default function Home() {
       const prefCmd = payloadInteligencia(inteligenciaRef.current, catalogo, model);
       const r = await askOnce({ conversationId: convIdRef.current, content: contexto, model: prefCmd.model, modo: prefCmd.modo });
       if (!r.ok) { setMessages((m) => [...m, { role: "assistant", text: r.erro }]); return; }
-      if (r.conversationId) convIdRef.current = r.conversationId;
+      if (r.conversationId) definirConvId(r.conversationId);
       setMessages((m) => [...m, { role: "assistant", text: r.texto || "(sem texto)" }]);
     };
     if (comando.nome === "ferramentas") {
@@ -1434,7 +1517,7 @@ export default function Home() {
       return;
     }
     say(`Comando /${comando.nome} nao existe.\n${ajudaComandos()}`);
-  }, [model, catalogo, say]);
+  }, [model, catalogo, say, definirConvId]);
 
   const enviar = useCallback((event) => {
     const comando = parseCommand(draft);
@@ -1491,11 +1574,18 @@ export default function Home() {
   }, [send]);
 
   const pararGeracao = useCallback(() => {
-    // cancela de verdade: aborta o fetch do stream (o onAbort marca a
-    // mensagem como interrompida e fecha as etapas em andamento).
+    // cancela de verdade: aborta o stream do chat (o onAbort marca a
+    // mensagem como cancelada, nunca falhou) e a geração de imagem/vídeo.
+    // Invalidar a geração impede o envio antigo de desligar o estado
+    // "gerando" de um envio novo feito logo em seguida.
     canceladoRef.current = true;
+    geracaoRef.current.invalidar();
     abortRef.current?.abort();
+    midiaAbortRef.current?.abort();
+    busyRef.current = false;
     setBusy(false);
+    setImgBusy(false);
+    setVidBusy(false);
     setFase("pensando");
     say("Tarefa cancelada. O que já chegou continua na conversa.");
   }, [say]);
@@ -1523,29 +1613,24 @@ export default function Home() {
       <BannerCookies />
       <Sidebar
         open={open} onClose={() => setOpen(false)} active={active} onSelect={pick}
-        logged={logged} onLogout={async () => { await supabase.auth.signOut(); setLogged(false); setActive("Novo chat"); say("Sessão encerrada."); }}
+        logged={logged} onLogout={async () => { await supabase.auth.signOut(); definirConvId(null); setMessages([]); setLogged(false); setActive("Novo chat"); say("Sessão encerrada."); }}
         say={say}
         onOpenConv={async (id) => {
-          setCarregandoConversa(true);
-          const data = await api(`conversations?id=${id}`)
-            .catch(() => ({ ok: false }))
-            .finally(() => setCarregandoConversa(false));
-          if (data.ok && Array.isArray(data.messages)) {
-            convIdRef.current = id;
-            setMessages(data.messages.map((m) => {
-              const midia = m.payload?.midia;
-              const quadro = m.payload?.quadro;
-              return {
-                role: m.role,
-                id: m.id ?? null,
-                text: m.content,
-                created_at: m.created_at,
-                ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
-              };
-            }));
-            setOpen(false);
-            void replayAtividade(id);
-          } else say("Não foi possível abrir a conversa.");
+          // trocar de conversa gerando: para antes, senão o stream antigo
+          // escreve etapas na última mensagem da conversa nova
+          if (busyRef.current || imgBusy || vidBusy) pararGeracao();
+          const resultado = await abrirConversa(id);
+          if (resultado === "ok") setOpen(false);
+          else if (resultado === "rede") say("Sem conexão para abrir a conversa. Tente de novo ao reconectar.");
+          else if (resultado === "nao-encontrada") say("Esta conversa não existe mais.");
+          else say("Não foi possível abrir a conversa.");
+        }}
+        onDeleteConv={(id) => {
+          if (convIdRef.current === id) {
+            if (busyRef.current || imgBusy || vidBusy) pararGeracao();
+            definirConvId(null); setMessages([]);
+          }
+          say("Conversa excluída.");
         }}
         draftFill={(text) => { setDraft(text); setOpen(false); }}
       />
@@ -1717,7 +1802,8 @@ export default function Home() {
               <article key={index} className={`bubble ${message.role}${message.image ? " with-img" : ""}`}>
                 <div className="bubble-meta">
                   <span className={`bubble-quem ${message.role}`}>{message.role === "assistant" ? "SKYNET" : "Você"}</span>
-                  {message.role === "assistant" && message.fase && message.fase !== "ocioso" && (
+                  {message.role === "assistant" && message.fase && message.fase !== "ocioso" &&
+                    !(message.atividadeEventos?.eventos?.length > 0) && (
                     <StreamingStatus
                       fase={message.fase}
                       segundos={message.secs || 0}
@@ -1747,7 +1833,8 @@ export default function Home() {
                   </>
                 ) : (
                   <>
-                    {message.role === "assistant" && message.atividades && message.atividades.length > 0 && (
+                    {message.role === "assistant" && message.atividades && message.atividades.length > 0 &&
+                      !(message.atividadeEventos?.eventos?.length > 0) && (
                       <ActivityTimeline
                         atividades={message.atividades}
                         resumo={message.resumoAtividades}
@@ -1773,7 +1860,9 @@ export default function Home() {
                         compacto
                       />
                     )}
-                    {message.role === "assistant" && !(message.atividadeEventos?.eventos?.length > 0) && message.passos && message.passos.length > 0 && (() => {
+                    {message.role === "assistant" && !(message.atividadeEventos?.eventos?.length > 0) &&
+                      !(message.atividades && message.atividades.length > 0) &&
+                      message.passos && message.passos.length > 0 && (() => {
                       const viva = message.passos.some((p) => p.estado === "executando");
                       const progresso = progressoExecucao(message.passos);
                       const total = progresso.total;
@@ -1814,7 +1903,9 @@ export default function Home() {
                           </button>
                           {aberto && (
                             <ol className="trilha-passos">
-                              {message.passos.map((p, i) => (
+                              {[...message.passos]
+                                .sort((a, b) => (a.quando ?? 0) - (b.quando ?? 0))
+                                .map((p, i) => (
                                 <li key={i} className={`trilha-passo ${p.estado}`}>
                                   <span className="trilha-marca" aria-hidden="true">
                                     <span className="trilha-icone">
@@ -1833,10 +1924,10 @@ export default function Home() {
                                       {p.estado === "falhou" ? <em className="trilha-tempo erro">falhou</em> : null}
                                       {p.estado === "cancelada" ? <em className="trilha-tempo erro">cancelada</em> : null}
                                     </div>
-                                    {p.detalhe ? <p className="trilha-detalhe">{p.detalhe}</p> : null}
-                                    {p.entrada ? <code className="trilha-codigo">{p.entrada}</code> : null}
-                                    {p.saida ? <p className="trilha-saida">{p.saida}</p> : null}
-                                    {p.estado === "falhou" && p.erro ? <p className="trilha-erro">{p.erro}</p> : null}
+                                    {textoLegivel(p.detalhe) ? <p className="trilha-detalhe">{textoLegivel(p.detalhe)}</p> : null}
+                                    {textoLegivel(p.entrada) ? <code className="trilha-codigo">{textoLegivel(p.entrada)}</code> : null}
+                                    {textoLegivel(p.saida) ? <p className="trilha-saida">{textoLegivel(p.saida)}</p> : null}
+                                    {p.estado === "falhou" && textoLegivel(p.erro) ? <p className="trilha-erro">{textoLegivel(p.erro)}</p> : null}
                                     {p.fontes && p.fontes.length > 0 && (
                                       <span className="fontes-chips">
                                         {p.fontes.map((f, j) => (
@@ -1931,7 +2022,7 @@ export default function Home() {
                           ?? (message.devtool.mb ? `${message.devtool.mb} MB · ${message.devtool.gb} GB` : null)
                           ?? (message.devtool.camelCase ? `camelCase: ${message.devtool.camelCase}\nsnake_case: ${message.devtool.snake_case}\nkebab-case: ${message.devtool["kebab-case"]}\nPascalCase: ${message.devtool.PascalCase}` : null)
                           ?? (message.devtool.palavras !== undefined ? `${message.devtool.palavras} palavras · ${message.devtool.caracteres} caracteres · ${message.devtool.linhas} linha(s)` : null)
-                          ?? JSON.stringify(message.devtool, null, 2)
+                          ?? "Resultado estruturado pronto — use copiar para ver o conteúdo completo."
                         }</pre>
                       </div>
                     )}
@@ -2019,7 +2110,7 @@ export default function Home() {
                     {message.role === "assistant" && message.notaInteligencia && (
                       <p className="nota-inteligencia" role="note">{message.notaInteligencia}</p>
                     )}
-                    {message.role === "assistant" && busy && index === messages.length - 1 && (
+                    {message.role === "assistant" && (busy || imgBusy || vidBusy) && index === messages.length - 1 && (
                       <GenerationControls gerando aoParar={pararGeracao} />
                     )}
                     {message.role === "assistant" && !busy && (message.erroStream || message.incompleto) && (
@@ -2430,14 +2521,16 @@ export default function Home() {
         ) : (
           <button type="button" className="icon-btn muted" aria-label="Gravar áudio" onClick={toggleMic}><IconMic /></button>
         )}
-        {busy ? (
+        {(busy || imgBusy || vidBusy) ? (
           <button
             type="button"
             className="dock-send cancelar"
-            aria-label="Cancelar o envio"
+            aria-label="Parar a geração"
+            title="Parar a geração"
             onClick={pararGeracao}
           >
             <IconStop width={14} height={14} />
+            <span>parar</span>
           </button>
         ) : (
           <button

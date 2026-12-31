@@ -1,6 +1,7 @@
 // Ligação real com o backend Supabase (Edge Functions + Auth + Realtime).
 import { createClient } from "@supabase/supabase-js";
 import { cacheSWR, esperaBackoff, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
+import { criarFiltroDuplicadosStream } from "./stream-dedup.js";
 
 export { imagemDeResposta } from "./conexao.js";
 
@@ -145,6 +146,9 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
   let recebeuAlgo = false; // qualquer evento (ferramenta etc.): repetir duplicaria a tela
   let terminou = false;
   let eventoAtual = null; // linha "event:" do SSE (Responses API)
+  // o mesmo token/fim/erro chega em dois protocolos (canônico + AI SDK/
+  // legado): o filtro entrega cada um uma vez só (ver stream-dedup.js)
+  const filtro = criarFiltroDuplicadosStream();
 
   // Eventos canônicos da Responses API: repassa ao gerenciador da interface
   // e mantém o texto fluindo pelo mesmo caminho de antes.
@@ -156,7 +160,10 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
     handlers.onEvento?.({ ...ev, type: tipo });
     if (tipo === "response.output_text.delta" && (ev.delta ?? ev.text)) {
       recebeu = true;
-      handlers.onDelta(String(ev.delta ?? ev.text));
+      const texto = String(ev.delta ?? ev.text);
+      if (filtro.deltaCanonico(texto)) handlers.onDelta(texto);
+    } else if (tipo !== "response.output_text.delta") {
+      filtro.outroQuadro();
     }
     if (tipo === "response.output_text.done" && !recebeu) {
       recebeu = true;
@@ -164,12 +171,17 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
     }
     if (tipo === "response.completed") {
       terminou = true;
-      handlers.onDone({ conversationId: ev.response?.conversation_id ?? null, model: ev.response?.model ?? null });
+      if (filtro.done()) {
+        handlers.onDone({
+          conversationId: ev.response?.conversation_id ?? ev.response?.id ?? null,
+          model: ev.response?.model ?? null,
+        });
+      }
     }
     if (tipo === "response.failed" || tipo === "response.incomplete" || tipo === "error") {
       const msg = ev.response?.error?.message || ev.message || ev.error?.message
         || (tipo === "response.incomplete" ? "A resposta ficou incompleta." : "A geração falhou.");
-      handlers.onError(String(msg));
+      if (filtro.erro()) handlers.onError(String(msg));
     }
     return true;
   };
@@ -205,12 +217,20 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
           recebeuAlgo = true;
           if (despachaCanonico(ev, eventoAtual)) { eventoAtual = null; continue; }
           eventoAtual = null;
+          // quadro interno de métrica (skynet.usage etc.) não é texto nem
+          // etapa: ignorar inteiro, nunca vazar JSON na conversa
+          if (typeof ev?.type === "string" && ev.type.startsWith("skynet.")) { filtro.outroQuadro(); continue; }
+          if (!ev || typeof ev !== "object") { filtro.outroQuadro(); continue; }
           if (ev.atividade && handlers.onAtividade) handlers.onAtividade(ev.atividade);
           if (ev.tool && handlers.onTool) handlers.onTool(ev);
           if (ev.imagem && handlers.onImage) handlers.onImage(String(ev.imagem));
-          if (ev.delta) { recebeu = true; handlers.onDelta(String(ev.delta)); }
-          if (ev.done) { terminou = true; handlers.onDone({ conversationId: ev.conversationId ?? null, model: ev.model }); }
-          if (ev.error) handlers.onError(String(ev.error));
+          if (ev.delta) {
+            recebeu = true;
+            const texto = String(ev.delta);
+            if (filtro.deltaSimples(texto)) handlers.onDelta(texto);
+          } else filtro.outroQuadro();
+          if (ev.done) { terminou = true; if (filtro.done()) handlers.onDone({ conversationId: ev.conversationId ?? null, model: ev.model }); }
+          if (ev.error && filtro.erro()) handlers.onError(String(ev.error));
         } catch { /* quadro parcial */ }
         continue;
       }
@@ -221,9 +241,17 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
       try {
         if (tipo === "0") {
           const bruto = JSON.parse(corpo);
-          if (!despachaCanonico(bruto)) { recebeu = true; handlers.onDelta(bruto); }
+          if (!despachaCanonico(bruto)) {
+            // 0: é texto; objeto desconhecido aqui é quadro interno, não
+            // resposta — nunca concatenar JSON/[object Object] no chat
+            if (typeof bruto === "string" && bruto) {
+              recebeu = true;
+              if (filtro.deltaSimples(bruto)) handlers.onDelta(bruto);
+            } else filtro.outroQuadro();
+          }
         }
         else if (tipo === "2") {
+          filtro.outroQuadro();
           const itens = JSON.parse(corpo);
           for (const it of (Array.isArray(itens) ? itens : [itens])) {
             if (!it) continue;
@@ -259,12 +287,12 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
             }
           }
         }
-        else if (tipo === "3") handlers.onError(String(JSON.parse(corpo)));
+        else if (tipo === "3") { if (filtro.erro()) handlers.onError(String(JSON.parse(corpo))); }
         else if (tipo === "d") {
           const meta = JSON.parse(corpo) || {};
           terminou = true;
-          handlers.onDone(meta.messageMetadata ?? meta);
-        }
+          if (filtro.done()) handlers.onDone(meta.messageMetadata ?? meta);
+        } else filtro.outroQuadro();
       } catch { /* quadro parcial */ }
     }
   }

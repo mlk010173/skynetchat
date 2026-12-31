@@ -7,6 +7,7 @@ import {
   normalizarFontes,
   progressoExecucao,
   tentativasDe,
+  textoLegivel,
 } from "./execucao.js";
 
 describe("modelo usado", () => {
@@ -78,5 +79,36 @@ describe("fontes", () => {
       { url: "https://b.com/2", titulo: "B" },
     ]);
     expect(mescladas.map((f) => f.titulo)).toEqual(["A", "B"]);
+  });
+});
+
+describe("frente A: progresso com erro e JSON bruto", () => {
+  it("divisão por zero: 1 etapa com erro não é 100% concluída", () => {
+    const prog = progressoExecucao([{ ferramenta: "calcular", estado: "falhou" }]);
+    expect(prog.percentual).toBe(99);
+    expect(prog.feitas).toBe(0);
+    expect(prog.falharam).toBe(1);
+    expect(prog.concluido).toBe(false);
+    expect(prog.rotulo).toContain("0 concluídas");
+    expect(prog.rotulo).toContain("1 com erro");
+  });
+
+  it("100% só quando tudo concluiu e nada executa", () => {
+    expect(progressoExecucao([{ estado: "concluida" }]).percentual).toBe(100);
+    expect(progressoExecucao([
+      { estado: "concluida" }, { estado: "executando" },
+    ]).percentual).toBe(50);
+    expect(progressoExecucao([
+      { estado: "concluida" }, { estado: "cancelada" },
+    ]).percentual).toBe(99);
+  });
+
+  it("textoLegivel esconde JSON bruto e extrai campo humano", () => {
+    expect(textoLegivel('{"consulta":"dólar hoje"}')).toBe("dólar hoje");
+    expect(textoLegivel('{"acao":"pesquisar","payload":{"x":1}}')).toBe("");
+    expect(textoLegivel('[{"a":1}]')).toBe("");
+    expect(textoLegivel({ consulta: "x" })).toBe("");
+    expect(textoLegivel("texto normal {com chaves}")).toBe("texto normal {com chaves}");
+    expect(textoLegivel(null)).toBe("");
   });
 });

@@ -205,3 +205,42 @@ describe("resumo seguro, duração e citações", () => {
     expect(est.atividades.map((a) => a.chave)).toEqual(expect.arrayContaining(["codigo", "arquivos"]));
   });
 });
+
+describe("frente A: deltas não viram etapas, terminal consistente", () => {
+  it("497 deltas de texto viram uma etapa só (não 497)", () => {
+    const g = ger();
+    g.aplicar({ type: "response.created" });
+    for (let i = 0; i < 497; i++) {
+      g.aplicar({ type: "response.output_text.delta", delta: "x" });
+    }
+    const preparando = g.ler().atividades.filter((a) => a.chave === "preparando");
+    expect(preparando).toHaveLength(1);
+    expect(g.ler().texto).toHaveLength(497);
+    expect(g.ler().atividades.length).toBeLessThanOrEqual(3);
+  });
+
+  it("incompleto e erro fecham a etapa ativa sem marcar concluída", () => {
+    const g = ger();
+    g.aplicar({ type: "response.created" });
+    g.aplicar({ type: "response.output_text.delta", delta: "metade" });
+    g.aplicar({ type: "response.incomplete", response: {} });
+    expect(g.ler().atividades.some((a) => a.estado === "ativo")).toBe(false);
+    expect(g.ler().atividades.find((a) => a.chave === "preparando").estado).toBe("incompleto");
+
+    const g2 = ger();
+    g2.aplicar({ type: "response.created" });
+    g2.aplicar({ type: "error", message: "caiu" });
+    expect(g2.ler().atividades.some((a) => a.estado === "ativo")).toBe(false);
+  });
+
+  it("linhaDoTempo é cronológica mesmo com lista newest-first", () => {
+    const estado = {
+      terminadoEm: 5000,
+      atividades: [
+        { chave: "preparando", rotulo: "Preparando", estado: "concluido", inicio: 3000, fim: 4000 },
+        { chave: "pensando", rotulo: "Pensando", estado: "concluido", inicio: 1000, fim: 2000 },
+      ],
+    };
+    expect(linhaDoTempo(estado).map((a) => a.chave)).toEqual(["pensando", "preparando"]);
+  });
+});

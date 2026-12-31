@@ -2656,3 +2656,37 @@
 /* alvo de toque de 44px sem mexer no visual de 26px do botão de expandir o campo */
 .m-campo .dock-expandir { position: relative; }
 .m-campo .dock-expandir::after { content: ""; position: absolute; inset: -9px; }
+
+/* Frente B · cancelar alcançável: botão parar com texto visível no
+   composer (antes era só um ícone de 38px, fácil de perder no mobile) */
+.m-barra .dock-send.cancelar{
+  width:auto; min-width:76px; height:38px; padding:0 12px;
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  color:#fca5a5; font:600 12.5px/1 inherit;
+}
+.dock-send.cancelar span{ letter-spacing:.02em; }
+
+/* Frente B · histórico: abrir + excluir na mesma linha, alvo de toque
+   de 40px e confirmação em dois toques sem sair da lista */
+.hist-item{ display:flex; align-items:stretch; gap:4px; }
+.hist-item .hist-abrir{ flex:1; min-width:0; }
+.hist-excluir{
+  flex:none; width:40px; min-height:40px; align-self:center;
+  display:grid; place-items:center; border:0; border-radius:9px;
+  background:transparent; color:var(--sk-fg-3); cursor:pointer;
+}
+.hist-excluir:hover,.hist-excluir:focus-visible{ background:rgba(220,38,38,.12); color:#fca5a5; }
+.hist-confirmar{ flex:none; display:flex; align-items:center; gap:4px; }
+.hist-excluir-sim,.hist-excluir-nao{
+  min-height:40px; padding:0 10px; border-radius:9px; cursor:pointer;
+  font:600 12px/1 inherit; border:1px solid rgba(127,127,127,.25);
+  background:transparent; color:var(--sk-fg-2);
+}
+.hist-excluir-sim{ background:rgba(220,38,38,.16); border-color:rgba(220,38,38,.45); color:#fca5a5; }
+.hist-excluir-sim:disabled,.hist-excluir-nao:disabled{ opacity:.55; cursor:wait; }
+.hist-erro{ color:#fca5a5; }
+.hist-aviso{ font-size:11.5px; }
+.hist-retry{
+  border:0; background:none; padding:0; cursor:pointer;
+  color:inherit; font:inherit; text-decoration:underline;
+}

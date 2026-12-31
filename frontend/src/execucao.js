@@ -35,6 +35,40 @@ export function tentativasDe(evento) {
 }
 
 const ESTADOS_FINAIS = new Set(["concluida", "concluido", "falhou", "erro", "cancelada", "incompleto"]);
+const ESTADOS_CONCLUIDOS = new Set(["concluida", "concluido"]);
+
+/**
+ * Texto seguro para a interface: string legível ou "".
+ * Objeto/array e JSON bruto de ação (ex.: entrada da ferramenta
+ * `{"consulta":"…"}`) nunca vão para a tela como estão — de um JSON
+ * só sai um campo humano conhecido (consulta, url, título, erro…);
+ * sem campo humano, devolve "" e quem chama esconde o bloco.
+ */
+const CAMPOS_HUMANOS = [
+  "consulta", "query", "q", "pedido", "url", "titulo", "title",
+  "mensagem", "message", "erro", "error", "detalhe", "resumo",
+  "nome", "name", "cmd", "comando", "texto", "text",
+];
+export function textoLegivel(valor) {
+  if (typeof valor !== "string") return "";
+  const t = valor.trim();
+  if (!t) return "";
+  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(t);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const campo of CAMPOS_HUMANOS) {
+          const v = parsed[campo];
+          if (typeof v === "string" && v.trim()) return v.trim();
+        }
+      }
+      return ""; // JSON sem campo humano: não exibir
+    } catch {
+      return t; // não era JSON de verdade (ex.: código/texto com chaves)
+    }
+  }
+  return t;
+}
 
 /**
  * Progresso honesto a partir das etapas reais.
@@ -45,22 +79,44 @@ export function progressoExecucao(passos = [], atividades = []) {
   const itens = [
     ...(Array.isArray(passos) ? passos : []).map((p) => p?.estado),
     ...(Array.isArray(atividades) ? atividades : []).map((a) => a?.estado),
-  ].filter(Boolean);
+  ].filter(Boolean).map(String);
   const total = itens.length;
-  const feitas = itens.filter((e) => ESTADOS_FINAIS.has(String(e))).length;
+  // "feitas" é só o que concluiu: etapa que falhou/cancelou é final para
+  // a barra andar, mas nunca vira "concluída" nem 100% (divisão por zero
+  // com 1 etapa e erro mostrava "100% · 1 concluída").
+  const feitas = itens.filter((e) => ESTADOS_CONCLUIDOS.has(e)).length;
+  const finais = itens.filter((e) => ESTADOS_FINAIS.has(e)).length;
+  const falharam = itens.filter((e) => e === "falhou" || e === "erro").length;
+  const canceladas = itens.filter((e) => e === "cancelada" || e === "cancelado").length;
   const executando = itens.some((e) => e === "executando" || e === "ativo");
-  const falhou = itens.some((e) => e === "falhou" || e === "erro");
+  const falhou = falharam > 0;
+  const tudoConcluido = total > 0 && feitas === total && !executando;
+  const percentual = total === 0
+    ? null
+    : tudoConcluido
+      ? 100
+      : Math.min(99, Math.round((finais / total) * 100));
+  const rotulo = total === 0
+    ? "aguardando o servidor"
+    : executando
+      ? `etapa ${Math.min(finais + 1, total)} de ${total}`
+      : [
+          `${total} etapa${total === 1 ? "" : "s"}`,
+          `${feitas} concluída${feitas === 1 ? "" : "s"}`,
+          falharam ? `${falharam} com erro` : null,
+          canceladas ? `${canceladas} cancelada${canceladas === 1 ? "" : "s"}` : null,
+        ].filter(Boolean).join(" · ");
   return {
     total,
     feitas,
+    finais,
+    falharam,
+    canceladas,
     executando,
     falhou,
-    percentual: total > 0 ? Math.round((feitas / total) * 100) : null,
-    rotulo: total === 0
-      ? "aguardando o servidor"
-      : executando
-        ? `etapa ${Math.min(feitas + 1, total)} de ${total}`
-        : `${total} etapa${total === 1 ? "" : "s"} · ${feitas} concluída${feitas === 1 ? "" : "s"}`,
+    concluido: tudoConcluido,
+    percentual,
+    rotulo,
   };
 }
 

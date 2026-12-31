@@ -49,8 +49,36 @@ function statusDoTipo(type) {
 }
 
 const texto = (v) => {
-  const s = typeof v === "string" ? v.trim() : v == null ? "" : String(v).trim();
-  return s || null;
+  if (typeof v === "string") return v.trim() || null;
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return null; // objeto/array/bool: nunca "[object Object]" na interface
+};
+
+// Título/mensagem/erro que chegam como JSON bruto de ação
+// (ex.: '{"consulta":"…"}') não vão para a tela: só um campo humano
+// conhecido sai dele; sem campo humano, o texto some (null).
+const CAMPOS_HUMANOS = [
+  "titulo", "title", "mensagem", "message", "erro", "error",
+  "consulta", "query", "pedido", "detalhe", "resumo", "nome", "url",
+];
+const textoLegivel = (v) => {
+  const t = texto(v);
+  if (!t) return null;
+  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(t);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const campo of CAMPOS_HUMANOS) {
+          const humano = texto(parsed[campo]);
+          if (humano) return humano;
+        }
+      }
+      return null;
+    } catch {
+      return t; // não era JSON de verdade
+    }
+  }
+  return t;
 };
 
 // timestamp aceito: ms (número), segundos (número < 1e11) ou string ISO.
@@ -102,8 +130,8 @@ export function validarEvento(bruto) {
       agent_id: texto(bruto.agent_id ?? bruto.agentId),
       type,
       status,
-      title: texto(bruto.title ?? bruto.titulo),
-      message: texto(bruto.message ?? bruto.mensagem),
+      title: textoLegivel(bruto.title ?? bruto.titulo),
+      message: textoLegivel(bruto.message ?? bruto.mensagem),
       icon: texto(bruto.icon ?? bruto.icone),
       timestamp: timestampMs(bruto.timestamp ?? bruto.ts),
       seq,
@@ -150,11 +178,13 @@ export function aplicarEvento(estado, bruto) {
       evento.conversation_id !== base.conversationId) return base;
   if (base.taskId && evento.task_id && evento.task_id !== base.taskId) return base;
   if (base.eventos.some((e) => e.event_id === evento.event_id)) return base;
-  // Terminal do agente é único por tipo+tarefa: cancelamento local e o
-  // persistido (event_id diferente) não duplicam o desfecho no replay.
+  // Terminal do agente é único por tarefa, de qualquer tipo: o primeiro
+  // desfecho vence. Cancelamento local + persistido não duplicam, e um
+  // completed tardio nunca contradiz um cancelled/failed já registrado
+  // (nem o contrário) — nada de "concluída + falhou" no mesmo feed.
   const TERMINAIS_AGENTE = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
   if (TERMINAIS_AGENTE.has(evento.type) && base.eventos.some((e) =>
-    e.type === evento.type && (e.task_id ?? null) === (evento.task_id ?? null))) return base;
+    TERMINAIS_AGENTE.has(e.type) && (e.task_id ?? null) === (evento.task_id ?? null))) return base;
   const eventos = [...base.eventos, evento].sort(compararEventos);
   return {
     conversationId: base.conversationId ?? evento.conversation_id,
@@ -208,7 +238,7 @@ export function mesclarHistorico(estado, eventosPersistidos) {
   const ids = new Set(base.eventos.map((e) => e.event_id));
   const terminais = new Set(base.eventos
     .filter((e) => TERMINAIS_AGENTE.has(e.type))
-    .map((e) => `${e.type}|${e.task_id ?? ""}`));
+    .map((e) => `${e.task_id ?? ""}`));
   const novos = [];
   for (const bruto of Array.isArray(eventosPersistidos) ? eventosPersistidos : []) {
     const { ok, evento } = validarEvento(bruto);
@@ -217,7 +247,7 @@ export function mesclarHistorico(estado, eventosPersistidos) {
         evento.conversation_id !== conversationId) continue;
     if (taskId && evento.task_id && evento.task_id !== taskId) continue;
     if (ids.has(evento.event_id)) continue;
-    const chaveTerminal = `${evento.type}|${evento.task_id ?? ""}`;
+    const chaveTerminal = `${evento.task_id ?? ""}`;
     if (TERMINAIS_AGENTE.has(evento.type) && terminais.has(chaveTerminal)) continue;
     ids.add(evento.event_id);
     if (TERMINAIS_AGENTE.has(evento.type)) terminais.add(chaveTerminal);
@@ -308,15 +338,21 @@ export function tituloDoTipo(type) {
 // --- Feed derivado -----------------------------------------------------------
 
 const CATEGORIAS_ETAPA = new Set(["tool", "search", "file", "code"]);
+const TERMINAIS_AGENTE_TIPOS = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
 
 // Identidade da etapa para agrupar started/progress/completed/failed.
 function chaveDoEvento(e) {
   const [categoria] = e.type.split(".");
   const m = e.metadata;
-  // Um item de agente/resposta por execução: evento local (cancelar,
-  // espera) não carrega agent_id e não pode abrir um segundo item
-  // deixando o do backend "running" para sempre.
-  if (categoria === "agent") return "agent";
+  // Um item de fase do agente por execução: evento local (espera) não
+  // carrega agent_id e não pode abrir um segundo item deixando o do
+  // backend "running" para sempre. O TERMINAL é item próprio: ele nasce
+  // no fim e fica no fim do feed cronológico — antes ele atualizava o
+  // item inicial no topo e a timeline parecia newest-first ("Execução
+  // concluída" na primeira linha, etapas embaixo).
+  if (categoria === "agent") {
+    return TERMINAIS_AGENTE_TIPOS.has(e.type) ? "agent-terminal" : "agent";
+  }
   if (categoria === "response") return "response";
   if (CATEGORIAS_ETAPA.has(categoria)) {
     const chamada = texto(m.tool_call_id ?? m.call_id ?? m.step_id ?? m.execution_id);
@@ -328,8 +364,6 @@ function chaveDoEvento(e) {
   // model/memory/connection: cada evento é um item próprio (instantâneo).
   return `${categoria}:${e.event_id}`;
 }
-
-const TERMINAIS_AGENTE_TIPOS = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
 
 // O item "agent" representa a execução inteira, não a fase: o backend
 // emite agent.planning com status completed logo após o started (a fase
@@ -391,7 +425,7 @@ function atualizarItem(item, e) {
     fim,
     duracaoMs: fim != null && item.inicio != null && fim >= item.inicio ? fim - item.inicio : null,
     erro: status === "failed"
-      ? (texto(e.metadata.error ?? e.metadata.erro) ?? e.message ?? item.erro)
+      ? (textoLegivel(e.metadata.error ?? e.metadata.erro) ?? e.message ?? item.erro)
       : item.erro,
     eventos: [...item.eventos, e.event_id],
     ultimoSeq: e.seq ?? item.ultimoSeq,
@@ -409,7 +443,10 @@ function atualizarItem(item, e) {
  * item em execução (nunca concluído enquanto executa).
  */
 export function itensFeed(estado) {
-  const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
+  // cronológico sempre (seq/timestamp crescente), mesmo se o estado
+  // chegou newest-first de um replay — o feed nunca inverte a ordem
+  const eventos = [...(estado && Array.isArray(estado.eventos) ? estado.eventos : [])]
+    .sort(compararEventos);
   const itens = [];
   const abertos = new Map(); // chave -> índice em itens
   const instancias = new Map(); // chave -> quantos itens já abertos
@@ -433,7 +470,7 @@ export function itensFeed(estado) {
     instancias.set(chave, instancia);
     const item = novoItem(e, chave, instancia);
     if (item.status === "failed") {
-      item.erro = texto(e.metadata.error ?? e.metadata.erro) ?? e.message;
+      item.erro = textoLegivel(e.metadata.error ?? e.metadata.erro) ?? e.message;
     }
     itens.push(item);
     if (!FINAIS.has(item.status)) abertos.set(chave, itens.length - 1);
@@ -442,14 +479,16 @@ export function itensFeed(estado) {
   // Desfecho do agente encerra o que ficou aberto: em cancelamento/falha,
   // tudo; em conclusão, só itens instantâneos (model/memory/connection) —
   // ferramenta em execução continua aberta (nunca concluída enquanto executa).
-  const CATEGORIAS_INSTANTANEAS = new Set(["model", "memory", "connection"]);
+  const CATEGORIAS_INSTANTANEAS = new Set(["model", "memory", "connection", "response"]);
   const finalAgente = [...eventos].reverse()
     .find((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
   if (finalAgente) {
     for (let i = 0; i < itens.length; i++) {
       const item = itens[i];
-      if (item.categoria === "agent" || !ATIVOS.has(item.status)) continue;
-      if (finalAgente.type === "agent.completed" &&
+      if (item.chave === "agent-terminal" || !ATIVOS.has(item.status)) continue;
+      // a fase do agente fecha com o desfecho (o item terminal, no fim
+      // do feed, é quem anuncia o resultado)
+      if (finalAgente.type === "agent.completed" && item.chave !== "agent" &&
           !CATEGORIAS_INSTANTANEAS.has(item.categoria)) continue;
       const fim = finalAgente.timestamp ?? item.fim;
       itens[i] = {
@@ -458,6 +497,25 @@ export function itensFeed(estado) {
         fim,
         duracaoMs: fim != null && item.inicio != null && fim >= item.inicio ? fim - item.inicio : null,
       };
+    }
+    // Terminal "concluída" com etapa ainda rodando é contraditório:
+    // enquanto houver etapa ativa, o item terminal fica processando
+    // (status/progresso já faziam isso; o feed agora também).
+    if (finalAgente.type === "agent.completed") {
+      const etapaRodando = itens.some((i) =>
+        i.chave !== "agent-terminal" && ATIVOS.has(i.status));
+      if (etapaRodando) {
+        const idx = itens.findIndex((i) => i.chave === "agent-terminal");
+        if (idx >= 0) {
+          itens[idx] = {
+            ...itens[idx],
+            status: "running",
+            fim: null,
+            duracaoMs: null,
+            descricao: "aguardando etapa em execução",
+          };
+        }
+      }
     }
   }
   return itens;
@@ -487,9 +545,14 @@ export function statusAtual(estado) {
   // mesmo com a ferramenta já concluída. Ele só manda se for o último
   // evento; havendo item ativo de verdade (agente/etapa/resposta), é ele.
   const INSTANTANEAS = new Set(["model", "memory", "connection"]);
-  const ativosReais = ativos.filter((i) =>
+  let ativosReais = ativos.filter((i) =>
     !INSTANTANEAS.has(i.categoria) ||
     i.eventos[i.eventos.length - 1] === ultimoEvento.event_id);
+  // terminal rebaixado a "running" (etapa ainda executando) não anuncia
+  // o status: quem manda é a etapa que está rodando de verdade
+  if (ativosReais.some((i) => i.chave !== "agent-terminal")) {
+    ativosReais = ativosReais.filter((i) => i.chave !== "agent-terminal");
+  }
   if (ativosReais.length) {
     // Ativo mais recente = o cujo último evento é o mais recente na ordem
     // já ordenada. (Não é maior seq: evento local sem seq — ex.:
@@ -536,7 +599,8 @@ function totalConhecido(eventos) {
   for (const e of eventos) {
     const bruto = e.metadata.total_steps ?? e.metadata.total_etapas ??
       e.metadata.etapas_total ?? e.metadata.total;
-    const n = typeof bruto === "number" ? bruto : Number(bruto);
+    const n = typeof bruto === "number" ? bruto
+      : typeof bruto === "string" && bruto.trim() ? Number(bruto) : NaN;
     if (Number.isFinite(n) && n > 0) total = Math.floor(n);
   }
   return total;
@@ -546,7 +610,8 @@ function percentualExplicito(eventos) {
   let pct = null;
   for (const e of eventos) {
     const bruto = e.metadata.percentual ?? e.metadata.progresso_percentual;
-    const n = typeof bruto === "number" ? bruto : Number(bruto);
+    const n = typeof bruto === "number" ? bruto
+      : typeof bruto === "string" && bruto.trim() ? Number(bruto) : NaN;
     if (Number.isFinite(n) && n >= 0 && n <= 100) pct = Math.round(n);
   }
   return pct;
@@ -571,7 +636,9 @@ export function progressoAtividade(estado) {
   const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
   const itens = itensFeed(estado);
   const etapas = itens.filter((i) => CATEGORIAS_ETAPA.has(i.categoria));
-  const feitas = etapas.filter((i) => FINAIS.has(i.status)).length;
+  const feitas = etapas.filter((i) => i.status === "completed").length;
+  const finais = etapas.filter((i) => FINAIS.has(i.status)).length;
+  const comErro = etapas.filter((i) => i.status === "failed").length;
   const executando = itens.some((i) => ATIVOS.has(i.status));
   const falhou = itens.some((i) => i.status === "failed");
   const total = totalConhecido(eventos);
@@ -584,27 +651,32 @@ export function progressoAtividade(estado) {
 
   let percentual = null;
   if (concluido) percentual = 100;
-  else if (total) percentual = Math.min(99, Math.round((feitas / total) * 100));
+  else if (total) percentual = Math.min(99, Math.round((finais / total) * 100));
   else if (explicito != null) percentual = Math.min(99, explicito);
 
+  const etapasComErro = etapas.filter((i) => i.status === "failed").length;
   const rotulo = !eventos.length
     ? "aguardando o servidor"
     : concluido
-      ? "concluído"
+      ? (etapasComErro
+        ? `concluído · ${etapasComErro} etapa${etapasComErro === 1 ? "" : "s"} com erro`
+        : "concluído")
       : cancelado
         ? "cancelado"
         : falhouExecucao
           ? "falhou"
           : total
-            ? `etapa ${Math.min(feitas + 1, total)} de ${total}`
+            ? `etapa ${Math.min(finais + 1, total)} de ${total}`
             : etapas.length
-              ? `${feitas} de ${etapas.length} etapa${etapas.length === 1 ? "" : "s"} concluída${feitas === 1 ? "" : "s"}`
+              ? `${feitas} de ${etapas.length} etapa${etapas.length === 1 ? "" : "s"} concluída${feitas === 1 ? "" : "s"}${comErro ? ` · ${comErro} com erro` : ""}`
               : "trabalhando";
 
   return {
     percentual,
     determinado: percentual != null,
     feitas,
+    finais,
+    comErro,
     total: total ?? etapas.length,
     totalConhecido: total,
     executando,

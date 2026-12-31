@@ -7,7 +7,7 @@ import {
   IconSpark, IconWrench, IconClock, IconDatabase,
 } from "./Icons.jsx";
 import { api, contaAuth, getSession } from "../lib.js";
-import { fetchComTimeout } from "../conexao.js";
+import { excluirConversa, normalizarConversas } from "../conversas.js";
 import AutomationsPanel from "./AutomationsPanel.jsx";
 import MemoriaPanel from "./MemoriaPanel.jsx";
 
@@ -45,7 +45,7 @@ const items = [
 ];
 
 /** Drawer lateral: interface do site real com backend próprio. */
-export default function Sidebar({ open, onClose, active, onSelect, logged, onLogout, say, onOpenConv, draftFill }) {
+export default function Sidebar({ open, onClose, active, onSelect, logged, onLogout, say, onOpenConv, onDeleteConv, draftFill }) {
   const navigate = useNavigate();
   const [view, setView] = useState("menu");
   const [supMsg, setSupMsg] = useState("");
@@ -90,6 +90,10 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   }, [open, onClose]);
   const [convs, setConvs] = useState([]);
   const [buscaConv, setBuscaConv] = useState("");
+  const [histEstado, setHistEstado] = useState("ocioso"); // ocioso|carregando|erro
+  const [confirmandoExcluir, setConfirmandoExcluir] = useState(null);
+  const [excluindoId, setExcluindoId] = useState(null);
+  const [erroExcluir, setErroExcluir] = useState("");
 
   // Estados do E-mail
   const [emailSubView, setEmailSubView] = useState("list"); // list, read, draft
@@ -246,18 +250,43 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   const [termMs, setTermMs] = useState(null);
 
   const loadConvs = useCallback(async (busca = "") => {
-    if (!logged) { setConvs([]); return; }
+    if (!logged) { setConvs([]); setHistEstado("ocioso"); return; }
+    setHistEstado("carregando");
     try {
-      const session = await getSession();
-      if (!session) return;
+      // api() manda apikey + sessão (a chamada crua antiga ia sem apikey);
+      // normalizarConversas traduz o contrato {conversations:[{title}]}
+      // e desambigua o genérico repetido "Nova conversa" com data/hora.
       const q = busca.trim() ? `?q=${encodeURIComponent(busca.trim().slice(0, 80))}` : "";
-      const res = await fetchComTimeout(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/conversations${q}`, {
-        headers: { Authorization: `Bearer ${session.access_token}` },
-      }, { timeoutMs: 20000 });
-      const data = await res.json().catch(() => null);
-      if (data?.ok && Array.isArray(data.conversations)) setConvs(data.conversations);
-    } catch { /* sem conexão: mantém a lista que já está na tela */ }
+      const data = await api(`conversations${q}`);
+      if (data?.ok) {
+        setConvs(normalizarConversas(data));
+        setHistEstado("ocioso");
+      } else {
+        setHistEstado("erro");
+      }
+    } catch {
+      // sem conexão: mantém a lista que já está na tela e avisa o estado
+      setHistEstado("erro");
+    }
   }, [logged]);
+
+  // Excluir conversa: rota existente DELETE conversations?id= (só a do
+  // próprio dono). Confirmação em dois toques na própria linha; só sai
+  // da lista quando o servidor confirma — erro mantém a conversa.
+  const excluirConv = useCallback(async (conv) => {
+    if (!conv?.id || excluindoId) return;
+    setExcluindoId(conv.id);
+    setErroExcluir("");
+    const r = await excluirConversa(conv.id, api);
+    setExcluindoId(null);
+    if (r.ok) {
+      setConvs((atual) => atual.filter((c) => c.id !== conv.id));
+      setConfirmandoExcluir(null);
+      onDeleteConv?.(conv.id);
+    } else {
+      setErroExcluir(r.erro);
+    }
+  }, [excluindoId, onDeleteConv]);
 
   useEffect(() => { if (view === "history") loadConvs(); }, [view, loadConvs]);
 
@@ -770,25 +799,67 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                 <button type="submit" aria-label="Buscar">buscar</button>
               </form>
             ) : null}
+            {erroExcluir && <p className="panel-msg hist-erro" role="alert">{erroExcluir}</p>}
             {!logged ? (
               <p className="panel-msg">Faça login para ver suas conversas salvas.</p>
+            ) : histEstado === "carregando" && convs.length === 0 ? (
+              <p className="panel-msg" role="status">Carregando suas conversas…</p>
+            ) : histEstado === "erro" && convs.length === 0 ? (
+              <p className="panel-msg" role="alert">
+                Não consegui carregar o histórico agora.{" "}
+                <button type="button" className="hist-retry" onClick={() => loadConvs(buscaConv)}>tentar de novo</button>
+              </p>
             ) : convs.length === 0 ? (
               <p className="panel-msg">{buscaConv.trim() ? `Nada encontrado para "${buscaConv.trim()}".` : "Nenhuma conversa salva ainda."}</p>
             ) : (
               convs.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className="drawer-item"
-                  onClick={() => { onOpenConv?.(c.id); onClose(); }}
-                >
-                  <IconChat className="di-icon" />
-                  <span className="di-text">
-                    <span className="di-title">{c.titulo || "Conversa sem título"}</span>
-                    <small>{new Date(c.updated_at).toLocaleDateString("pt-BR")}</small>
-                  </span>
-                </button>
+                <div key={c.id} className="hist-item">
+                  <button
+                    type="button"
+                    className="drawer-item hist-abrir"
+                    onClick={() => { onOpenConv?.(c.id); }}
+                  >
+                    <IconChat className="di-icon" />
+                    <span className="di-text">
+                      <span className="di-title">{c.title}</span>
+                      <small>{c.updated_at ? new Date(c.updated_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}</small>
+                    </span>
+                  </button>
+                  {confirmandoExcluir === c.id ? (
+                    <span className="hist-confirmar" role="group" aria-label={`Confirmar exclusão de ${c.title}`}>
+                      <button
+                        type="button"
+                        className="hist-excluir-sim"
+                        disabled={excluindoId === c.id}
+                        onClick={() => excluirConv(c)}
+                      >
+                        {excluindoId === c.id ? "excluindo…" : "excluir"}
+                      </button>
+                      <button
+                        type="button"
+                        className="hist-excluir-nao"
+                        disabled={excluindoId === c.id}
+                        onClick={() => setConfirmandoExcluir(null)}
+                      >
+                        manter
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="hist-excluir"
+                      aria-label={`Excluir conversa ${c.title}`}
+                      title="Excluir conversa"
+                      onClick={() => { setErroExcluir(""); setConfirmandoExcluir(c.id); }}
+                    >
+                      <IconClose width={14} height={14} />
+                    </button>
+                  )}
+                </div>
               ))
+            )}
+            {confirmandoExcluir && (
+              <p className="panel-msg hist-aviso">Excluir apaga a conversa e as mensagens dela. Não dá para desfazer.</p>
             )}
           </div>
         )}

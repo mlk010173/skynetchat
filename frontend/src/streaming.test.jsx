@@ -81,3 +81,27 @@ describe("cancelamento da tarefa", () => {
     expect(html).not.toContain("interromper");
   });
 });
+
+describe("frente A: timeline cronológica sem duplicar nem vazar JSON", () => {
+  it("497 deltas não viram 497 etapas na timeline", () => {
+    const g = criarGerenciador();
+    g.aplicar({ type: "response.created" });
+    for (let i = 0; i < 497; i++) g.aplicar({ type: "response.output_text.delta", delta: "x" });
+    g.aplicar({ type: "response.completed", response: {} });
+    const html = renderToStaticMarkup(
+      <ActivityTimeline atividades={linhaDoTempo(g.ler())} resumo={resumoSeguro(g.ler())} />
+    );
+    expect(html).not.toContain("497");
+    expect(g.ler().atividades.filter((a) => a.chave === "preparando")).toHaveLength(1);
+  });
+
+  it("etapa com erro não anuncia resposta concluída nem vaza JSON do detalhe", () => {
+    const atividades = [
+      { chave: "processo", rotulo: "Processando", icone: "gear", estado: "erro", inicio: 1, fim: 2, segundos: 1, detalhe: '{"acao":"calcular","payload":{"a":1,"b":0}}', itens: [] },
+    ];
+    const html = renderToStaticMarkup(<ActivityTimeline atividades={atividades} />);
+    expect(html).toContain("Etapa com erro");
+    expect(html).not.toContain("Resposta concluída");
+    expect(html).not.toContain("payload");
+  });
+});

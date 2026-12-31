@@ -7,6 +7,7 @@ import {
   IconBell, IconBook, IconBrain, IconChevron, IconCode, IconFolder,
   IconImage, IconPlus, IconTheme, IconZap, IconClose,
 } from "./Icons.jsx";
+import { textoLegivel } from "../execucao.js";
 
 // ícones próprios do painel (mesmo traço 1.6 dos ícones do app)
 const svgBase = {
@@ -88,8 +89,15 @@ export function ThinkingIndicator({ rotulo = "Pensando", detalhe, ativo = true }
 export function ActivityTimeline({ atividades = [], aoAbrirFonte, resumo, fontes = [], arquivos = [], codigo = [] }) {
   const [aberto, setAberto] = useState(false);
   if (!atividades.length) return null;
-  const ativa = atividades.find((a) => a.estado === "ativo");
-  const segundos = atividades.reduce((acc, a) => acc + (a.segundos || 0), 0);
+  // cronológica pelo início (nunca newest-first) e uma etapa por chave:
+  // delta repetido não multiplica a linha do tempo
+  const ordenadas = [...atividades]
+    .sort((a, b) => (a.inicio ?? 0) - (b.inicio ?? 0))
+    .filter((a, i, lista) => lista.findIndex((x) => x.chave === a.chave) === i);
+  const ativa = [...ordenadas].reverse().find((a) => a.estado === "ativo");
+  const temErro = ordenadas.some((a) => a.estado === "erro" || a.estado === "falhou");
+  const temIncompleto = ordenadas.some((a) => a.estado === "incompleto");
+  const segundos = ordenadas.reduce((acc, a) => acc + (a.segundos || 0), 0);
 
   return (
     <section className={`st-linha${ativa ? " viva" : ""}`} aria-label="atividades da resposta">
@@ -99,8 +107,15 @@ export function ActivityTimeline({ atividades = [], aoAbrirFonte, resumo, fontes
         aria-expanded={aberto}
         onClick={() => setAberto((v) => !v)}
       >
-        <IconeDe nome={ativa ? ativa.icone : "check"} />
-        <b>{ativa ? ativa.rotulo : resumo || "Resposta concluída"}</b>
+        {ativa
+          ? <IconeDe nome={ativa.icone} />
+          : temErro
+            ? <IconClose width={14} height={14} aria-hidden="true" />
+            : <IconeDe nome="check" />}
+        <b>{ativa ? ativa.rotulo
+          : temErro ? "Etapa com erro"
+          : temIncompleto ? "Resposta incompleta"
+          : resumo || "Resposta concluída"}</b>
         {ativa && <ThinkingIndicator rotulo="" ativo />}
         <span className="st-tempo">{segundos}s</span>
         <Seta aberto={aberto} />
@@ -108,7 +123,7 @@ export function ActivityTimeline({ atividades = [], aoAbrirFonte, resumo, fontes
 
       {aberto && (
         <ol className="st-linha-lista">
-          {atividades.map((a, i) => (
+          {ordenadas.map((a, i) => (
             <li key={`${a.chave}-${i}`} className={`st-etapa ${a.estado}`}>
               <span className="st-etapa-marca">
                 <IconeDe nome={a.icone} />
@@ -121,7 +136,7 @@ export function ActivityTimeline({ atividades = [], aoAbrirFonte, resumo, fontes
                   {a.estado === "erro" && <em className="st-falhou" aria-label="falhou">!</em>}
                   {a.segundos >= 1 && <small>{a.segundos}s</small>}
                 </div>
-                {a.detalhe && <p>{a.detalhe}</p>}
+                {textoLegivel(a.detalhe) && <p>{textoLegivel(a.detalhe)}</p>}
                 {a.chave === "pesquisando" && (
                   <SearchProgress fontes={fontes} consultados={a.itens?.length || 0} ativo={a.estado === "ativo"} />
                 )}
@@ -130,7 +145,7 @@ export function ActivityTimeline({ atividades = [], aoAbrirFonte, resumo, fontes
                 ) : null}
                 {a.chave === "codigo" && (codigo.length || a.itens?.length) ? (
                   <CodeExecutionStatus
-                    linguagem={a.detalhe || "código"}
+                    linguagem={textoLegivel(a.detalhe) || "código"}
                     saida={(a.itens || []).map((i) => i.titulo).join("\n")}
                     estado={a.estado === "ativo" ? "executando" : a.estado === "erro" ? "erro" : "concluido"}
                   />
