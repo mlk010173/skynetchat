@@ -521,6 +521,164 @@ describe("patch 2026-12-31 (2): terminal não reabre", () => {
     estado = aplicarEvento(estado, ev("agent.completed", { title: "Execução concluída" }));
     expect(statusAtual(estado).status).toBe("completed");
     expect(statusAtual(estado).final).toBe(true);
-    expect(itensFeed(estado).filter((i) => i.categoria === "agent")).toHaveLength(1);
+    // fase do agente + terminal são itens distintos; o terminal fecha o feed
+    const feed = itensFeed(estado);
+    expect(feed.filter((i) => i.categoria === "agent")).toHaveLength(2);
+    expect(feed[feed.length - 1].chave).toBe("agent-terminal");
+    expect(feed[feed.length - 1].status).toBe("completed");
+  });
+});
+
+describe("frente A: timeline cronológica, terminal consistente, JSON, progresso", () => {
+  it("terminal fica no fim do feed, não no topo (timeline cronológica)", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started", { title: "Agente iniciou" }),
+      ev("search.started", { metadata: { tool: "web" } }),
+      ev("search.completed", { metadata: { tool: "web" } }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const feed = itensFeed(estado);
+    expect(feed[0].titulo).toBe("Agente iniciou");
+    expect(feed[feed.length - 1].titulo).toBe("Execução concluída");
+    const inicios = feed.map((i) => i.inicio);
+    expect(inicios).toEqual([...inicios].sort((a, b) => a - b));
+  });
+
+  it("primeiro terminal vence: completed depois de cancelled é ignorado", () => {
+    let estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"), ev("agent.cancelled"),
+    ]);
+    const depois = aplicarEvento(estado, ev("agent.completed"));
+    expect(depois).toBe(estado);
+    expect(statusAtual(estado).status).toBe("cancelled");
+    // e o contrário: failed tardio não contradiz completed
+    estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"), ev("agent.completed"),
+    ]);
+    expect(aplicarEvento(estado, ev("agent.failed"))).toBe(estado);
+    expect(statusAtual(estado).status).toBe("completed");
+  });
+
+  it("agent.completed com ferramenta rodando: nada se declara concluído", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "pesquisa" }, title: "Pesquisando" }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const feed = itensFeed(estado);
+    expect(feed.find((i) => i.chave === "agent-terminal").status).toBe("running");
+    expect(statusAtual(estado).status).toBe("running");
+    expect(statusAtual(estado).titulo).toBe("Pesquisando");
+    const prog = progressoAtividade(estado);
+    expect(prog.concluido).toBe(false);
+    expect(prog.percentual).not.toBe(100);
+    expect(prog.rotulo).not.toBe("concluído");
+  });
+
+  it("response aberta fecha no agent.completed (sem rodando eterno)", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"), ev("response.started"), ev("agent.completed"),
+    ]);
+    expect(itensFeed(estado).find((i) => i.categoria === "response").status).toBe("completed");
+    expect(statusAtual(estado).status).toBe("completed");
+    expect(progressoAtividade(estado).percentual).toBe(100);
+  });
+
+  it("etapa com erro não vira concluída no rótulo nem 100%", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "calcular", total_steps: 1 } }),
+      ev("tool.failed", { metadata: { tool: "calcular" }, message: "divisão por zero" }),
+      ev("agent.failed"),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.feitas).toBe(0);
+    expect(prog.comErro).toBe(1);
+    expect(prog.percentual).not.toBe(100);
+    expect(prog.rotulo).toBe("falhou");
+  });
+
+  it("JSON bruto em título/mensagem/erro não vaza para o feed", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("tool.started", {
+        title: '{"consulta":"preço do dólar"}',
+        message: '{"acao":"pesquisar","payload":{"x":1}}',
+        metadata: { tool: "web" },
+      }),
+      ev("tool.failed", {
+        metadata: { tool: "web", error: { codigo: 500 } },
+        message: '{"erro":"fonte fora do ar"}',
+      }),
+    ]);
+    const item = itensFeed(estado)[0];
+    expect(item.titulo).toBe("preço do dólar");
+    expect(item.descricao).not.toContain("{");
+    expect(item.erro).toBe("fonte fora do ar");
+    expect(JSON.stringify(item)).not.toContain("[object Object]");
+  });
+
+  it("metadata percentual/total vazios não inventam número", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started", { metadata: { percentual: "", total_steps: null } }),
+    ]);
+    expect(progressoAtividade(estado).percentual).toBeNull();
+  });
+});
+
+describe("frente B: critérios de aceite do reteste", () => {
+  it("replay cronológico: terminal do agente fecha o feed, sem duplicar", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started", { title: "Execução iniciada" }),
+      ev("tool.started", { metadata: { tool: "web" }, title: "Pesquisando" }),
+      ev("tool.completed", { metadata: { tool: "web" } }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const feed = itensFeed(estado);
+    // integração A+B: início do agente abre, terminal próprio fecha,
+    // um de cada (sem duplicar terminal nem mover o início pro fim)
+    expect(feed.filter((i) => i.chave === "agent")).toHaveLength(1);
+    expect(feed.filter((i) => i.chave === "agent-terminal")).toHaveLength(1);
+    expect(feed[feed.length - 1].chave).toBe("agent-terminal");
+    expect(feed[feed.length - 1].status).toBe("completed");
+    expect(feed[0].categoria).toBe("agent");
+  });
+
+  it("nenhum concluído 100% com trabalho rodando, mesmo com terminal adiantado", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "pesquisa" } }),
+      ev("agent.completed"),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.executando).toBe(true);
+    expect(prog.concluido).toBe(false);
+    expect(prog.percentual === null || prog.percentual < 100).toBe(true);
+    expect(prog.rotulo).not.toBe("concluído");
+  });
+
+  it("erro de ferramenta com desfecho consistente: concluído diz que houve erro", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "calculadora" } }),
+      ev("tool.failed", { metadata: { tool: "calculadora" }, message: "divisão por zero" }),
+      ev("agent.completed"),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.falhou).toBe(true);
+    expect(prog.rotulo).toContain("com erro");
+    expect(itensFeed(estado).find((i) => i.categoria === "tool").status).toBe("failed");
+  });
+
+  it("cancelado nunca vira falhou, nem com etapa aberta", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "web" } }),
+      ev("agent.cancelled", { status: "failed", title: "Tarefa cancelada" }),
+    ]);
+    expect(statusAtual(estado).status).toBe("cancelled");
+    const prog = progressoAtividade(estado);
+    expect(prog.cancelado).toBe(true);
+    expect(prog.rotulo).toBe("cancelado");
+    expect(itensFeed(estado).every((i) => i.status !== "failed")).toBe(true);
   });
 });

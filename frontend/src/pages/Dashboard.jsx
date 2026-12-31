@@ -3,13 +3,14 @@ import { Link, useNavigate } from "react-router-dom";
 import AuthShell from "../components/AuthShell.jsx";
 import { useAuth } from "../auth.jsx";
 import { api } from "../lib.js";
+import { idDaConta, normalizarConversas } from "../conversas.js";
 
 const quando = (valor) => (valor ? new Date(valor).toLocaleString("pt-BR") : "—");
 const curto = (valor) => (valor ? new Date(valor).toLocaleDateString("pt-BR") : "—");
 
 /** /dashboard: visão da conta e do uso. */
 export default function Dashboard() {
-  const { usuario, email, nome, sessao, sair } = useAuth();
+  const { usuario, email, nome, sessao, sair, carregando } = useAuth();
   const navigate = useNavigate();
   const [historico, setHistorico] = useState(null);
   const [erroHistorico, setErroHistorico] = useState("");
@@ -18,7 +19,8 @@ export default function Dashboard() {
     let ativo = true;
     api("conversations").then((d) => {
       if (!ativo) return;
-      if (d?.ok) setHistorico(Array.isArray(d.conversas) ? d.conversas : []);
+      // contrato real: { conversations: [{ id, title, updated_at }] }
+      if (d?.ok) setHistorico(normalizarConversas(d));
       else setErroHistorico(d?.error || "não foi possível carregar o histórico");
     }).catch(() => ativo && setErroHistorico("não foi possível carregar o histórico"));
     return () => { ativo = false; };
@@ -65,8 +67,8 @@ export default function Dashboard() {
       </div>
 
       <dl className="dados" aria-label="Dados da conta">
-        <dt>Nome</dt><dd>{nome || "—"}</dd>
-        <dt>ID da conta</dt><dd className="mono">{usuario?.id || "—"}</dd>
+        <dt>Nome</dt><dd>{nome || "sem apelido definido"}</dd>
+        <dt>ID da conta</dt><dd className="mono">{idDaConta(usuario, sessao) || (carregando ? "carregando sessão…" : "sessão sem id — saia e entre de novo")}</dd>
         <dt>Conta criada</dt><dd>{quando(usuario?.created_at)}</dd>
         <dt>Último acesso</dt><dd>{quando(usuario?.last_sign_in_at)}</dd>
         <dt>Sessão expira</dt><dd>{quando(sessao?.expires_at ? sessao.expires_at * 1000 : null)}</dd>

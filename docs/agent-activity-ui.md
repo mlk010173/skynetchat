@@ -50,8 +50,10 @@ evento de atividade é **adicional** e chega logo depois do quadro que o gerou
 - `event_id` é único: use para deduplicar (ex.: evento ao vivo + replay da
   tabela).
 - `metadata` é enxuta e sem conteúdo sensível: só `ferramenta`, `ms`,
-  `fontes` (contagem), `modelo`, `tentativas` (contagem), `modo`, `intencao`,
-  `etapas` (contagem), `fallback`, `erro_chars`. Nunca prompt, resposta,
+  `fontes` (contagem), `modelo`, `modelo_origem`/`modelo_destino` (só no
+  `model.fallback`), `modelos_tentados` (ids), `tentativas` (contagem),
+  `modo`, `intencao`, `etapas` (contagem), `fallback`, `erro_chars`. Nunca
+  prompt, resposta,
   argumentos de ferramenta ou segredo. O detalhe rico continua no quadro
   `etapa` existente, para quem já o consome.
 
@@ -60,14 +62,14 @@ evento de atividade é **adicional** e chega logo depois do quadro que o gerou
 | type | status | icon | ponto real no chat |
 |---|---|---|---|
 | `agent.started` | `running` | `brain` | abertura do stream (`response.in_progress`) |
-| `agent.planning` | `completed` | `brain` | etapa `plano`/`pensando`/`retomando` do Agent Core |
+| `agent.planning` | `completed` | `brain` | **primeira** etapa `plano`/`pensando`/`retomando` do Agent Core (único por execução; as etapas seguintes não duplicam o evento, só o quadro `etapa`) |
 | `search.started` / `search.completed` / `search.failed` | `running`/`completed`/`failed` | `search`/`search`/`error` | etapa de `web_pesquisar`, `abrir`, `navegar`, `vendo` (lendo a fonte) |
 | `file.processing` / `file.completed` / `file.failed` | idem | `file`/`file`/`error` | etapa de `arquivo`/`documento` |
 | `code.started` / `code.completed` / `code.failed` | idem | `code`/`code`/`error` | etapa de `sandbox`, `terminal`, `devtool` |
 | `tool.started` / `tool.completed` / `tool.failed` | idem | `tool` (ou `memory` p/ `memoria`) / `error` na falha | etapa de qualquer outra ferramenta real |
 | `tool.waiting` | `waiting` | ícone da ferramenta | etapa de permissão aguardando autorização do usuário |
-| `model.selected` | `running` | `model` | `enviaModelo` com 1 tentativa |
-| `model.fallback` | `retrying` | `model` | `enviaModelo` com mais de 1 tentativa (outro modelo assumiu) |
+| `model.selected` | `running` | `model` | `enviaModelo` sem troca real de modelo (1 tentativa, ou hedge vencido pelo 1º lançado) |
+| `model.fallback` | `retrying` | `model` | `enviaModelo` com origem **e** destino reais e distintos (`metadata.modelo_origem`/`modelo_destino`, `message` = `origem → destino`); sem vencedor (`auto`) nenhum evento de modelo é inventado |
 | `model.retrying` | `retrying` | `model` | etapa `conferindo` executando: retry real de texto quando o modelo só devolveu raciocínio |
 | `agent.waiting` | `waiting` | `tool` | `enviaFim` de permissão: a execução parou esperando autorização |
 | `agent.completed` | `completed` | `check` | `enviaFim` normal |
@@ -142,10 +144,14 @@ reconexão do stream (`onReconectando`):
 - Tabela `public.agent_activity_events` (migration
   `20261230010000_agent_activity_events.sql`, rollback em
   `supabase/rollbacks/20261230010000_agent_activity_events_down.sql`).
-- O chat grava via **service role**, **fail-soft** (`void` + `catch`, fora do
-  caminho crítico): se a tabela ainda não existe ou o insert falha, o stream
-  segue normalmente. Ou seja: **os eventos ao vivo funcionam antes da
-  migration; a persistência só começa depois de aplicá-la.**
+- O chat grava via **service role**, **fail-soft** e fora do caminho
+  crítico, mas **registrado no `EdgeRuntime.waitUntil`**
+  (`_shared/atividade-emissor.ts`): fechar o stream logo após o evento
+  terminal não perde a gravação. Sem `waitUntil` (dev/local), o fechamento
+  aguarda os inserts pendentes com teto de 3s. Se a tabela ainda não
+  existe ou o insert falha, o stream segue normalmente. Ou seja: **os
+  eventos ao vivo funcionam antes da migration; a persistência só começa
+  depois de aplicá-la.**
 - Só grava com **dono identificado** (`user_id` ou `account_id`). Anônimo
   recebe os eventos ao vivo, mas não persiste (não haveria a quem a RLS
   entregar a leitura).
@@ -156,8 +162,11 @@ reconexão do stream (`onReconectando`):
   `(user_id, created_at)`, `(account_id, created_at)`.
 - Retenção: `public.limpar_agent_activity_events(dias)` apaga eventos com
   mais de `dias` (padrão 30) e retorna a contagem. Só `service_role` executa.
-  **Não há agendamento** (pg_cron) nesta entrega — chamar manualmente ou
-  agendar depois.
+  O agendamento diário (03:23 UTC, job `limpar-agent-activity-events`) está
+  na migration `20261231030100_activity_retencao_cron.sql` (rollback ao
+  lado em `supabase/rollbacks/`): idempotente, exige a função da migration
+  anterior e, se `pg_cron` não estiver disponível, emite `NOTICE` e a
+  retenção segue manual — conferir em `cron.job` depois de aplicar.
 
 
 ## O que é real vs. pendente
@@ -180,7 +189,9 @@ Pendente (não prometer como pronto):
   dono, fora desta frente.
 - **Assinatura Realtime** de `agent_activity_events`: não configurada; a
   atualização é por stream ao vivo + replay nos pontos acima.
-- **Retenção agendada**: a função existe, o agendamento (pg_cron) não.
+- **Retenção agendada**: migration `20261231030000` pronta (job diário
+  pg_cron + índice de varredura), **não aplicada** — até aplicar, a
+  retenção de 30 dias não roda sozinha.
 - `agent.cancelled` não é entregue ao vivo (o cliente já desconectou); ele
   só aparece no replay — e só se houver mensagem do assistente para
   associar (execução cancelada sem resposta gravada fica fora da tela).

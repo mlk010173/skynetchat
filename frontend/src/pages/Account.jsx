@@ -256,6 +256,13 @@ export default function Account() {
             {user && <div className="pro-row"><span>Limite de tentativas</span><b>10 por hora</b></div>}
             <p className="hint">Sem senha: a conta é acessada apenas pelo seu código. Sessão expira conforme a política do Supabase.</p>
             {user && verificado !== true && <p className="hint">Gerar um novo código só é possível com o e-mail de recuperação verificado.</p>}
+            {user && (
+              <p className="hint">
+                Excluir uma conversa: abra o Histórico no menu do chat e toque no ✕ da conversa.
+                Excluir a conta inteira ainda não é um botão aqui — peça pelo menu Suporte do chat
+                e a exclusão é feita no servidor, com confirmação. Não fingimos um botão que não apaga.
+              </p>
+            )}
             {user && <button className="pro-btn danger" onClick={sair}>ENCERRAR SESSÃO</button>}
           </div>
         )}

@@ -254,3 +254,29 @@ describe("patch 2026-12-31 (2): progresso e toast", () => {
     expect(html).not.toContain("aa-toast-mensagem");
   });
 });
+
+describe("frente A: progresso e feed consistentes", () => {
+  it("erro sem percentual mensurável: barra indeterminada, nunca cheia/concluída", () => {
+    const html = renderToStaticMarkup(
+      <ProgressIndicator progresso={{ percentual: null, feitas: 0, total: 1, executando: false, falhou: true, rotulo: "falhou" }} />
+    );
+    expect(html).toContain("aa-erro");
+    expect(html).toContain("aa-indeterminado");
+    expect(html).not.toContain("100%");
+    expect(html).not.toContain("aa-concluido");
+  });
+
+  it("feed aberto é cronológico com terminal no fim e resumo com processando", () => {
+    const estado = estadoCom([
+      ev("agent.started", { title: "Agente iniciou" }),
+      ev("tool.started", { title: "Pesquisando", metadata: { tool: "web" } }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const html = renderToStaticMarkup(<ActivityFeed estado={estado} abertoInicial />);
+    expect(html.indexOf("Agente iniciou")).toBeLessThan(html.indexOf("Pesquisando"));
+    expect(html.indexOf("Pesquisando")).toBeLessThan(html.indexOf("Execução concluída"));
+    expect(html).toContain("processando");
+    // terminal rebaixado: nenhum badge concluído para ele com etapa rodando
+    expect(html).toContain("aguardando etapa em execução");
+  });
+});

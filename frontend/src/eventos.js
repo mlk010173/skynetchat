@@ -104,8 +104,17 @@ export function criarGerenciador(inicial = {}) {
 
   const abre = (chave, detalhe = "") => {
     if (!ATIVIDADES[chave]) return null;
-    const existente = estado.atividades.find((a) => a.chave === chave && a.estado === "ativo");
+    // Uma atividade por chave na linha do tempo: reabrir a mesma fase
+    // (cada token de texto, resumo e resposta alternando) reusa o item
+    // na posição cronológica em que ele nasceu — sem isto, 497 deltas
+    // viravam 497 etapas "Preparando resposta" na tela.
+    const existente = estado.atividades.find((a) => a.chave === chave);
     if (existente) {
+      for (const a of estado.atividades) {
+        if (a !== existente && a.estado === "ativo") { a.estado = "concluido"; a.fim = a.fim || agora(); }
+      }
+      existente.estado = "ativo";
+      existente.fim = null;
       if (detalhe) existente.detalhe = String(detalhe).slice(0, 200);
       return existente;
     }
@@ -192,7 +201,6 @@ export function criarGerenciador(inicial = {}) {
 
     if (intencao === "texto_delta") {
       estado.fase = "gerando";
-      fecha("preparando");
       abre("preparando", "escrevendo a resposta");
       estado.texto += String(evento.delta ?? evento.text ?? "");
       return estado;
@@ -267,7 +275,8 @@ export function criarGerenciador(inicial = {}) {
       estado.fase = "incompleto";
       estado.terminadoEm = agora();
       estado.erro = evento.response?.incomplete_details?.reason || "resposta incompleta";
-      for (const a of estado.atividades) if (a.estado === "ativo") { a.estado = "concluido"; a.fim = a.fim || estado.terminadoEm; }
+      // incompleta não é concluída: a etapa aberta fecha como incompleta
+      for (const a of estado.atividades) if (a.estado === "ativo") { a.estado = "incompleto"; a.fim = a.fim || estado.terminadoEm; }
       return estado;
     }
 
@@ -283,6 +292,8 @@ export function criarGerenciador(inicial = {}) {
       estado.fase = "erro";
       estado.terminadoEm = agora();
       estado.erro = evento.message || evento.error?.message || "erro de conexão";
+      // erro encerra o que estava ativo: nada fica "rodando" após o terminal
+      for (const a of estado.atividades) if (a.estado === "ativo") { a.estado = "erro"; a.fim = a.fim || estado.terminadoEm; }
       return estado;
     }
 
@@ -306,13 +317,17 @@ export function criarGerenciador(inicial = {}) {
   };
 }
 
-/** Atividades prontas para render (com duração em segundos). */
+/** Atividades prontas para render (com duração em segundos).
+ *  Ordem cronológica pelo início de cada etapa (estável no empate),
+ *  mesmo se a lista chegou newest-first de um replay. */
 export function linhaDoTempo(estado) {
   const fim = estado?.terminadoEm || agora();
-  return (estado?.atividades || []).map((a) => ({
-    ...a,
-    segundos: Math.max(0, Math.round(((a.fim || fim) - a.inicio) / 1000)),
-  }));
+  return [...(estado?.atividades || [])]
+    .sort((a, b) => (a.inicio ?? 0) - (b.inicio ?? 0))
+    .map((a) => ({
+      ...a,
+      segundos: Math.max(0, Math.round(((a.fim || fim) - a.inicio) / 1000)),
+    }));
 }
 
 /** Resumo seguro e curto do que aconteceu (sem raciocínio interno). */

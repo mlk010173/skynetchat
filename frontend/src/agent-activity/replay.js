@@ -58,13 +58,19 @@ function tempoMs(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-// Ordem do replay: tempo de criação; dentro da mesma tarefa, seq manda.
+// Ordem do replay: cronológica. Dentro da mesma tarefa, seq manda
+// (a busca pagina newest-first; aqui volta para oldest-first).
+// Evento sem timestamp não pula para o começo: sem tempo dos dois
+// lados, vale seq; sem nenhum dos dois, a ordem de chegada (estável).
 function ordenarEventos(eventos) {
   return [...eventos].sort((a, b) => {
-    const ta = tempoMs(a.timestamp) ?? 0;
-    const tb = tempoMs(b.timestamp) ?? 0;
-    if (ta !== tb) return ta - tb;
-    if (a.task_id === b.task_id && a.seq != null && b.seq != null) return a.seq - b.seq;
+    if (a.task_id === b.task_id && a.seq != null && b.seq != null && a.seq !== b.seq) {
+      return a.seq - b.seq;
+    }
+    const ta = tempoMs(a.timestamp);
+    const tb = tempoMs(b.timestamp);
+    if (ta != null && tb != null && ta !== tb) return ta - tb;
+    if (a.seq != null && b.seq != null && a.seq !== b.seq) return a.seq - b.seq;
     return 0;
   });
 }

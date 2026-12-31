@@ -134,13 +134,16 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
   const determinado = prog.percentual != null;
   // Desfecho da execução manda na cor: etapa que falhou e foi recuperada
   // não pinta de vermelho uma tarefa concluída; cancelado é cinza.
-  const classe = prog.percentual === 100 || prog.concluido
+  // sem percentual mensurável a barra é indeterminada em qualquer
+  // desfecho: sem a classe, a barra sem width ocupava 100% do trilho
+  // e erro/cancelado pareciam "100% concluído" em vermelho/cinza
+  const classe = (prog.percentual === 100 || prog.concluido
     ? " aa-concluido"
     : prog.cancelado
       ? " aa-cancelado"
       : prog.falhou && !prog.executando
         ? " aa-erro"
-        : determinado ? "" : " aa-indeterminado";
+        : "") + (determinado ? "" : " aa-indeterminado");
   return (
     <div className={`aa-progresso${classe}`}>
       <div
@@ -172,14 +175,19 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
 export function ActivityFeed({ estado = null, itens = null, abertoInicial = false, titulo = "Atividades" }) {
   const [aberto, setAberto] = useState(abertoInicial);
   const listaId = useId();
-  const lista = itens ?? (estado ? itensFeed(estado) : []);
+  // cronológico pelo início, mesmo se quem chamou passou newest-first
+  const lista = [...(itens ?? (estado ? itensFeed(estado) : []))]
+    .sort((a, b) => (a.inicio ?? 0) - (b.inicio ?? 0));
   if (!lista.length) return null;
   const concluidas = lista.filter((i) => i.status === "completed").length;
   const falharam = lista.filter((i) => i.status === "failed").length;
+  const processando = lista.filter((i) =>
+    ["pending", "running", "waiting", "retrying"].includes(i.status)).length;
   const resumo = [
     `${lista.length} etapa${lista.length === 1 ? "" : "s"}`,
     concluidas ? `${concluidas} concluída${concluidas === 1 ? "" : "s"}` : null,
     falharam ? `${falharam} com erro` : null,
+    processando ? `${processando} processando` : null,
   ].filter(Boolean).join(" · ");
   return (
     <section className={`aa-feed${aberto ? " aa-aberto" : ""}`}>

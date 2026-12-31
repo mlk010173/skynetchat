@@ -18,6 +18,10 @@ import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
 import { aplicarOrcamento, chaveValida, montarUso, RegistroIdempotencia } from "../_shared/orcamento.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
 import { extrairCandidatos, filtrarRecuperaveis, hashConteudo, montarContexto } from "../_shared/memoria.ts";
+import { ehErroPayloadAusente, resumoErroBanco } from "../_shared/mensagens.ts";
+import {
+  criarControlePlanning, criarPersistenciaSegundoPlano, decidirEventoModelo,
+} from "../_shared/atividade-emissor.ts";
 
 // protege contra duplo clique/retry imediato dentro do mesmo isolate (120s)
 const EXECUCOES = new RegistroIdempotencia(120_000, 500);
@@ -1654,12 +1658,30 @@ Deno.serve(async (req) => {
     if (!userId || !convId) return;
     const limpo = String(texto ?? "").trim();
     if (!limpo) return;
-    await svc.from("messages").insert({
+    const linha = {
       conversation_id: convId,
       role: "assistant",
       content: limpo.slice(0, 4000),
-      ...(extra ? { payload: extra } : {}),
-    });
+    };
+    let { error } = await svc.from("messages").insert(
+      extra ? { ...linha, payload: extra } : linha,
+    );
+    if (error && extra && ehErroPayloadAusente(error)) {
+      // Schema atrasado (migration 20261231030000 ainda não aplicada): grava
+      // a resposta sem o extra de mídia/clima em vez de perdê-la em silêncio
+      // (era o comportamento até 2026-12-31: insert falhava e ninguém via).
+      registrarLog({
+        servico: "chat", evento: "payload_ausente_fallback", execucaoId,
+        nivel: "warn", ...resumoErroBanco(error),
+      });
+      ({ error } = await svc.from("messages").insert(linha));
+    }
+    if (error) {
+      registrarLog({
+        servico: "chat", evento: "resposta_direta_nao_gravada", execucaoId,
+        nivel: "error", ...resumoErroBanco(error),
+      });
+    }
   };
 
   // ---- memoria automatica do agente (memory id = usuario): guarda fatos duraveis do chat ----
@@ -1673,7 +1695,7 @@ Deno.serve(async (req) => {
   if (donosMemoria.length) {
     const { candidatos } = extrairCandidatos(content);
     if (candidatos.length) {
-      void (async () => {
+      segundoPlano((async () => {
         for (const c of candidatos) {
           try {
             const hash = await hashConteudo(c.conteudo);
@@ -1694,14 +1716,14 @@ Deno.serve(async (req) => {
             }
           } catch { /* memória é opcional */ }
         }
-      })();
+      })());
     }
   }
 
   // Cancelamento real do stream (cliente desconectou): o callback cancel() do
   // ReadableStream chama o emissor registrado dentro de start() para persistir
   // agent.cancelled. Nada é enfileirado num stream já cancelado.
-  let aoCancelarStream: (() => void) | null = null;
+  let aoCancelarStream: (() => Promise<void> | void) | null = null;
 
   // ---- streaming da resposta (SSE) ----
   const stream = new ReadableStream({
@@ -1716,6 +1738,12 @@ Deno.serve(async (req) => {
       // Contrato completo em docs/agent-activity-ui.md.
       let seqAtividade = 0;
       let atividadeFinalizada = false;
+      // agent.planning único por execução (plano/pensando/retomando não
+      // duplicam) e persistência registrada via waitUntil: sem isso o
+      // isolate podia morrer ao fechar o stream e perder o evento
+      // terminal. Sem EdgeRuntime (dev), fecharStream aguarda o pendente.
+      const controlePlanning = criarControlePlanning();
+      const persistencia = criarPersistenciaSegundoPlano(segundoPlano);
       const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       type Atividade = {
         type: string; status: string; title: string; message: string; icon: string;
@@ -1742,13 +1770,15 @@ Deno.serve(async (req) => {
               controller.enqueue(legado ? sse({ atividade: evento }) : tDados({ tipo: "atividade", evento }));
             } catch { /* stream fechado */ }
           }
-          // Persistência fail-soft e fora do caminho crítico (void + catch):
-          // nunca bloqueia nem derruba o stream. Só com dono identificado —
+          // Persistência fail-soft e fora do caminho crítico, mas
+          // REGISTRADA no waitUntil (persistencia.registrar): o terminal
+          // (completed/failed/waiting/cancelled) não se perde quando o
+          // stream fecha logo em seguida. Só com dono identificado —
           // anônimo não tem a quem a RLS entregar a leitura depois. Se a
           // migration ainda não foi aplicada, o insert falha em silêncio e o
           // evento ao vivo continua valendo.
           if (authUserIdObs || contaId) {
-            void (async () => {
+            persistencia.registrar((async () => {
               try {
                 await svc.from("agent_activity_events").insert({
                   event_id: evento.event_id,
@@ -1767,7 +1797,7 @@ Deno.serve(async (req) => {
                   created_at: evento.timestamp,
                 });
               } catch { /* atividade persistida é opcional */ }
-            })();
+            })());
           }
           return evento;
         } catch { return null; }
@@ -1779,6 +1809,15 @@ Deno.serve(async (req) => {
           type: "agent.cancelled", status: "cancelled", title: "Execução cancelada",
           message: "O cliente encerrou o stream", icon: "error", enviar: false,
         });
+        // com waitUntil o insert já está garantido; sem ele, devolve a
+        // promessa p/ o cancel() do ReadableStream aguardar a gravação
+        return persistencia.aguardar();
+      };
+      // Fecha o stream sem perder gravação: aguarda só o que não foi
+      // entregue ao waitUntil (com teto, nunca trava o fechamento).
+      const fecharStream = async () => {
+        await persistencia.aguardar();
+        try { controller.close(); } catch { /* já fechado/cancelado */ }
       };
       // Categoria pelo nome REAL da ferramenta (detectTools/callTool).
       const categoriaFerramenta = (nome: string): { prefixo: string; icone: string } => {
@@ -1824,7 +1863,11 @@ Deno.serve(async (req) => {
           ...(fontes !== undefined ? { fontes } : {}),
         };
         // plano/pensando/retomando são decisão do agente, não ferramenta.
+        // agent.planning é ÚNICO por execução: a 1ª dessas etapas emite,
+        // as seguintes não duplicam na timeline (o quadro `etapa` delas
+        // continua saindo em enviaEtapa).
         if (ferramenta === "plano" || ferramenta === "pensando" || ferramenta === "retomando") {
+          if (!controlePlanning.deveEmitir(ferramenta)) return;
           enviaAtividade({
             type: "agent.planning",
             status: estado === "executando" ? "running" : "completed",
@@ -1899,16 +1942,15 @@ Deno.serve(async (req) => {
         controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
         atividadeDaEtapa(o);
       };
-      const enviaModelo = (modelo: string, tentativas: string[]) => {
+      const enviaModelo = (modelo: string, tentativas: string[], origem?: string | null) => {
         controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
-        enviaAtividade({
-          type: tentativas.length > 1 ? "model.fallback" : "model.selected",
-          status: tentativas.length > 1 ? "retrying" : "running",
-          title: tentativas.length > 1 ? "Modelo alternativo assumiu" : "Modelo selecionado",
-          message: modelo,
-          icon: "model",
-          metadata: { modelo, tentativas: tentativas.length },
-        });
+        // model.fallback só com origem/destino reais e distintos (hedge
+        // vencido pelo 1º lançado é selected; sem vencedor/"auto" não
+        // emite evento inventado). Ver _shared/atividade-emissor.ts.
+        const eventoModelo = decidirEventoModelo(modelo, tentativas, origem);
+        if (eventoModelo) {
+          enviaAtividade({ ...eventoModelo, icon: "model" });
+        }
       };
       const enviaTexto = (d: string) => {
         enviaEvento("response.output_text.delta", { delta: d, output_index: 0, content_index: 0 });
@@ -1971,7 +2013,7 @@ Deno.serve(async (req) => {
           // persiste o uso (uso_modelos): fail-soft e fora do caminho da
           // resposta; sem a migration, tenta o formato antigo da tabela
           if (authUserIdObs || contaId) {
-            void (async () => {
+            persistencia.registrar((async () => {
               try {
                 const linha: Record<string, unknown> = {
                   user_id: authUserIdObs, account_id: contaId,
@@ -1991,7 +2033,7 @@ Deno.serve(async (req) => {
                   await svc.from("uso_modelos").insert(legado);
                 }
               } catch { /* uso é opcional */ }
-            })();
+            })());
           }
         } catch { /* métrica nunca derruba a resposta */ }
         if (!atividadeFinalizada) {
@@ -2350,7 +2392,7 @@ Deno.serve(async (req) => {
           enviaTexto(texto);
           await salvarRespostaDireta(texto);
           enviaFim({ conversationId: convId, model: "permissao", pedido: model, auto: true, fallback: false, tentativas: [] });
-          controller.close();
+          await fecharStream();
           return;
         }
 
@@ -2359,7 +2401,7 @@ Deno.serve(async (req) => {
           enviaTexto(entregaDireta.texto);
           await salvarRespostaDireta(entregaDireta.texto, { quadro: entregaDireta.quadro });
           enviaFim({ conversationId: convId, model: entregaDireta.quadro.tipo, pedido: model, auto: true, fallback: false, tentativas: [] });
-          controller.close();
+          await fecharStream();
           return;
         }
 
@@ -2372,7 +2414,7 @@ Deno.serve(async (req) => {
           enviaTexto(textoMidia);
           await salvarRespostaDireta(textoMidia, { midia: midiaTocando });
           enviaFim({ conversationId: convId, model: "midia", pedido: model, auto: true, fallback: false, tentativas: [] });
-          controller.close();
+          await fecharStream();
           return;
         }
 
@@ -2381,7 +2423,7 @@ Deno.serve(async (req) => {
           enviaTexto(textoPrint);
           await salvarRespostaDireta(textoPrint);
           enviaFim({ conversationId: convId, model: "print", pedido: model, auto: true, fallback: false, tentativas: [] });
-          controller.close();
+          await fecharStream();
           return;
         }
 
@@ -2390,7 +2432,7 @@ Deno.serve(async (req) => {
           enviaTexto(textoImagem);
           await salvarRespostaDireta(textoImagem);
           enviaFim({ conversationId: convId, model: "imagem", pedido: model, auto: true, fallback: false, tentativas: [] });
-          controller.close();
+          await fecharStream();
           return;
         }
 
@@ -2822,8 +2864,11 @@ Deno.serve(async (req) => {
             full = resultado.texto;
             textoValido = resultado.motivoFinal === "ok";
             if (resultado.modelo && resultado.modelo !== usado) {
+              const modeloAnterior = usado;
               usado = resultado.modelo;
-              enviaModelo(usado, tentativasFeitas); // model.fallback real
+              // origem real: quem estava valendo antes do fallback de texto
+              // (vazio = sem vencedor; aí a origem sai das tentativas)
+              enviaModelo(usado, tentativasFeitas, modeloAnterior || undefined);
             }
             enviaTexto(full);
             enviaEtapa({
@@ -2909,7 +2954,7 @@ Deno.serve(async (req) => {
         } else {
           enviaErro("O provedor de IA não retornou conteúdo.");
         }
-        controller.close();
+        await fecharStream();
       } catch (err) {
         // erro real precisa aparecer: antes a exceção era engolida e o usuario
         // recebia sempre a mesma frase, sem log e sem pista para o suporte
@@ -2921,12 +2966,14 @@ Deno.serve(async (req) => {
         });
         if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
         enviaErro(`Sem conexão com o provedor de IA (${nome}: ${msg}).`);
-        controller.close();
+        await fecharStream();
       }
     },
     cancel() {
-      // cliente desconectou/cancelou: persiste agent.cancelled (sem enqueue)
-      aoCancelarStream?.();
+      // cliente desconectou/cancelou: persiste agent.cancelled (sem
+      // enqueue); a gravação vai via waitUntil e, sem ele, a promessa
+      // devolvida segura o encerramento até o insert terminar (com teto)
+      return aoCancelarStream?.();
     },
   });
 
