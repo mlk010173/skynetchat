@@ -327,9 +327,17 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
     const texto = supMsg.trim();
     if (supBusy || !texto) return;
     setSupBusy(true); setSupOk(""); setSupErro("");
-    const sessao = await getSession();
-    const d = await contaAuth("support", { message: texto, email: supEmail.trim() || undefined }, sessao?.access_token ?? null);
-    setSupBusy(false);
+    let d;
+    try {
+      const sessao = await getSession();
+      // contaAuth nunca rejeita (contrato em auth-helpers.js); o
+      // try/finally garante que o botão nunca fica travado
+      d = await contaAuth("support", { message: texto, email: supEmail.trim() || undefined }, sessao?.access_token ?? null);
+    } catch {
+      d = { ok: false, error: "Sem conexão com o servidor. Verifique sua internet e tente de novo." };
+    } finally {
+      setSupBusy(false);
+    }
     if (d?.ok) {
       const entregue = d.entrega === "enviado";
       setSupOk(

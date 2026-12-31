@@ -4,6 +4,7 @@
 // Ações: json, base64, hash, uuid, regex, diff, jwt, epoch, url, stats, case, cron, cores, bytes
 // Auth: sessão por código (x-session), JWT do Supabase Auth ou chamada interna
 // (service role + x-conta-id) do próprio chat.
+import { createClient } from "npm:@supabase/supabase-js@2";
 import { contaDaSessao, svc } from "../_shared/sessao.ts";
 
 const CORS = {
@@ -41,7 +42,13 @@ async function autorizado(req: Request): Promise<boolean> {
   if (data?.user?.id) return true;
   const interno = (req.headers.get("x-conta-id") ?? "").trim();
   if (!interno) return false;
-  const { error } = await db.auth.admin.listUsers({ page: 1, perPage: 1 });
+  // Chamada interna: prova que o token RECEBIDO é service role de verdade,
+  // criando o cliente com ele (mesmo padrão de lembretes/sandbox). Usar o
+  // cliente interno svc() aqui autorizaria qualquer Bearer inventado.
+  const cliente = createClient(Deno.env.get("SUPABASE_URL")!, auth.slice(7), {
+    auth: { persistSession: false },
+  });
+  const { error } = await cliente.auth.admin.listUsers({ page: 1, perPage: 1 });
   return !error;
 }
 
