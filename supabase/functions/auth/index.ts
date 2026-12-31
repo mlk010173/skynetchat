@@ -4,10 +4,32 @@
 //
 // Segurança:
 //  - código de 12 dígitos guardado em AES-256-GCM (chave no secret CODE_ENC_KEY);
+//  - unificação com auth_codes (login real): rotação escreve nos dois
+//    sistemas e revoga sessões — ver _shared/codigo-conta.ts e
+//    docs/auth-p0-unificacao.md. access-code/login daqui são o caminho
+//    LEGADO só-accounts, mantido para contas antigas;
 //  - sessão = token opaco de 32 bytes, revogável;
 //  - e-mail sai por fila com limite de 5/dia POR CONTA e teto global de 200/dia;
+//    o corpo é redigido assim que a linha vira terminal (sent/failed/blocked_quota);
+//  - recuperação NUNCA envia o código permanente: gera token temporário de
+//    12 dígitos, uso único, 30 min, guardado só como HMAC (recovery_tokens);
 //  - respostas de recuperação são sempre neutras (não revelam se o e-mail existe).
 import { createClient } from "npm:@supabase/supabase-js@2";
+import bcrypt from "npm:bcryptjs@2.4.3";
+import {
+  cifrarAccounts,
+  codigoConfereAuthCodes,
+  decifrarAccounts,
+  decifrarAuthCodes,
+  ErroRotacao,
+  formatarCodigo,
+  gerarCodigo12,
+  linhaAuthCodes,
+  normalizarCodigo,
+  revogarSessoesSupabase,
+  rotacionarCodigoConta,
+  type ResultadoRotacao,
+} from "../_shared/codigo-conta.ts";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
 import {
   firestoreAtivo,
@@ -34,45 +56,53 @@ const db = () =>
     auth: { persistSession: false },
   });
 
-// ---------- AES-256-GCM ----------
-let chaveCache: CryptoKey | null = null;
-async function chave(): Promise<CryptoKey> {
-  if (chaveCache) return chaveCache;
-  const raw = Deno.env.get("CODE_ENC_KEY") ?? "";
-  if (!raw) throw new Error("CODE_ENC_KEY ausente");
-  const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
-  chaveCache = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
-  return chaveCache;
-}
+// ---------- AES-256-GCM (formato accounts, via _shared/codigo-conta.ts) ----------
 const b64 = (b: ArrayBuffer | Uint8Array) =>
   btoa(String.fromCharCode(...new Uint8Array(b instanceof Uint8Array ? b : new Uint8Array(b))));
 
-async function cifrar(texto: string): Promise<string> {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await chave(), new TextEncoder().encode(texto));
-  return `v1:${b64(iv)}:${b64(ct)}`;
-}
-async function decifrar(pacote: string): Promise<string> {
-  const [, ivB64, ctB64] = pacote.split(":");
-  const iv = Uint8Array.from(atob(ivB64), (c) => c.charCodeAt(0));
-  const ct = Uint8Array.from(atob(ctB64), (c) => c.charCodeAt(0));
-  const claro = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await chave(), ct);
-  return new TextDecoder().decode(claro);
-}
+const cifrar = (texto: string) => cifrarAccounts(texto, Deno.env.get("CODE_ENC_KEY") ?? "");
+const decifrar = (pacote: string) => decifrarAccounts(pacote, Deno.env.get("CODE_ENC_KEY") ?? "");
 
 // ---------- código e sessão ----------
-function novoCodigo(): string {
-  const d = crypto.getRandomValues(new Uint8Array(12)).slice(0, 12);
-  const n = Array.from(d, (x) => (x % 10).toString()).join("");
-  return `${n.slice(0, 4)}-${n.slice(4, 8)}-${n.slice(8, 12)}`;
-}
-const normaliza = (c: string) => String(c ?? "").replace(/\D/g, "");
+// CSPRNG sem viés (rejection sampling) — antes era byte % 10, que
+// enviesava os dígitos 0–5.
+const novoCodigo = (): string => formatarCodigo(gerarCodigo12());
+const normaliza = normalizarCodigo;
 
 function novoCodigoVerificacao(): string {
   const limite = Math.floor(0x100000000 / 100000000) * 100000000;
   const buf = new Uint32Array(1);
   do { crypto.getRandomValues(buf); } while (buf[0] >= limite);
   return String(buf[0] % 100000000).padStart(8, "0");
+}
+
+// ---------- token temporário de recuperação ----------
+// 12 dígitos CSPRNG sem viés de módulo: rejection sampling por dígito
+// (aceita byte < 250, o maior múltiplo de 10 até 256).
+function novoTokenRecuperacao(): string {
+  const digitos: string[] = [];
+  while (digitos.length < 12) {
+    for (const b of crypto.getRandomValues(new Uint8Array(24))) {
+      if (b >= 250) continue;
+      digitos.push(String(b % 10));
+      if (digitos.length === 12) break;
+    }
+  }
+  return digitos.join("");
+}
+
+// Lookup do token: HMAC-SHA256 hex com AUTH_CODE_PEPPER sobre
+// 'recovery:' + dígitos (mesmo pepper do auth-code, que consome o token).
+// O prefixo separa este domínio do lookup do código permanente.
+async function lookupTokenRecuperacao(digitos: string): Promise<string> {
+  const pepper = Deno.env.get("AUTH_CODE_PEPPER") ?? "";
+  if (!pepper) throw new Error("AUTH_CODE_PEPPER ausente");
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(pepper), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(`recovery:${digitos}`));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function hashCodigoVerificacao(accountId: string, email: string, codigo: string): Promise<string> {
@@ -112,13 +142,88 @@ async function contaPorToken(svc: ReturnType<typeof db>, token: string | null) {
   return conta;
 }
 
+// ---------- unificação auth_codes/accounts (frente B) ----------
+const pepper = () => Deno.env.get("AUTH_CODE_PEPPER") ?? "";
+const codeEncKey = () => Deno.env.get("CODE_ENC_KEY") ?? "";
+
+/** Rotaciona o código nos dois sistemas e revoga sessões (acc_sessions +
+ *  Supabase, best-effort). Lança ErroRotacao sem ter alterado nada quando
+ *  a rotação sincronizada não é possível (ex.: PEPPER ausente). */
+async function rotacionarERevogar(
+  svc: ReturnType<typeof db>,
+  conta: Record<string, any>,
+): Promise<{ rotacao: ResultadoRotacao; sessoesRevogadas: Record<string, unknown> }> {
+  const rotacao = await rotacionarCodigoConta(svc, conta, {
+    pepper: pepper(),
+    codeEncKey: codeEncKey(),
+    hashCodigo: (codigo) => bcrypt.hashSync(codigo, 10),
+  });
+  await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", conta.id);
+  let supabase: Record<string, unknown> = { tentado: false, motivo: "conta sem auth_user_id (legado só-accounts)" };
+  if (rotacao.authUserId) {
+    const r = await revogarSessoesSupabase(svc, {
+      supabaseUrl: Deno.env.get("SUPABASE_URL")!,
+      serviceRoleKey: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      authUserId: rotacao.authUserId,
+      email: rotacao.emailAuthCodes,
+    });
+    supabase = { ...r };
+  }
+  const parcial = rotacao.authUserId !== null &&
+    (supabase.sessoesApagadas !== true || supabase.senhaSinteticaRotacionada === false);
+  return {
+    rotacao,
+    sessoesRevogadas: {
+      accSessions: true,
+      supabase,
+      parcial,
+      aviso: "Todas as sessões foram revogadas (inclusive a atual, se houver). Entre novamente com o código novo.",
+    },
+  };
+}
+
+const respostaErroRotacao = (e: unknown) =>
+  e instanceof ErroRotacao
+    ? json({ ok: false, error: e.message, codigoErro: e.codigo, codigoAlterado: e.codigo === "divergencia_critica" }, 503)
+    : json({ ok: false, error: (e as Error).message }, 500);
+
+// Divergência accounts x auth_codes: checar no máximo 1x/10min por conta
+// neste isolate (contaDaRequisicao roda em toda requisição autenticada).
+const ultimaChecagemDivergencia = new Map<string, number>();
+async function registrarDivergenciaSeHouver(svc: ReturnType<typeof db>, conta: Record<string, any>) {
+  if (!conta.auth_user_id || !pepper()) return;
+  const agora = Date.now();
+  if (agora - (ultimaChecagemDivergencia.get(conta.id) ?? 0) < 10 * 60 * 1000) return;
+  ultimaChecagemDivergencia.set(conta.id, agora);
+  try {
+    const linha = await linhaAuthCodes(svc, conta.auth_user_id);
+    if (!linha) return;
+    const codigoAccounts = await decifrar(String(conta.code_enc));
+    if (!(await codigoConfereAuthCodes(codigoAccounts, linha, pepper()))) {
+      // Leitura NUNCA sobrescreve: quem resolve é a próxima rotação
+      // sincronizada (new-code/admin), que escreve o mesmo código novo
+      // nos dois sistemas. auth_codes segue sendo o login válido.
+      console.warn(
+        `[auth] divergência de código account=${conta.id} auth_user=${conta.auth_user_id}: ` +
+          "accounts != auth_codes; aguardando rotação sincronizada",
+      );
+    }
+  } catch (e) {
+    console.warn(`[auth] checagem de divergência falhou account=${conta.id}: ${(e as Error).message}`);
+  }
+}
+
 /** Resolve a conta aceitando a sessão opaca (x-session) ou o JWT do Supabase (Authorization). */
 async function contaDaRequisicao(
   svc: ReturnType<typeof db>,
   req: Request,
 ): Promise<Record<string, any> | null> {
   const opaco = req.headers.get("x-session");
-  if (opaco) return await contaPorToken(svc, opaco);
+  if (opaco) {
+    const conta = await contaPorToken(svc, opaco);
+    if (conta) await registrarDivergenciaSeHouver(svc, conta);
+    return conta;
+  }
   const authz = req.headers.get("authorization") ?? "";
   const jwt = authz.replace(/^Bearer\s+/i, "").trim();
   if (jwt.split(".").length !== 3) return null;
@@ -131,14 +236,33 @@ async function contaDaRequisicao(
   const user = await r.json().catch(() => null) as { id?: string } | null;
   if (!user?.id) return null;
   const { data: existente } = await svc.from("accounts").select("*").eq("auth_user_id", user.id).maybeSingle();
-  if (existente) return existente.blocked ? null : existente;
-  const codigoNovo = novoCodigo();
+  if (existente) {
+    if (existente.blocked) return null;
+    await registrarDivergenciaSeHouver(svc, existente);
+    return existente;
+  }
+  // Auto-criação oportunista: se já existe código em auth_codes (login
+  // real), accounts nasce com o MESMO código — nunca um segundo código
+  // divergente. Sem PEPPER/sem code_enc, cai no comportamento antigo
+  // (gera outro) com log: sincronização oportunista não tranca ninguém,
+  // e a próxima rotação sincronizada unifica.
+  let codigoInicial: string | null = null;
+  try {
+    const linha = await linhaAuthCodes(svc, user.id);
+    if (linha?.code_enc) {
+      if (pepper()) codigoInicial = normaliza(await decifrarAuthCodes(linha.code_enc, pepper()));
+      else console.warn(`[auth] auto-criar accounts auth_user=${user.id}: AUTH_CODE_PEPPER ausente, gerando código próprio (divergente até a próxima rotação)`);
+    }
+  } catch (e) {
+    console.warn(`[auth] auto-criar accounts auth_user=${user.id}: não copiou auth_codes (${(e as Error).message}); gerando código próprio`);
+  }
+  const codigoNovo = codigoInicial && codigoInicial.length === 12 ? codigoInicial : normaliza(novoCodigo());
   const { data: criada, error: erroInsert } = await svc.from("accounts")
     .insert({
       auth_user_id: user.id,
       tier: "free",
-      code_enc: await cifrar(normaliza(codigoNovo)),
-      code_hint: normaliza(codigoNovo).slice(-4),
+      code_enc: await cifrar(codigoNovo),
+      code_hint: codigoNovo.slice(-4),
       recovery_email_verified: false,
     })
     .select("*").single();
@@ -163,6 +287,8 @@ const publico = (c: Record<string, unknown>) => ({
 // ---------- e-mail (fila + limite diário) ----------
 const LIMITE_DIA_CONTA = 5;   // por conta (ou por destinatário, quando não há conta)
 const TETO_GLOBAL_DIA = 200;  // proteção do domínio: nunca mais que isso no dia inteiro
+// Mesmo marcador da migration 20261231040000 (expurgar_email_outbox).
+const CORPO_REDIGIDO = "[redigido apos envio]";
 
 async function enviarEmail(
   svc: ReturnType<typeof db>,
@@ -186,19 +312,25 @@ async function enviarEmail(
 
   const estourou = (usadosConta ?? 0) >= LIMITE_DIA_CONTA || (usadosGlobais ?? 0) >= TETO_GLOBAL_DIA;
 
+  // Corpo só fica gravado enquanto a linha está queued (ainda pode sair).
+  // blocked_quota já nasce terminal: grava redigido, nunca o texto com código.
   const { data: linha } = await svc.from("email_outbox").insert({
     account_id: opts.accountId ?? null,
     to_email: opts.to,
     subject: opts.subject,
-    body: opts.body,
+    body: estourou ? CORPO_REDIGIDO : opts.body,
     kind: opts.kind,
     status: estourou ? "blocked_quota" : "queued",
   }).select("id").single();
 
   if (estourou) return { enviado: false, motivo: "limite diario de 5 e-mails atingido para esta conta", id: linha?.id };
+  if (!linha) return { enviado: false, motivo: "fila de e-mail indisponível", id: undefined };
 
   const key = Deno.env.get("RESEND_API_KEY");
-  if (!key) return { enviado: false, motivo: "RESEND_API_KEY ausente (fica na fila)", id: linha?.id };
+  // Sem chave, a linha continua queued COM o corpo (ainda pode ser enviada);
+  // a redação só acontece ao virar terminal. expurgar_email_outbox apaga
+  // linhas com mais de 30 dias, inclusive queued esquecidas.
+  if (!key) return { enviado: false, motivo: "RESEND_API_KEY ausente (fica na fila)", id: linha.id };
 
   try {
     const r = await fetch("https://api.resend.com/emails", {
@@ -215,14 +347,43 @@ async function enviarEmail(
     if (!r.ok) throw new Error(dados?.message ?? `HTTP ${r.status}`);
     await svc.from("email_outbox").update({
       status: "sent",
+      body: CORPO_REDIGIDO,
       provider_id: dados?.id ?? null,
       sent_at: new Date().toISOString(),
-    }).eq("id", linha!.id);
-    return { enviado: true, id: linha!.id };
+    }).eq("id", linha.id);
+    return { enviado: true, id: linha.id };
   } catch (e) {
-    await svc.from("email_outbox").update({ status: "failed", error: (e as Error).message }).eq("id", linha!.id);
+    await svc.from("email_outbox").update({
+      status: "failed",
+      body: CORPO_REDIGIDO,
+      error: (e as Error).message,
+    }).eq("id", linha.id);
     return { enviado: false, motivo: (e as Error).message, id: linha?.id };
   }
+}
+
+// E-mail do token TEMPORÁRIO de recuperação (recovery-request). Não confundir
+// com corpoRecuperacao abaixo, que ainda é usado pelo new-code (outra frente).
+function corpoRecuperacaoTemporaria(tokenFormatado: string, email: string) {
+  return [
+    "Código temporário de recuperação do SKYNETchat",
+    "",
+    tokenFormatado,
+    "",
+    `Você pediu para recuperar o acesso à conta ligada a ${email}.`,
+    "Este é um código TEMPORÁRIO, de uso único, válido por 30 minutos.",
+    "Ele NÃO é o seu código permanente de acesso.",
+    "",
+    "Como usar:",
+    "1. Abra a tela de login por código do SKYNETchat e digite este código temporário.",
+    "2. Depois de entrar, gere um novo código permanente no painel da conta",
+    "   e guarde esse novo código com cuidado.",
+    "",
+    "Se não foi você que pediu, ignore esta mensagem: nada muda na sua conta",
+    "e este código expira sozinho em 30 minutos.",
+    "",
+    "SKYNETchat · E2E | AES-256 | ZERO-TRUST",
+  ].join("\n");
 }
 
 function corpoRecuperacao(codigo: string, email: string) {
@@ -269,7 +430,10 @@ Deno.serve(async (req) => {
       return json({ ok: true });
     }
 
-    // ---- cadastro: gera a conta e devolve o código uma única vez ----
+    // ---- cadastro LEGADO só-accounts: gera a conta e devolve o código ----
+    // Não cria usuário Supabase nem linha em auth_codes: esse código NÃO
+    // entra pelo login real (auth-code). Mantido para compatibilidade;
+    // cadastro novo deve ir pela auth-code (frente A sincroniza accounts).
     if (acao === "access-code") {
       if (!(await liberar("acesso:" + ipDe(req), 5, "hour"))) return respostaLimite(CORS);
       const ipCliente = ipDe(req);
@@ -301,6 +465,8 @@ Deno.serve(async (req) => {
 
       return json({
         ok: true,
+        legado: true,
+        escopo: "somente-accounts-legado",
         firestore: firestoreAtivo(),
         code: codigo,
         account: publico(conta),
@@ -310,7 +476,15 @@ Deno.serve(async (req) => {
       });
     }
 
-    // ---- login por código ----
+    // ---- login por código LEGADO (accounts -> sessão opaca do painel) ----
+    // O login real do frontend é auth-code (auth_codes -> JWT Supabase).
+    // Aqui: conta legada só-accounts entra como sempre. Conta com
+    // auth_user_id + linha em auth_codes só entra se o código de accounts
+    // for O MESMO de auth_codes (após a sincronização, são iguais); se
+    // divergirem, auth_codes vence e este caminho recusa com erro genérico.
+    // Fail-soft deliberado: sem PEPPER ou com auth_codes indisponível,
+    // permite (com log) — esta sessão é só do painel, e trancar aqui
+    // tiraria do usuário o caminho de rotação que resolve a divergência.
     if (acao === "login") {
       if (!(await liberar("login:" + ipDe(req), 30, "hour"))) return respostaLimite(CORS);
       const digitado = normaliza(String(corpo.code ?? ""));
@@ -330,6 +504,25 @@ Deno.serve(async (req) => {
         } catch { /* pacote inválido, segue */ }
       }
       if (!alvo) return json({ ok: false, error: "Código não encontrado. Confira os 12 dígitos." }, 404);
+
+      if (alvo.auth_user_id) {
+        try {
+          if (!pepper()) {
+            console.warn(`[auth] login accounts account=${alvo.id}: AUTH_CODE_PEPPER ausente, divergência não conferida (fail-soft)`);
+          } else {
+            const linha = await linhaAuthCodes(svc, String(alvo.auth_user_id));
+            if (linha && !(await codigoConfereAuthCodes(digitado, linha, pepper()))) {
+              console.warn(
+                `[auth] login accounts recusado account=${alvo.id} auth_user=${alvo.auth_user_id}: ` +
+                  "código de accounts diverge de auth_codes (fonte da verdade)",
+              );
+              return json({ ok: false, error: "Código não encontrado. Confira os 12 dígitos." }, 404);
+            }
+          }
+        } catch (e) {
+          console.warn(`[auth] login accounts account=${alvo.id}: checagem de divergência falhou, seguindo fail-soft (${(e as Error).message})`);
+        }
+      }
 
       const sess = novoToken();
       await svc.from("acc_sessions").insert({
@@ -363,25 +556,95 @@ Deno.serve(async (req) => {
       if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email)) {
         return json({ ok: false, error: "Digite um e-mail válido." }, 400);
       }
-      const { data: conta } = await svc.from("accounts")
-        .select("*").ilike("recovery_email", email).limit(1).maybeSingle();
+      // Igualdade sobre o e-mail normalizado (nunca ilike: "_" e "%" do
+      // endereço digitado são curingas e casariam a conta de outra pessoa).
+      // lower() via RPC não existe aqui; o cadastro grava recovery_email já
+      // em minúsculas, e a migration de índice único parcial usa lower().
+      const { data: contas } = await svc.from("accounts")
+        .select("*").eq("recovery_email", email)
+        .eq("recovery_email_verified", true).limit(2);
+      // Duplicado verificado (legado): não envia para ninguém até resolver.
+      const conta = contas?.length === 1 ? contas[0] : null;
 
-      // resposta neutra: não conta se o e-mail existe
-      if (!conta || conta.recovery_email_verified !== true) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
-
-      const codigo = await decifrar(String(conta.code_enc));
-      const formatado = `${codigo.slice(0, 4)}-${codigo.slice(4, 8)}-${codigo.slice(8, 12)}`;
-      const envio = await enviarEmail(svc, {
-        accountId: conta.id,
-        to: email,
-        subject: "Seu código de acesso ao SKYNETchat",
-        body: corpoRecuperacao(formatado, email),
-        kind: "recovery",
-      });
-      return json({
+      // Resposta neutra em TODOS os desfechos abaixo: não conta se o e-mail
+      // existe, se a conta é legada, nem se algo falhou internamente.
+      const neutra = () => json({
         ok: true,
         aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes.",
       });
+      if (!conta || conta.recovery_email_verified !== true || conta.blocked) return neutra();
+
+      // Conta legada sem auth_user_id: o token temporário é consumido pelo
+      // login do auth-code, que emite sessão para o usuário do Supabase Auth.
+      // Sem auth_user_id não há sessão para emitir, então o token seria
+      // inútil — não envia nada (e NUNCA volta a enviar o código permanente).
+      // Essas contas precisam de migração/vínculo assistido (ver
+      // docs/auth-p0-recuperacao.md).
+      if (!conta.auth_user_id) {
+        console.warn("recovery-request: conta sem auth_user_id; token nao emitido", { accountId: conta.id });
+        return neutra();
+      }
+
+      // Fail-soft: sem AUTH_CODE_PEPPER ou sem a tabela recovery_tokens
+      // (migration 20261231040000 ainda não aplicada), loga e responde
+      // neutro. Sem fallback para o código permanente, em hipótese alguma.
+      if (!(Deno.env.get("AUTH_CODE_PEPPER") ?? "")) {
+        console.error("recovery-request: AUTH_CODE_PEPPER ausente; token nao emitido");
+        return neutra();
+      }
+
+      // Invalida tokens anteriores ainda não consumidos desta conta: só o
+      // último pedido vale.
+      const { error: erroInvalidar } = await svc.from("recovery_tokens")
+        .update({ consumed_at: new Date().toISOString() })
+        .eq("account_id", conta.id)
+        .is("consumed_at", null);
+      if (erroInvalidar) {
+        console.error("recovery-request: falha ao invalidar tokens anteriores", {
+          accountId: conta.id,
+          erro: erroInvalidar.message,
+        });
+        return neutra();
+      }
+
+      // Gera e grava o token (só o HMAC vai ao banco). Colisão de
+      // token_lookup é astronomicamente improvável; se acontecer, tenta
+      // outro token uma vez.
+      let digitos = "";
+      let gravado = false;
+      for (let tentativa = 0; tentativa < 2 && !gravado; tentativa++) {
+        digitos = novoTokenRecuperacao();
+        const { error: erroInsert } = await svc.from("recovery_tokens").insert({
+          account_id: conta.id,
+          auth_user_id: conta.auth_user_id,
+          token_lookup: await lookupTokenRecuperacao(digitos),
+          expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        });
+        if (!erroInsert) {
+          gravado = true;
+        } else if (erroInsert.code !== "23505") {
+          console.error("recovery-request: falha ao gravar token", {
+            accountId: conta.id,
+            erro: erroInsert.message,
+          });
+          return neutra();
+        }
+      }
+      if (!gravado) {
+        console.error("recovery-request: colisao repetida de token_lookup", { accountId: conta.id });
+        return neutra();
+      }
+
+      const formatado = `${digitos.slice(0, 4)}-${digitos.slice(4, 8)}-${digitos.slice(8, 12)}`;
+      const destino = String(conta.recovery_email ?? "").trim().toLowerCase();
+      await enviarEmail(svc, {
+        accountId: conta.id,
+        to: destino,
+        subject: "Código temporário de recuperação do SKYNETchat",
+        body: corpoRecuperacaoTemporaria(formatado, destino),
+        kind: "recovery",
+      });
+      return neutra();
     }
 
     // ---- salvar e-mail de recuperação (logado) ----
@@ -462,30 +725,36 @@ Deno.serve(async (req) => {
       return json({ ok: false, error: "Código inválido ou inexistente." }, 400);
     }
 
-    // ---- novo código de segurança ----
+    // ---- novo código de segurança (rotação sincronizada) ----
     if (acao === "new-code") {
       const conta = await contaDaRequisicao(svc, req);
       if (!conta) return json({ ok: false, error: "Entre na conta primeiro." }, 401);
       if (!conta.recovery_email || conta.recovery_email_verified !== true) {
         return json({ ok: false, error: "Verifique seu e-mail de recuperação antes de gerar um novo código." }, 403);
       }
-      const codigo = novoCodigo();
-      await svc.from("accounts").update({
-        code_enc: await cifrar(normaliza(codigo)),
-        code_hint: normaliza(codigo).slice(-4),
-        updated_at: new Date().toISOString(),
-      }).eq("id", conta.id);
-      await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", conta.id);
+      let resultado: Awaited<ReturnType<typeof rotacionarERevogar>>;
+      try {
+        resultado = await rotacionarERevogar(svc, conta);
+      } catch (e) {
+        return respostaErroRotacao(e);
+      }
+      const { rotacao, sessoesRevogadas } = resultado;
+      // Envio existente mantido (frente C trata outbox/recuperação): o
+      // código novo vai para o e-mail verificado E volta nesta resposta.
+      // Atenção: a sessão atual foi revogada junto — o frontend deve
+      // mandar entrar de novo com o código novo (aviso em sessoesRevogadas).
       const envio = await enviarEmail(svc, {
         accountId: conta.id,
         to: conta.recovery_email,
         subject: "Novo código de acesso ao SKYNETchat",
-        body: corpoRecuperacao(codigo, conta.recovery_email),
+        body: corpoRecuperacao(rotacao.codigo, conta.recovery_email),
         kind: "new_code",
       });
       return json({
         ok: true,
-        newCode: codigo,
+        newCode: rotacao.codigo,
+        escopo: rotacao.escopo,
+        sessoesRevogadas,
         sentToEmail: envio.enviado ? conta.recovery_email : null,
         entrega: envio.enviado ? "enviado" : envio.motivo,
       });
@@ -595,14 +864,12 @@ Deno.serve(async (req) => {
         const id = String(corpo.accountId ?? corpo.id ?? "");
         const { data: alvo } = await svc.from("accounts").select("*").eq("id", id).maybeSingle();
         if (!alvo) return json({ ok: false, error: "Conta não encontrada." }, 404);
-        const codigo = novoCodigo();
-        await svc.from("accounts").update({
-          code_enc: await cifrar(normaliza(codigo)),
-          code_hint: normaliza(codigo).slice(-4),
-          updated_at: new Date().toISOString(),
-        }).eq("id", id);
-        await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", id);
-        return json({ ok: true, codigo });
+        try {
+          const { rotacao, sessoesRevogadas } = await rotacionarERevogar(svc, alvo);
+          return json({ ok: true, codigo: rotacao.codigo, escopo: rotacao.escopo, sessoesRevogadas });
+        } catch (e) {
+          return respostaErroRotacao(e);
+        }
       }
 
       if (acao === "admin-fila" && req.method === "GET") {
@@ -659,7 +926,7 @@ Deno.serve(async (req) => {
         ok: true,
         contas: contas ?? 0,
         emails_hoje: emails ?? 0,
-        limite_dia: LIMITE_DIA_FREE,
+        limite_dia: TETO_GLOBAL_DIA,
         na_fila: fila ?? 0,
         cifra: (Deno.env.get("CODE_ENC_KEY") ?? "") ? "AES-256-GCM" : "desligada",
         email_configurado: !!(Deno.env.get("RESEND_API_KEY") ?? ""),

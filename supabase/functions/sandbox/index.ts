@@ -6,6 +6,8 @@
 // POST /sandbox?action=limpar -> apaga tudo da conta
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { fetchPublico } from "../_shared/url-publica.ts";
+import { liberar } from "../_shared/limite.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -18,6 +20,9 @@ const json = (c: unknown, s = 200) =>
 const MAX_ARQ = 256 * 1024; // 256 KB por arquivo
 const MAX_TOTAL = 2 * 1024 * 1024; // 2 MB por conta
 const MAX_ARQUIVOS = 200;
+const MAX_LINHA = 32 * 1024; // teto da linha de comando inteira
+const MAX_COMANDOS = 20; // comandos encadeados por execução
+const MAX_CURL_POR_EXECUCAO = 3;
 
 const db = () =>
   createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
@@ -237,15 +242,15 @@ async function simples(conta: string, cwd: string, linha: string): Promise<{ ok:
     }
     case "curl": {
       const url = args[0] ?? "";
-      if (!/^https?:\/\//i.test(url)) return { ok: false, saida: "curl: informe uma url https", cwd };
-      try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(12000), headers: { "user-agent": "skynet-sandbox/1.0" } });
-        const tipo = r.headers.get("content-type") ?? "";
-        const texto = (await r.text()).slice(0, 4000);
-        return { ok: r.ok, saida: `HTTP ${r.status} · ${tipo}\n${texto}`, cwd };
-      } catch (e) {
-        return { ok: false, saida: `curl: ${String((e as Error)?.message ?? e).slice(0, 120)}`, cwd };
+      if (!url) return { ok: false, saida: "curl: informe uma url https", cwd };
+      if (!(await liberar(`sandbox-curl:${conta}`, 30, "hour"))) {
+        return { ok: false, saida: "curl: limite de requisições por hora atingido", cwd };
       }
+      // Anti-SSRF: só https público, DNS validado, redirects revalidados,
+      // teto de bytes em streaming (ver _shared/url-publica.ts).
+      const r = await fetchPublico(url, { timeoutMs: 12000, maxBytes: 64 * 1024 });
+      if (r.erro && r.status === undefined) return { ok: false, saida: `curl: ${r.erro}`, cwd };
+      return { ok: r.ok, saida: `HTTP ${r.status} · ${r.tipo ?? ""}\n${(r.texto ?? r.erro ?? "").slice(0, 4000)}`, cwd };
     }
     default:
       return { ok: false, saida: `comando desconhecido: ${cmd} — digite help`, cwd };
@@ -254,13 +259,24 @@ async function simples(conta: string, cwd: string, linha: string): Promise<{ ok:
 
 /** Executa a linha inteira: redirecionamentos > e >>, depois && e ; */
 async function executar(conta: string, cwdInicial: string, linhaBruta: string) {
-  const linha = String(linhaBruta ?? "").trim().slice(0, 400000);
+  const bruta = String(linhaBruta ?? "");
+  if (bruta.length > MAX_LINHA) {
+    return { ok: false, saida: `linha longa demais (máx. ${MAX_LINHA / 1024} KB)`, cwd: cwdInicial };
+  }
+  const linha = bruta.trim();
   if (!linha) return { ok: true, saida: "", cwd: cwdInicial };
   let cwd = cwdInicial;
   const saidas: string[] = [];
   let okTotal = true;
 
-  for (const trecho of linha.split(/&&|;/).map((t) => t.trim()).filter(Boolean)) {
+  const trechos = linha.split(/&&|;/).map((t) => t.trim()).filter(Boolean);
+  if (trechos.length > MAX_COMANDOS) {
+    return { ok: false, saida: `comandos demais numa execução (máx. ${MAX_COMANDOS})`, cwd: cwdInicial };
+  }
+  if (trechos.filter((t) => /^curl\b/.test(t)).length > MAX_CURL_POR_EXECUCAO) {
+    return { ok: false, saida: `curl demais numa execução (máx. ${MAX_CURL_POR_EXECUCAO})`, cwd: cwdInicial };
+  }
+  for (const trecho of trechos) {
     const redir = trecho.match(/^(.*?)(>>|>)\s*(\S+)$/);
     if (redir) {
       const [, corpo, op, destino] = redir;

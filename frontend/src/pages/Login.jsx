@@ -4,7 +4,7 @@ import AuthShell from "../components/AuthShell.jsx";
 import { formatCode } from "../code-format.js";
 import { codeAuth } from "../lib.js";
 import { useAuth } from "../auth.jsx";
-import { destinoSeguro } from "../auth-helpers.js";
+import { destinoSeguro, mensagemErroRede } from "../auth-helpers.js";
 
 /** /login: e-mail + senha (principal) e código de 12 dígitos (alternativo). */
 export default function Login() {
@@ -29,29 +29,55 @@ export default function Login() {
     e?.preventDefault?.();
     if (busy || !/.+@.+\..+/.test(email) || senha.length < 6) return;
     setBusy(true); setErro(""); setAviso(""); setNaoConfirmado(false);
-    const r = await entrar(email, senha);
-    setBusy(false);
-    if (!r.ok) { setErro(r.erro); return; }
-    if (r.precisaConfirmar) {
-      setNaoConfirmado(true);
-      setAviso("Sua conta existe, mas o e-mail ainda não foi confirmado.");
-      return;
+    try {
+      const r = await entrar(email, senha);
+      if (!r.ok) { setErro(r.erro); return; }
+      if (r.precisaConfirmar) {
+        setNaoConfirmado(true);
+        setAviso("Sua conta existe, mas o e-mail ainda não foi confirmado.");
+        return;
+      }
+      navigate(destino, { replace: true });
+    } catch (e) {
+      setErro(mensagemErroRede(e));
+    } finally {
+      setBusy(false);
     }
-    navigate(destino, { replace: true });
   }
 
   async function entrarComCodigo() {
     if (digits.length !== 12 || busy) return;
     setBusy(true); setErro(""); setAviso("");
-    const data = await codeAuth("login", { code: digits });
-    setBusy(false);
-    if (data.ok && data.session) navigate(destino, { replace: true });
-    else setErro(data.error || "Não foi possível entrar. Verifique o código.");
+    try {
+      const data = await codeAuth("login", { code: digits });
+      if (data.ok && (data.session || data.sessaoConfirmada)) {
+        if (data.recovery) {
+          // código temporário de recuperação: já foi consumido neste login
+          try {
+            sessionStorage.setItem("skynet-aviso-recuperacao",
+              "Você entrou com um código temporário de recuperação (uso único, já consumido). Gere agora um novo código permanente no painel da conta (Conta → gerar novo código) e guarde-o.");
+          } catch { /* aviso é best-effort */ }
+        }
+        navigate(data.recovery ? "/account" : destino, { replace: true });
+      } else if (data.ok) {
+        setErro("O código foi aceito, mas a sessão não foi criada. Tente entrar de novo.");
+      } else {
+        setErro(data.error || "Não foi possível entrar. Verifique o código.");
+      }
+    } catch (e) {
+      setErro(mensagemErroRede(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function reenviar() {
-    const r = await reenviarConfirmacao(email);
-    setAviso(r.ok ? "Confirmação reenviada. Confira a caixa de entrada e o spam." : r.erro);
+    try {
+      const r = await reenviarConfirmacao(email);
+      setAviso(r.ok ? "Confirmação reenviada. Confira a caixa de entrada e o spam." : r.erro);
+    } catch (e) {
+      setAviso(mensagemErroRede(e));
+    }
   }
 
   return (
@@ -101,7 +127,7 @@ export default function Login() {
           <button type="button" onClick={entrarComCodigo} disabled={digits.length !== 12 || busy}>
             {busy ? "VERIFICANDO…" : "ENTRAR COM CÓDIGO"}
           </button>
-          <p className="hint">O código é o mesmo usado antes. Nada mudou para quem já tem conta.</p>
+          <p className="hint">Vale o código permanente de 12 dígitos ou o código temporário de recuperação enviado por e-mail (uso único, válido por 30 minutos).</p>
         </div>
       )}
 

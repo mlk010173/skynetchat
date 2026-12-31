@@ -6,10 +6,15 @@
 // Orçamento total da requisição: 50s (NVIDIA até ~28s, Pollinations até
 // ~20s, sempre respeitando o prazo restante). O corpo é validado ANTES de
 // consumir quota: POST vazio/sem prompt responde 400 na hora, sem gastar
-// quota nem pendurar. Se a RPC de quota falhar, degrada para o Pollinations
-// (grátis) em vez de 503 — a chave NVIDIA só é usada com quota confirmada.
+// quota nem pendurar. Identidade autenticada é obrigatória e a quota é por
+// conta em todos os caminhos; sem quota confirmada nada é gerado.
+// Nota: a API pública do Pollinations só aceita o prompt no path da URL
+// (GET /prompt/<prompt>); não há alternativa POST documentada, então o
+// prompt ainda trafega na URL para esse provedor — mitigado por auth+quota.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corpoImagemNvidia, dimensoesFlux2, MODELOS_IMAGEM, prepararPrompt } from "../_shared/midia-geracao.ts";
+import { resolverIdentidade } from "../_shared/identidade.ts";
+import { liberar } from "../_shared/limite.ts";
 
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
 const SUPA_URL = Deno.env.get("SUPABASE_URL") ?? "";
@@ -26,7 +31,7 @@ const TIMEOUT_QUOTA_MS = 5_000;
 
 const cors = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session",
+  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session, x-conta-id",
   "access-control-allow-methods": "POST, OPTIONS",
 };
 const json = (c: number, b: unknown) =>
@@ -35,22 +40,25 @@ const json = (c: number, b: unknown) =>
 type Quota =
   | { estado: "ok" }
   | { estado: "excedida" }
-  | { estado: "indisponivel" }; // RPC falhou/sem config -> só Pollinations
+  | { estado: "indisponivel" }; // sem quota confirmada -> nada é gerado (503)
 
-async function quotaDeImagem(req: Request): Promise<Quota> {
-  if (!admin) return { estado: "indisponivel" };
-  const rawIp = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-real-ip") ??
-    req.headers.get("x-forwarded-for") ?? "desconhecido";
-  const ip = rawIp.split(",")[0].trim().slice(0, 128) || "desconhecido";
-  try {
-    const { data, error } = await admin
-      .rpc("consume_image_quota", { p_ip: ip, p_limit: LIMITE_IMAGENS_HORA })
-      .abortSignal(AbortSignal.timeout(TIMEOUT_QUOTA_MS));
-    if (error) return { estado: "indisponivel" };
-    return data === true ? { estado: "ok" } : { estado: "excedida" };
-  } catch {
-    return { estado: "indisponivel" };
+// Quota por CONTA (identidade autenticada), não por IP: IP é forjável via
+// header e compartilhado via NAT. Vale para TODOS os caminhos, incluindo
+// Pollinations/HF — nenhum provedor contorna a quota.
+async function quotaDeImagem(contaId: string): Promise<Quota> {
+  if (admin) {
+    try {
+      const { data, error } = await admin
+        .rpc("consume_image_quota", { p_ip: `conta:${contaId}`, p_limit: LIMITE_IMAGENS_HORA })
+        .abortSignal(AbortSignal.timeout(TIMEOUT_QUOTA_MS));
+      if (!error) return data === true ? { estado: "ok" } : { estado: "excedida" };
+    } catch { /* cai para o limitador genérico abaixo */ }
   }
+  // RPC de quota indisponível: limitador genérico por conta, fail-closed.
+  // Nunca degradar para geração sem quota.
+  return (await liberar(`imagem:${contaId}`, LIMITE_IMAGENS_HORA, "hour"))
+    ? { estado: "ok" }
+    : { estado: "indisponivel" };
 }
 
 // Modelos e payloads vivem em _shared/midia-geracao.ts (núcleo puro testado):
@@ -144,22 +152,29 @@ Deno.serve(async (req) => {
     return null;
   };
 
-  if (pedido === "pollinations" || pedido === "hf" || pedido === "huggingface") {
+  // 2) Identidade obrigatória: sessão por código, JWT do Supabase ou
+  // chamada interna (service role + x-conta-id). Anônimo não gera imagem
+  // nem consome chave de provedor.
+  const identidade = await resolverIdentidade(req).catch(() => null);
+  if (!identidade) {
+    return json(401, { ok: false, error: "Entre na sua conta para gerar imagens." });
+  }
+
+  // 3) Quota por conta em TODOS os caminhos (NVIDIA, Pollinations, HF).
+  const quota = await quotaDeImagem(identidade.id);
+  if (quota.estado === "excedida") {
+    return json(429, { ok: false, error: `limite de ${LIMITE_IMAGENS_HORA} gerações por hora atingido para esta conta` });
+  }
+  if (quota.estado === "indisponivel") {
+    return json(503, { ok: false, error: "quota de geração indisponível agora" });
+  }
+
+  if (pedido === "pollinations" || pedido === "hf" || pedido === "huggingface" || !K) {
     return (await responderPollinations()) ??
       json(502, { ok: false, error: "geracao falhou", provedor: "pollinations" });
   }
 
-  // 2) Quota por IP. Excedida = 429; RPC indisponível = degrada p/ Pollinations.
-  const quota = await quotaDeImagem(req);
-  if (quota.estado === "excedida") {
-    return json(429, { ok: false, error: `limite de ${LIMITE_IMAGENS_HORA} gerações por hora atingido para este IP` });
-  }
-  if (quota.estado === "indisponivel" || !K) {
-    return (await responderPollinations()) ??
-      json(503, { ok: false, error: "nenhum provedor de imagem disponivel" });
-  }
-
-  // 3) NVIDIA dentro do orçamento; falhou, Pollinations com o que restar.
+  // 4) NVIDIA dentro do orçamento; falhou, Pollinations com o que restar.
   let erroNvidia = "";
   try {
     const timeout = Math.min(TIMEOUT_NVIDIA_MS, restante() - 1_000);

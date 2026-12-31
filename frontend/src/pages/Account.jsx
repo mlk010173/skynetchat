@@ -1,6 +1,26 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { getSession, supabase, contaAuth } from "../lib.js";
+import { mensagemErroRede } from "../auth-helpers.js";
+
+// Verificação de e-mail pendente: guardamos SÓ {email, expiraEm} em
+// sessionStorage para o campo do código de 8 dígitos sobreviver a um
+// reload. O código digitado NUNCA é persistido (é um segredo de uso
+// único); a marca some após sucesso ou expiração (15 min).
+const CHAVE_VERIF_PENDENTE = "skynet-verificacao-email-pendente";
+function guardarVerifPendente(email) {
+  try { sessionStorage.setItem(CHAVE_VERIF_PENDENTE, JSON.stringify({ email, expiraEm: Date.now() + 15 * 60 * 1000 })); } catch { /* best-effort */ }
+}
+function limparVerifPendente() {
+  try { sessionStorage.removeItem(CHAVE_VERIF_PENDENTE); } catch { /* best-effort */ }
+}
+function lerVerifPendente() {
+  try {
+    const d = JSON.parse(sessionStorage.getItem(CHAVE_VERIF_PENDENTE) || "null");
+    if (!d || !d.expiraEm || Date.now() > d.expiraEm) { limparVerifPendente(); return null; }
+    return d;
+  } catch { return null; }
+}
 
 /** /account — modal de conta: abas Conta/Segurança/Assinatura. */
 export default function Account() {
@@ -20,6 +40,9 @@ export default function Account() {
   const [nickMsg, setNickMsg] = useState("");
   const [myCode, setMyCode] = useState("");
   const [codeBusy, setCodeBusy] = useState(false);
+  const [confirmandoNovoCodigo, setConfirmandoNovoCodigo] = useState(false);
+  const [codigoCopiado, setCodigoCopiado] = useState(false);
+  const [avisoRecuperacao, setAvisoRecuperacao] = useState("");
 
   // --- e-mail de recuperacao com verificacao por codigo de 8 digitos ---
   const [email, setEmail] = useState("");
@@ -37,6 +60,15 @@ export default function Account() {
   const [chaveErro, setChaveErro] = useState("");
 
   useEffect(() => {
+    const pendente = lerVerifPendente();
+    if (pendente) { setCodigoEnviado(true); if (pendente.email) setEmail(pendente.email); }
+    try {
+      const aviso = sessionStorage.getItem("skynet-aviso-recuperacao");
+      if (aviso) { setAvisoRecuperacao(aviso); sessionStorage.removeItem("skynet-aviso-recuperacao"); }
+    } catch { /* best-effort */ }
+  }, []);
+
+  useEffect(() => {
     getSession().then((s) => {
       if (s?.user) { setUser(s.user); setNick(String(s.user.user_metadata?.nickname ?? "")); }
       else setGuest(true);
@@ -46,9 +78,9 @@ export default function Account() {
   useEffect(() => {
     let vivo = true;
     (async () => {
-      const s = await getSession();
+      const s = await getSession().catch(() => null);
       if (!s?.access_token) return;
-      const d = await contaAuth("session", {}, s.access_token);
+      const d = await contaAuth("session", {}, s.access_token).catch(() => null);
       if (!vivo || !d?.ok || !d.user) return;
       setEmail(String(d.user.recoveryEmail ?? ""));
       if (typeof d.user.recoveryEmailVerified === "boolean") setVerificado(d.user.recoveryEmailVerified);
@@ -59,23 +91,58 @@ export default function Account() {
   async function salvarNick() {
     if (nickBusy) return;
     setNickBusy(true); setNickMsg("");
-    const { error } = await supabase.auth.updateUser({ data: { nickname: nick.trim() } });
-    setNickBusy(false);
-    setNickMsg(error ? "falha ao salvar" : "// salvo — a IA vai te chamar assim");
+    try {
+      const { error } = await supabase.auth.updateUser({ data: { nickname: nick.trim() } });
+      setNickMsg(error ? "falha ao salvar" : "// salvo — a IA vai te chamar assim");
+    } catch (e) {
+      setNickMsg(mensagemErroRede(e));
+    } finally {
+      setNickBusy(false);
+    }
   }
 
   async function gerarNovoCodigo() {
     if (codeBusy) return;
     setCodeBusy(true); setErro(""); setSaved("");
-    const s = await getSession();
-    const d = await contaAuth("new-code", {}, s?.access_token ?? null);
-    setCodeBusy(false);
-    if (d?.ok && d.newCode) {
-      setMyCode(d.newCode);
-      setSaved(d.sentToEmail ? "novo codigo gerado e enviado para " + d.sentToEmail : "novo codigo gerado. Guarde agora: ele nao aparece de novo.");
-    } else {
-      setErro(d?.error || "Nao foi possivel gerar um novo codigo.");
-      if (d?.error && /verifique seu e-mail/i.test(d.error)) setVerificado(false);
+    try {
+      const s = await getSession();
+      const d = await contaAuth("new-code", {}, s?.access_token ?? null);
+      if (d?.ok && (d.newCode || d.code)) {
+        setMyCode(d.newCode || d.code);
+        setConfirmandoNovoCodigo(false);
+        const partes = [d.sentToEmail
+          ? "novo código gerado e enviado para " + d.sentToEmail
+          : "novo código gerado. Guarde agora: ele não aparece de novo."];
+        // campos novos do backend, tolerantes à ausência
+        if (typeof d.sessoesRevogadas === "number") {
+          partes.push(d.sessoesRevogadas > 0
+            ? `${d.sessoesRevogadas} sessão(ões) antiga(s) revogada(s); entre de novo com o código novo.`
+            : "Nenhuma sessão antiga para revogar.");
+        } else if (d.sessoesRevogadas === true) {
+          partes.push("Sessões antigas revogadas; entre de novo com o código novo.");
+        } else if (d.sessoesRevogadas === false || d.revogacaoParcial) {
+          partes.push("Aviso: nem todas as sessões antigas puderam ser revogadas. Se desconfiar de acesso indevido, fale com o suporte.");
+        }
+        if (typeof d.aviso === "string" && d.aviso) partes.push(d.aviso);
+        setSaved(partes.join(" "));
+      } else {
+        setErro(d?.error || "Não foi possível gerar um novo código.");
+        if (d?.error && /verifique seu e-mail/i.test(d.error)) setVerificado(false);
+      }
+    } catch (e) {
+      setErro(mensagemErroRede(e));
+    } finally {
+      setCodeBusy(false);
+    }
+  }
+
+  async function copiarNovoCodigo() {
+    try {
+      await navigator.clipboard.writeText(myCode);
+      setCodigoCopiado(true);
+      setTimeout(() => setCodigoCopiado(false), 2500);
+    } catch {
+      setErro("Não foi possível copiar automaticamente. Anote o código manualmente.");
     }
   }
 
@@ -83,15 +150,21 @@ export default function Account() {
   async function salvarEmail() {
     if (busy || !/.+@.+\..+/.test(email)) return;
     setBusy(true); setSaved(""); setErro("");
-    const s = await getSession();
-    const d = await contaAuth("recovery-email", { email: email.trim().toLowerCase() }, s?.access_token ?? null);
-    setBusy(false);
-    if (d?.ok) {
-      setVerificado(false);
-      setCodigoEnviado(true);
-      setSaved(d.aviso || "Codigo enviado. Verifique sua caixa de entrada.");
-    } else {
-      setErro(d?.error || "Nao foi possivel salvar o e-mail.");
+    try {
+      const s = await getSession();
+      const d = await contaAuth("recovery-email", { email: email.trim().toLowerCase() }, s?.access_token ?? null);
+      if (d?.ok) {
+        setVerificado(false);
+        setCodigoEnviado(true);
+        guardarVerifPendente(email.trim().toLowerCase());
+        setSaved(d.aviso || "Código enviado. Verifique sua caixa de entrada.");
+      } else {
+        setErro(d?.error || "Não foi possível salvar o e-mail.");
+      }
+    } catch (e) {
+      setErro(mensagemErroRede(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -99,51 +172,72 @@ export default function Account() {
   async function confirmarCodigo() {
     if (verificando || code8.length !== 8) return;
     setVerificando(true); setErro(""); setSaved("");
-    const s = await getSession();
-    const d = await contaAuth("recovery-email-verify", { code: code8 }, s?.access_token ?? null);
-    setVerificando(false);
-    if (d?.ok && d.verified) {
-      setVerificado(true);
-      setCodigoEnviado(false);
-      setCode8("");
-      setSaved("e-mail verificado — recuperacao por e-mail liberada");
-    } else {
-      setErro(d?.error || "Codigo invalido.");
+    try {
+      const s = await getSession();
+      const d = await contaAuth("recovery-email-verify", { code: code8 }, s?.access_token ?? null);
+      if (d?.ok && d.verified) {
+        setVerificado(true);
+        setCodigoEnviado(false);
+        setCode8("");
+        limparVerifPendente();
+        setSaved("e-mail verificado — recuperação por e-mail liberada");
+      } else {
+        setErro(d?.error || "Código inválido.");
+        if (/expirad|limite de tentativas/i.test(d?.error || "")) limparVerifPendente();
+      }
+    } catch (e) {
+      setErro(mensagemErroRede(e));
+    } finally {
+      setVerificando(false);
     }
   }
 
   async function carregarChaves() {
-    const s = await getSession();
-    if (!s?.access_token) { setChaves([]); return; }
-    const d = await contaAuth("apikey-list", {}, s.access_token);
-    if (d?.ok) setChaves(d.chaves ?? []);
-    else { setChaves([]); setChaveErro(d?.error || "Não consegui listar suas chaves."); }
+    try {
+      const s = await getSession();
+      if (!s?.access_token) { setChaves([]); return; }
+      const d = await contaAuth("apikey-list", {}, s.access_token);
+      if (d?.ok) setChaves(d.chaves ?? []);
+      else { setChaves([]); setChaveErro(d?.error || "Não consegui listar suas chaves."); }
+    } catch (e) {
+      setChaves([]); setChaveErro(mensagemErroRede(e));
+    }
   }
 
   async function gerarChave() {
     if (chaveBusy) return;
     setChaveBusy(true); setChaveErro(""); setChaveMsg(""); setChaveNova("");
-    const s = await getSession();
-    const d = await contaAuth("apikey-new", { nome: chaveNome.trim() || "chave" }, s?.access_token ?? null);
-    setChaveBusy(false);
-    if (d?.ok && d.chave) {
-      setChaveNova(d.chave);
-      setChaveNome("");
-      setChaveMsg(d.aviso || "Guarde agora: ela não aparece de novo.");
-      carregarChaves();
-    } else {
-      setChaveErro(d?.error || "Não consegui criar a chave.");
+    try {
+      const s = await getSession();
+      const d = await contaAuth("apikey-new", { nome: chaveNome.trim() || "chave" }, s?.access_token ?? null);
+      if (d?.ok && d.chave) {
+        setChaveNova(d.chave);
+        setChaveNome("");
+        setChaveMsg(d.aviso || "Guarde agora: ela não aparece de novo.");
+        carregarChaves();
+      } else {
+        setChaveErro(d?.error || "Não consegui criar a chave.");
+      }
+    } catch (e) {
+      setChaveErro(mensagemErroRede(e));
+    } finally {
+      setChaveBusy(false);
     }
   }
 
   async function revogarChave(id) {
     if (chaveBusy) return;
     setChaveBusy(true); setChaveErro(""); setChaveMsg("");
-    const s = await getSession();
-    const d = await contaAuth("apikey-revoke", { id }, s?.access_token ?? null);
-    setChaveBusy(false);
-    if (d?.ok) { setChaveMsg("chave revogada"); carregarChaves(); }
-    else setChaveErro(d?.error || "Não consegui revogar a chave.");
+    try {
+      const s = await getSession();
+      const d = await contaAuth("apikey-revoke", { id }, s?.access_token ?? null);
+      if (d?.ok) { setChaveMsg("chave revogada"); carregarChaves(); }
+      else setChaveErro(d?.error || "Não consegui revogar a chave.");
+    } catch (e) {
+      setChaveErro(mensagemErroRede(e));
+    } finally {
+      setChaveBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -153,7 +247,7 @@ export default function Account() {
 
   async function sair() {
     try { await contaAuth("logout"); } catch { /* sessão por JWT não usa token opaco */ }
-    await supabase.auth.signOut();
+    try { await supabase.auth.signOut(); } catch { /* segue para a home mesmo assim */ }
     navigate("/", { replace: true });
   }
 
@@ -180,6 +274,7 @@ export default function Account() {
 
         {tab === "conta" && (
           <div className="pro-body">
+            {avisoRecuperacao && <p className="aviso-ok" role="status">{avisoRecuperacao}</p>}
             {guest && <p className="hint">Entre na sua conta para ver seus dados.</p>}
             {guest && <Link to="/login" className="pro-btn green" style={{ textAlign: "center" }}>ENTRAR</Link>}
             {user && (
@@ -198,11 +293,22 @@ export default function Account() {
                   <>
                     <b className="code-digits">{myCode.replace(/(\d{4})(?=\d)/g, "$1 ")}</b>
                     <small>Use este código para fazer login. Anote: ele não aparece de novo.</small>
-                    <button type="button" className="pro-btn green-outline" onClick={() => { navigator.clipboard?.writeText(myCode); }}>⧉ Copiar código</button>
+                    <button type="button" className="pro-btn green-outline" onClick={copiarNovoCodigo}>{codigoCopiado ? "✓ Código copiado" : "⧉ Copiar código"}</button>
                   </>
                 ) : (
                   <>
-                    <button type="button" className="pro-btn green-outline" onClick={gerarNovoCodigo} disabled={codeBusy || verificado !== true}>{codeBusy ? "…" : "gerar novo código"}</button>
+                    {confirmandoNovoCodigo ? (
+                      <>
+                        <small>
+                          Gerar um código novo <b>revoga o código antigo e encerra as sessões</b> abertas.
+                          Você precisará entrar de novo com o código novo — guarde-o assim que ele aparecer.
+                        </small>
+                        <button type="button" className="pro-btn danger" onClick={gerarNovoCodigo} disabled={codeBusy}>{codeBusy ? "GERANDO…" : "SIM, REVOGAR E GERAR NOVO"}</button>
+                        <button type="button" className="pro-btn" onClick={() => setConfirmandoNovoCodigo(false)} disabled={codeBusy}>cancelar</button>
+                      </>
+                    ) : (
+                      <button type="button" className="pro-btn green-outline" onClick={() => setConfirmandoNovoCodigo(true)} disabled={codeBusy || verificado !== true}>gerar novo código</button>
+                    )}
                     {verificado !== true && <small>Verifique o e-mail de recuperação abaixo antes de gerar um código novo.</small>}
                   </>
                 )}

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import AuthShell from "../components/AuthShell.jsx";
 import { contaAuth } from "../lib.js";
 import { useAuth } from "../auth.jsx";
+import { mensagemErroRede } from "../auth-helpers.js";
 
 /** /recovery: redefinir senha por e-mail (principal) ou recuperar o código de 12 dígitos. */
 export default function Recovery() {
@@ -18,19 +19,29 @@ export default function Recovery() {
   async function enviarSenha() {
     if (busy || !emailValido) return;
     setBusy(true); setEstado(""); setDetalhe("");
-    const r = await recuperarSenha(email);
-    setBusy(false);
-    if (r.ok) setEstado("enviado");
-    else { setEstado("erro"); setDetalhe(r.erro); }
+    try {
+      const r = await recuperarSenha(email);
+      if (r.ok) setEstado("enviado");
+      else { setEstado("erro"); setDetalhe(r.erro); }
+    } catch (e) {
+      setEstado("erro"); setDetalhe(mensagemErroRede(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function enviarCodigo() {
     if (busy || !emailValido) return;
     setBusy(true); setEstado(""); setDetalhe("");
-    const data = await contaAuth("recovery-request", { email });
-    setBusy(false);
-    if (data.ok) { setEstado("enviado"); setDetalhe(data.aviso || data.mensagem || ""); }
-    else { setEstado("erro"); setDetalhe(data.error || "Não foi possível solicitar a recuperação."); }
+    try {
+      const data = await contaAuth("recovery-request", { email });
+      if (data.ok) { setEstado("enviado"); setDetalhe(""); }
+      else { setEstado("erro"); setDetalhe(data.error || "Não foi possível solicitar a recuperação."); }
+    } catch (e) {
+      setEstado("erro"); setDetalhe(mensagemErroRede(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -66,6 +77,11 @@ export default function Recovery() {
       ) : (
         <div className="auth-form">
           <p>Quem entrou pelo código de 12 dígitos pode solicitar a recuperação pelo e-mail cadastrado.</p>
+          <p className="muted">
+            Você recebe por e-mail um código <b>temporário, de uso único e válido por 30 minutos</b>.
+            Entre com ele na tela de login e, já dentro da conta, gere um novo código permanente
+            no painel da conta. O código temporário não substitui o permanente.
+          </p>
           <label className="code-label" htmlFor="rec-email-cod">EMAIL DE RECUPERAÇÃO</label>
           <input id="rec-email-cod" type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="email@exemplo.com" aria-label="Email de recuperação" />
           <button type="button" onClick={enviarCodigo} disabled={busy || !emailValido}>
@@ -73,7 +89,7 @@ export default function Recovery() {
           </button>
           <p className="hint">O e-mail precisa estar verificado na sua conta (aba Conta) para o código chegar.</p>
           {estado === "enviado" && (
-            <p className="aviso-ok" role="status">{detalhe || "Pedido registrado. O código novo chega pelo e-mail cadastrado."}</p>
+            <p className="aviso-ok" role="status">{"Se este e-mail estiver cadastrado e verificado, o código temporário chega em instantes. Confira a caixa de entrada e o spam, entre com ele no login em até 30 minutos e gere um novo código permanente no painel da conta."}</p>
           )}
         </div>
       )}

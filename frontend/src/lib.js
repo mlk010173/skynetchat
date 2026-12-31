@@ -1,6 +1,7 @@
 // Ligação real com o backend Supabase (Edge Functions + Auth + Realtime).
 import { createClient } from "@supabase/supabase-js";
 import { cacheSWR, esperaBackoff, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
+import { mensagemErroRede, normalizarRespostaAuth } from "./auth-helpers.js";
 
 export { imagemDeResposta } from "./conexao.js";
 
@@ -277,38 +278,69 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
   return "ok";
 }
 
-/** Auth por código de 12 dígitos (modelo do site real). */
+/** Auth por código de 12 dígitos (função auth-code) e API de conta (função auth).
+ *  CONTRATO (ver auth-helpers.js): NUNCA rejeita. Resolve sempre um objeto:
+ *  sucesso { ok:true, ... } / falha { ok:false, error:"pt-BR amigável",
+ *  codigoErro?, correlation_id?, status? }. Timeout, queda de rede e JSON
+ *  inválido viram { ok:false, error } — quem chama usa try/catch/finally
+ *  mesmo assim e restaura o botão no finally. */
 export async function codeAuth(action, payload = {}, token = null) {
-  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth-code`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: SUPA_ANON,
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ action, ...payload }),
-  }, { timeoutMs: 20000 });
-  const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
-  if (data.ok && data.session) {
-    await supabase.auth.setSession({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
+  let res;
+  try {
+    res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth-code`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPA_ANON,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ action, ...payload }),
+    }, { timeoutMs: 20000 });
+  } catch (erro) {
+    return { ok: false, error: mensagemErroRede(erro) };
+  }
+  const bruto = await res.json().catch(() => null);
+  const data = normalizarRespostaAuth(bruto, { status: res.status });
+  if (data.ok && data.session?.access_token && data.session?.refresh_token) {
+    try {
+      const { error } = await supabase.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
+      // código válido mas sessão não gravada: a tela mostra o código e
+      // orienta login manual, sem afirmar que "entrou automaticamente"
+      if (error) return { ...data, sessaoPendente: true };
+      return { ...data, sessaoConfirmada: true };
+    } catch {
+      return { ...data, sessaoPendente: true };
+    }
+  }
+  if (data.ok && (data.code || data.avisoSessaoPendente || data.sessaoPendente)) {
+    return { ...data, sessaoPendente: true };
   }
   return data;
 }
 
-/** Chamadas da API nova de conta (função `auth`, v39+): /functions/v1/auth?action=… */
+/** Chamadas da API de conta (função `auth`): /functions/v1/auth?action=…
+ *  Mesmo contrato de codeAuth: nunca rejeita, sempre { ok, error? }. */
 export async function contaAuth(action, payload = {}, token = null) {
   const temCorpo = payload && Object.keys(payload).length > 0;
-  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
-    method: temCorpo ? "POST" : "GET",
-    headers: {
-      "Content-Type": "application/json",
-      apikey: SUPA_ANON,
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    ...(temCorpo ? { body: JSON.stringify(payload) } : {}),
-  }, { timeoutMs: temCorpo ? 30000 : 20000 });
-  const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
-  return data;
+  let res;
+  try {
+    res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
+      method: temCorpo ? "POST" : "GET",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: SUPA_ANON,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      ...(temCorpo ? { body: JSON.stringify(payload) } : {}),
+    }, { timeoutMs: temCorpo ? 30000 : 20000 });
+  } catch (erro) {
+    return { ok: false, error: mensagemErroRede(erro) };
+  }
+  const bruto = await res.json().catch(() => null);
+  return normalizarRespostaAuth(bruto, { status: res.status });
 }
 
 let MODEL_LIST = [];

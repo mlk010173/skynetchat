@@ -44,3 +44,58 @@ describe("destinoSeguro", () => {
     expect(destinoSeguro(undefined)).toBe("/");
   });
 });
+
+import { correlationIdDe, mensagemErroAuth, mensagemErroRede, normalizarRespostaAuth } from "./auth-helpers.js";
+
+describe("mensagemErroAuth (sem código cru)", () => {
+  it("mapeia user_create e mostra correlation_id", () => {
+    const m = mensagemErroAuth({ error: "user_create", correlation_id: "abc-123" });
+    expect(m).not.toContain("user_create");
+    expect(m).toContain("código de suporte: abc-123");
+  });
+  it("mapeia code_store/code_collision/unauthorized", () => {
+    expect(mensagemErroAuth({ error: "code_store" })).not.toContain("code_store");
+    expect(mensagemErroAuth({ error: "code_collision" })).toContain("Tente novamente");
+    expect(mensagemErroAuth({ error: "unauthorized" })).toContain("sessão expirou");
+  });
+  it("código cru desconhecido vira fallback, nunca o cru", () => {
+    expect(mensagemErroAuth({ error: "algo_muito_interno" })).not.toContain("algo_muito_interno");
+  });
+  it("preserva frase humana do backend", () => {
+    expect(mensagemErroAuth({ error: "Verifique seu e-mail de recuperação." })).toContain("Verifique seu e-mail");
+  });
+  it("limite de tentativas e turnstile têm mensagem própria", () => {
+    expect(mensagemErroAuth({ error: "muitas tentativas por hora" })).toContain("Muitas tentativas");
+    expect(mensagemErroAuth({ error: "Verificação de segurança falhou." })).toContain("Verificação de segurança");
+  });
+});
+
+describe("normalizarRespostaAuth (contrato codeAuth/contaAuth)", () => {
+  it("sucesso passa com ok:true e campos intactos", () => {
+    expect(normalizarRespostaAuth({ ok: true, code: "123" })).toEqual({ ok: true, code: "123" });
+  });
+  it("erro sem ok vira ok:false amigável com codigoErro", () => {
+    const r = normalizarRespostaAuth({ error: "user_create" }, { status: 500 });
+    expect(r.ok).toBe(false);
+    expect(r.error).not.toContain("user_create");
+    expect(r.codigoErro).toBe("user_create");
+    expect(r.status).toBe(500);
+  });
+  it("resposta inválida (null/texto) vira ok:false", () => {
+    expect(normalizarRespostaAuth(null).ok).toBe(false);
+    expect(normalizarRespostaAuth("oops").ok).toBe(false);
+  });
+  it("correlationId aceita nomes alternativos e limpa lixo", () => {
+    expect(correlationIdDe({ correlationId: "x1" })).toBe("x1");
+    expect(correlationIdDe({ request_id: "a b<script>" })).toBe("abscript");
+    expect(correlationIdDe({})).toBeNull();
+  });
+});
+
+describe("mensagemErroRede", () => {
+  it("timeout, abort e queda têm mensagens distintas em pt-BR", () => {
+    expect(mensagemErroRede(Object.assign(new Error("t"), { name: "TimeoutError" }))).toContain("demorou demais");
+    expect(mensagemErroRede(Object.assign(new Error("a"), { name: "AbortError" }))).toContain("cancelada");
+    expect(mensagemErroRede(new TypeError("Failed to fetch"))).toContain("Sem conexão");
+  });
+});
