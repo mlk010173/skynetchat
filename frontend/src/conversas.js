@@ -75,6 +75,32 @@ export function normalizarConversas(resposta) {
   return itens;
 }
 
+/**
+ * A mensagem inteira é só o eco da chamada de uma ferramenta em JSON
+ * (gravado antes da correção do backend, ex.: {"acao":"buscar",
+ * "consulta":...} / {"name":"calcular","arguments":{...}})? Na tela
+ * vira nota honesta, nunca JSON bruto. JSON legítimo segue intacto.
+ */
+export function ehEcoJsonFerramenta(textoBruto) {
+  let texto = String(textoBruto ?? "").trim();
+  const cerca = texto.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (cerca) texto = cerca[1].trim();
+  if (!texto.startsWith("{") || !texto.endsWith("}")) return false;
+  try {
+    const obj = JSON.parse(texto);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    const chaves = Object.keys(obj).map((c) => c.toLowerCase());
+    const temNome = chaves.some((c) => ["name", "tool", "function", "ferramenta", "acao", "action"].includes(c));
+    const temArgs = chaves.some((c) =>
+      ["arguments", "args", "parameters", "parametros", "expressao", "input", "consulta", "query"].includes(c));
+    if (temNome && temArgs) return true;
+    return chaves.length === 1 && ["expressao", "consulta", "query"].includes(chaves[0]);
+  } catch {
+    return /"(?:name|tool|function|ferramenta|acao|action)"\s*:\s*"[a-z0-9_.-]+"/i.test(texto) &&
+      /arguments|expressao|consulta/i.test(texto);
+  }
+}
+
 /** Mensagens do backend -> formato da tela (mesmo mapeamento da abertura). */
 export function mensagensDoHistorico(mensagens) {
   if (!Array.isArray(mensagens)) return [];
@@ -84,10 +110,15 @@ export function mensagensDoHistorico(mensagens) {
     .map((m) => {
       const midia = m.payload?.midia;
       const quadro = m.payload?.quadro;
+      const textoBruto = String(m.content ?? "");
+      const ecoJson = m.role === "assistant" && ehEcoJsonFerramenta(textoBruto);
       return {
         role: m.role,
         id: m.id ?? null,
-        text: String(m.content ?? ""),
+        text: ecoJson
+          ? "A resposta anterior foi interrompida (a ferramenta não entregou resultado). Pergunte de novo que eu tento outra vez."
+          : textoBruto,
+        ...(ecoJson ? { incompleto: true } : {}),
         created_at: m.created_at ?? null,
         ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
       };

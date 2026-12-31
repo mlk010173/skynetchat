@@ -16,12 +16,17 @@
 // numa linha, ela manda. Sem ela, o casamento usa, nesta ordem:
 // (0) message_id da linha = id da mensagem; (1) mensagem que já carrega
 // aquela task_id (reconexão no meio do
-// stream); (2) primeira mensagem do assistente gravada depois do fim da
-// execução, sem outra pergunta do usuário no meio (execução que falhou e
+// stream); (2) primeira mensagem do assistente do turno (gravada após o
+// início da execução, sem outra pergunta do usuário no meio — a resposta
+// pode ser gravada antes de eventos tardios; execução que falhou e
 // não gerou resposta NÃO é colada na resposta do turno seguinte);
 // (3) sem nenhum carimbo de tempo nas mensagens (sessão ao vivo), ordem
 // sequencial tarefa -> assistente ainda sem atividade. Tarefa sem
-// mensagem correspondente fica fora da tela, nunca na mensagem errada.
+// mensagem correspondente (cancelada/falhou/em execução: o backend só
+// grava a mensagem do assistente no fim, então reload/cancelamento
+// deixam a tarefa órfã) ganha uma mensagem-placeholder no lugar do
+// turno (após a pergunta que a originou), nunca colada na resposta de
+// outro turno e nunca descartada em silêncio.
 
 import { estadoInicialAtividade, mesclarHistorico } from "./atividade.js";
 
@@ -157,7 +162,9 @@ export function associarHistoricoMensagens(mensagens, eventosBrutos, { conversat
   let mudou = false;
 
   for (const [taskId, eventosTarefa] of tarefas) {
-    const fimTarefa = Math.max(...eventosTarefa.map((e) => tempoMs(e.timestamp) ?? 0));
+    const tempos = eventosTarefa.map((e) => tempoMs(e.timestamp)).filter((t) => t != null);
+    const inicioTarefa = tempos.length ? Math.min(...tempos) : null;
+    const fimTarefa = tempos.length ? Math.max(...tempos) : 0;
     const messageId = eventosTarefa.find((e) => e.message_id)?.message_id ?? null;
     let idx = messageId
       ? resultado.findIndex(
@@ -176,12 +183,15 @@ export function associarHistoricoMensagens(mensagens, eventosBrutos, { conversat
         if (m?.role !== "assistant" || ocupadas.has(i)) return false;
         if (m.atividadeEventos?.eventos?.length) return false; // já tem a sua
         const t = tempoMensagem(m);
-        if (t == null || t < fimTarefa) return false;
-        // pergunta nova entre o fim da execução e esta resposta = outro turno
+        // A resposta é gravada antes de eventos tardios (ex.: etapa
+        // persistida depois do agent.cancelled): exigir t >= fimTarefa
+        // descartava a atividade inteira. O turno é delimitado pelo
+        // INÍCIO da execução + nenhuma pergunta nova no meio.
+        if (t == null || (inicioTarefa != null && t < inicioTarefa)) return false;
         return !resultado.some((u) => {
           if (u?.role !== "user") return false;
           const tu = tempoMensagem(u);
-          return tu != null && tu > fimTarefa && tu < t;
+          return tu != null && inicioTarefa != null && tu > inicioTarefa && tu < t;
         });
       });
     }
@@ -190,7 +200,56 @@ export function associarHistoricoMensagens(mensagens, eventosBrutos, { conversat
         (m, i) => m?.role === "assistant" && !ocupadas.has(i) && !m.atividadeEventos?.eventos?.length,
       );
     }
-    if (idx < 0) continue; // sem destino certo: fora da tela, não na errada
+    if (idx < 0) {
+      // Órfã: sem mensagem do assistente (cancelada/falhou antes da
+      // resposta, ou ainda executando num reload). Marcador honesto no
+      // lugar do turno — logo após a pergunta que a originou — com a
+      // atividade real; nunca colada na resposta de outro turno e nunca
+      // descartada em silêncio (o cancelamento "perdia o estado" no
+      // reload, reteste 2026-12-31). Sem âncora (pergunta anterior ao
+      // início), não inventa posição: fica fora da tela.
+      if (taskId === "__sem_tarefa__") continue;
+      let ancora = -1;
+      resultado.forEach((m, i) => {
+        if (m?.role !== "user") return;
+        const tu = tempoMensagem(m);
+        if (!algumTempo || tu == null || inicioTarefa == null || tu <= inicioTarefa) ancora = i;
+      });
+      if (ancora < 0) continue;
+      const terminal = [...eventosTarefa].reverse()
+        .find((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
+      const pos = ancora + 1;
+      resultado.splice(pos, 0, {
+        role: "assistant",
+        id: null,
+        mid: `replay-${taskId}`,
+        text: terminal?.type === "agent.cancelled"
+          ? "Tarefa cancelada."
+          : terminal?.type === "agent.failed"
+            ? "A execução falhou antes de gerar resposta."
+            : "",
+        created_at: fimTarefa || inicioTarefa
+          ? new Date(fimTarefa || inicioTarefa).toISOString()
+          : (eventosTarefa[0]?.timestamp ?? null),
+        started: inicioTarefa,
+        cancelada: terminal?.type === "agent.cancelled",
+        incompleto: terminal?.type !== "agent.completed",
+        replaySemResposta: true,
+        replayOrfa: true,
+        atividadeEventos: mesclarHistorico(
+          estadoInicialAtividade({
+            conversationId: conversationId ?? eventosTarefa[0]?.conversation_id ?? null,
+            taskId,
+          }),
+          eventosTarefa,
+        ),
+      });
+      // índices ocupados depois da inserção deslocam um lugar
+      for (const i of [...ocupadas]) if (i >= pos) { ocupadas.delete(i); ocupadas.add(i + 1); }
+      ocupadas.add(pos);
+      mudou = true;
+      continue;
+    }
     ocupadas.add(idx);
     const atual = resultado[idx];
     const base = atual.atividadeEventos
@@ -199,10 +258,52 @@ export function associarHistoricoMensagens(mensagens, eventosBrutos, { conversat
         taskId: taskId === "__sem_tarefa__" ? null : taskId,
       });
     const mesclado = mesclarHistorico(base, eventosTarefa);
-    if (mesclado !== base) {
-      resultado[idx] = { ...atual, atividadeEventos: mesclado };
+    // Cancelada com resposta que chegou depois (background antigo): a
+    // mensagem é marcada cancelada/incompleta — nunca parece resposta
+    // completa de execução concluída.
+    const foiCancelada = eventosTarefa.some((e) => e.type === "agent.cancelled");
+    const terminalTarefa = [...eventosTarefa].reverse()
+      .find((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
+    // Marcador órfão que ganha o terminal num replay seguinte (poll do
+    // reload): texto/flags acompanham o desfecho real.
+    const marcadorAtualizado = (atual.replaySemResposta || atual.replayOrfa) && terminalTarefa
+      ? {
+        text: atual.text || (terminalTarefa.type === "agent.cancelled"
+          ? "Tarefa cancelada."
+          : terminalTarefa.type === "agent.failed"
+            ? "A execução falhou antes de gerar resposta."
+            : atual.text),
+        cancelada: terminalTarefa.type === "agent.cancelled",
+        incompleto: terminalTarefa.type !== "agent.completed",
+      }
+      : null;
+    if (mesclado !== base || (foiCancelada && !atual.cancelada) ||
+        (marcadorAtualizado && (marcadorAtualizado.text !== atual.text ||
+          marcadorAtualizado.cancelada !== Boolean(atual.cancelada) ||
+          marcadorAtualizado.incompleto !== Boolean(atual.incompleto)))) {
+      resultado[idx] = {
+        ...atual,
+        atividadeEventos: mesclado,
+        ...(marcadorAtualizado ?? {}),
+        ...(foiCancelada ? { cancelada: true, incompleto: true } : {}),
+      };
       mudou = true;
     }
   }
   return mudou ? resultado : lista;
+}
+
+/**
+ * Há tarefa restaurada ainda sem terminal do agente (reload no meio da
+ * execução)? Quem chama usa para continuar relendo o replay até o
+ * desfecho real chegar, em vez de congelar o estado do reload.
+ */
+export function tarefaEmAberto(mensagens) {
+  if (!Array.isArray(mensagens)) return false;
+  return mensagens.some((m) => {
+    const eventos = m?.atividadeEventos?.eventos;
+    if (!Array.isArray(eventos) || !eventos.length) return false;
+    return !eventos.some((e) =>
+      ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
+  });
 }

@@ -472,7 +472,39 @@ export async function registrar(
 // 3) candidatosFallbackTexto busca no catálogo INTEIRO (não só na fila
 //    cortada do hedge), ordenado por saúde, excluindo quem já falhou.
 
-export type MotivoTexto = "ok" | "vazio" | "so-raciocinio" | "truncado";
+export type MotivoTexto = "ok" | "vazio" | "so-raciocinio" | "truncado" | "json-ferramenta";
+
+/**
+ * O texto inteiro é só a chamada de uma ferramenta em JSON (eco do modelo),
+ * não uma resposta? Reproduzido em produção 2026-12-31 (conta descartável):
+ * "Calcule 10/0" -> tool.failed consistente, mas a resposta final persistida
+ * foi `{"name":"calcular","arguments:{...}}` (e, noutra vez, só
+ * `{"expressao":"10/0"}`) — JSON bruto na tela e no histórico. JSON
+ * legítimo pedido pelo usuário (outras chaves) continua válido.
+ */
+export function ehJsonDeFerramenta(textoBruto: string): boolean {
+  let texto = String(textoBruto ?? "").trim();
+  const cerca = texto.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (cerca) texto = cerca[1].trim();
+  if (!texto.startsWith("{") || !texto.endsWith("}")) return false;
+  try {
+    const obj = JSON.parse(texto);
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    const chaves = Object.keys(obj).map((c) => c.toLowerCase());
+    const temNome = chaves.some((c) => ["name", "tool", "function", "ferramenta", "acao", "action"].includes(c));
+    const temArgs = chaves.some((c) =>
+      ["arguments", "args", "parameters", "parametros", "expressao", "input", "consulta", "query"].includes(c)
+    );
+    if (temNome && temArgs) return true;
+    // eco só dos argumentos: {"expressao":"10/0"} / {"consulta":"..."}
+    // (pesquisa reproduzida 2026-12-31: {"acao":"buscar","consulta":...})
+    return chaves.length === 1 && ["expressao", "consulta", "query"].includes(chaves[0]);
+  } catch {
+    // variante malformada vista em produção: "arguments: { sem fechar aspas
+    return /"(?:name|tool|function|ferramenta)"\s*:\s*"[a-z0-9_.-]+"/i.test(texto) &&
+      /arguments|expressao/i.test(texto);
+  }
+}
 
 /** Abaixo disto, finish_reason=length é truncamento (ex.: "pr"), não resposta. */
 export const TRUNCADO_MAX_CHARS = 48;
@@ -490,6 +522,12 @@ export function avaliarTextoFinal(entrada: {
   const texto = String(entrada.texto ?? "").trim();
   if (!texto) {
     return { ok: false, motivo: entrada.raciocinio ? "so-raciocinio" : "vazio", texto };
+  }
+  // Só a chamada da ferramenta em JSON não é resposta: cai para a
+  // conferência, que sintetiza em texto com o contexto da ferramenta
+  // (inclusive a falha dela) em vez de mostrar/persistir JSON bruto.
+  if (ehJsonDeFerramenta(texto)) {
+    return { ok: false, motivo: "json-ferramenta", texto };
   }
   // Bateu no teto de saída com quase nada de texto: o raciocínio comeu o
   // orçamento (lightning devolveu "pr"). Texto substantivo cortado no teto
@@ -572,7 +610,11 @@ export async function executarFallbackTexto<T extends { id: string }>(
       if (avaliacao.ok) {
         return { texto: avaliacao.texto, modelo: cand.id, motivoFinal: "ok", tentativas };
       }
-      if (avaliacao.texto && (!parcial || avaliacao.texto.length > parcial.length)) {
+      // JSON de ferramenta nunca vira o parcial mantido: se todos os
+      // candidatos ecoarem a chamada, o desfecho é a frase honesta do
+      // chamador, não JSON bruto.
+      if (avaliacao.motivo !== "json-ferramenta" && avaliacao.texto &&
+          (!parcial || avaliacao.texto.length > parcial.length)) {
         parcial = avaliacao.texto;
         modeloParcial = cand.id;
       }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { aplicarEvento, estadoInicialAtividade } from "./atividade.js";
-import { associarHistoricoMensagens, buscarHistoricoAtividade, linhaParaEvento } from "./replay.js";
+import { associarHistoricoMensagens, buscarHistoricoAtividade, linhaParaEvento, tarefaEmAberto } from "./replay.js";
 
 const linha = (extra = {}) => ({
   event_id: "e1",
@@ -137,7 +137,12 @@ describe("associarHistoricoMensagens", () => {
     const r = associarHistoricoMensagens(mensagens, [
       linha({ event_id: "f1", event_type: "agent.failed", status: "failed", created_at: "2026-12-30T12:00:03.000Z" }),
     ], { conversationId: "c1" });
-    expect(r).toBe(mensagens);
+    // não cola na r2: marcador órfão próprio entre p1 e p2, estado preservado
+    expect(r).toHaveLength(4);
+    expect(r[1].replaySemResposta).toBe(true);
+    expect(r[1].replayOrfa).toBe(true);
+    expect(r[3].text).toBe("r2");
+    expect(r[3].atividadeEventos).toBeUndefined();
   });
 
   it("reconexão: tarefa casa com a mensagem ao vivo que já carrega a task_id", () => {
@@ -168,6 +173,51 @@ describe("patch 2026-12-31: cancelamento no replay", () => {
     const e = linhaParaEvento(linha({ event_type: "agent.cancelled", status: "failed" }));
     expect(e.type).toBe("agent.cancelled");
     expect(e.status).toBe("cancelled");
+  });
+
+  it("cancelada sem resposta não some no reload: marcador no lugar certo", () => {
+    const mensagens = [
+      { role: "user", text: "texto longo", created_at: "2026-12-30T12:00:00.000Z" },
+    ];
+    const r = associarHistoricoMensagens(mensagens, [
+      linha(),
+      linha({ event_id: "e2", event_type: "agent.cancelled", status: "cancelled", seq: 2, created_at: "2026-12-30T12:00:04.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r).toHaveLength(2);
+    expect(r[1].role).toBe("assistant");
+    expect(r[1].cancelada).toBe(true);
+    expect(r[1].atividadeEventos.eventos.map((e) => e.type)).toEqual(["agent.started", "agent.cancelled"]);
+    expect(tarefaEmAberto(r)).toBe(false);
+    // replay de novo não duplica o marcador
+    const r2 = associarHistoricoMensagens(r, [
+      linha(),
+      linha({ event_id: "e2", event_type: "agent.cancelled", status: "cancelled", seq: 2, created_at: "2026-12-30T12:00:04.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r2).toHaveLength(2);
+  });
+
+  it("em execução no reload: marcador em aberto p/ polling até o terminal", () => {
+    const mensagens = [
+      { role: "user", text: "pesquise", created_at: "2026-12-30T12:00:00.000Z" },
+    ];
+    const r = associarHistoricoMensagens(mensagens, [linha()], { conversationId: "c1" });
+    expect(r).toHaveLength(2);
+    expect(r[1].incompleto).toBe(true);
+    expect(tarefaEmAberto(r)).toBe(true);
+  });
+
+  it("cancelada com resposta tardia é marcada, não parece concluída", () => {
+    const mensagens = [
+      { role: "user", text: "texto longo", created_at: "2026-12-30T12:00:00.000Z" },
+      { role: "assistant", text: "resposta completa tardia", created_at: "2026-12-30T12:00:09.000Z" },
+    ];
+    const r = associarHistoricoMensagens(mensagens, [
+      linha(),
+      linha({ event_id: "e2", event_type: "agent.cancelled", status: "cancelled", seq: 2, created_at: "2026-12-30T12:00:04.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r).toHaveLength(2);
+    expect(r[1].cancelada).toBe(true);
+    expect(r[1].incompleto).toBe(true);
   });
 });
 
@@ -229,5 +279,41 @@ describe("patch 2026-12-31 (2): message_id quando presente", () => {
     expect(r[1].atividadeEventos.eventos.map((e) => e.event_id)).toEqual(["e1", "e2"]);
     expect(r[0].atividadeEventos).toBeUndefined();
     expect(linhaParaEvento(linha({ message_id: "m-dona" })).message_id).toBe("m-dona");
+  });
+});
+
+describe("reconciliação Activity UI: marcador órfão acompanha o desfecho", () => {
+  it("poll: marcador em execução vira cancelada quando o terminal chega", () => {
+    const mensagens = [
+      { role: "user", text: "texto longo", created_at: "2026-12-30T12:00:00.000Z" },
+    ];
+    const r1 = associarHistoricoMensagens(mensagens, [linha()], { conversationId: "c1" });
+    expect(r1[1].text).toBe("");
+    expect(tarefaEmAberto(r1)).toBe(true);
+    const r2 = associarHistoricoMensagens(r1, [
+      linha(),
+      linha({ event_id: "e2", event_type: "agent.cancelled", status: "cancelled", seq: 2, created_at: "2026-12-30T12:00:04.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r2).toHaveLength(2);
+    expect(r2[1].text).toBe("Tarefa cancelada.");
+    expect(r2[1].cancelada).toBe(true);
+    expect(tarefaEmAberto(r2)).toBe(false);
+  });
+
+  it("âncora: terminal depois da pergunta seguinte não desloca o marcador", () => {
+    const mensagens = [
+      { role: "user", text: "p1", created_at: "2026-12-30T12:00:00.000Z" },
+      { role: "user", text: "p2", created_at: "2026-12-30T12:00:10.000Z" },
+      { role: "assistant", text: "r2", created_at: "2026-12-30T12:00:15.000Z" },
+    ];
+    const r = associarHistoricoMensagens(mensagens, [
+      linha({ created_at: "2026-12-30T12:00:01.000Z" }),
+      linha({ event_id: "e2", event_type: "agent.cancelled", status: "cancelled", seq: 2, created_at: "2026-12-30T12:00:12.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r).toHaveLength(4);
+    expect(r[1].replayOrfa).toBe(true);
+    expect(r[2].text).toBe("p2");
+    expect(r[3].text).toBe("r2");
+    expect(r[3].atividadeEventos).toBeUndefined();
   });
 });

@@ -170,6 +170,7 @@ export default function Home() {
   const [enviandoAnim, setEnviandoAnim] = useState(false);
   const canceladoRef = useRef(false);
   const abortRef = useRef(null);
+  const pesquisaTokenRef = useRef(null); // token da pesquisa em segundo plano em curso (cancelável)
   const audioBlobRef = useRef(null);
   const gravadorRef = useRef(null);
   const [paleta, setPaleta] = useState(false);
@@ -305,10 +306,23 @@ export default function Home() {
   // duplicar o que já chegou ao vivo. Fail-soft: tabela ainda não migrada
   // ou sem sessão = lista vazia e o chat segue normal.
   const replayAtividade = useCallback(async (convId) => {
-    if (!convId) return;
+    if (!convId) return false;
     const eventos = await buscarHistoricoAtividade({ cliente: supabase, conversationId: convId });
-    if (!eventos.length || convIdRef.current !== convId) return;
+    if (!eventos.length || convIdRef.current !== convId) return false;
     setMessages((prev) => associarHistoricoMensagens(prev, eventos, { conversationId: convId }));
+    // Tarefa restaurada sem terminal e recente (reload no meio): quem
+    // chamou continua relendo até o desfecho real, sem congelar no
+    // reload. Tarefa antiga sem terminal (isolate morreu) não vira poll
+    // eterno a cada abertura: janela de 5 min do último evento.
+    const porTarefa = new Map();
+    for (const e of eventos) {
+      const k = e.task_id ?? "__sem_tarefa__";
+      if (!porTarefa.has(k)) porTarefa.set(k, []);
+      porTarefa.get(k).push(e);
+    }
+    return [...porTarefa.values()].some((evs) =>
+      !evs.some((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type)) &&
+      Date.now() - Math.max(...evs.map((e) => Date.parse(e.timestamp ?? "") || 0)) < 5 * 60_000);
   }, []);
   // Abre (ou relê) uma conversa do servidor: mensagens reais + replay da
   // atividade. Devolve "ok" | "nao-encontrada" | "erro" | "rede" para quem
@@ -326,7 +340,24 @@ export default function Home() {
     if (resultado.ok) {
       definirConvId(id);
       setMessages(resultado.mensagens);
-      void replayAtividade(id);
+      void (async () => {
+        // Reload durante a execução: relê o replay a cada 3s (teto ~2min)
+        // até o terminal real chegar; ao fechar, relê as mensagens para a
+        // resposta persistida entrar no lugar do marcador em execução.
+        let emAberto = await replayAtividade(id);
+        for (let i = 0; emAberto && i < 40; i++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          if (convIdRef.current !== id || busyRef.current) return;
+          emAberto = await replayAtividade(id);
+          if (!emAberto) {
+            const relida = await buscarMensagensConversa(id, { chamarApi: api, cliente: supabase });
+            if (relida.ok && convIdRef.current === id && !busyRef.current) {
+              setMessages(relida.mensagens);
+              await replayAtividade(id);
+            }
+          }
+        }
+      })();
       return "ok";
     }
     return resultado.motivo;
@@ -660,8 +691,14 @@ export default function Home() {
       : anexos.some((a) => !/^image\//.test(a.tipo || "")) ? "documento"
       : /pesquis|not[ií]cia|fonte|site|internet|v[ií]deo/i.test(text) ? "pesquisa" : "gerando");
 
-    // pesquisa em segundo plano: roda junto com a resposta e atualiza o painel ao vivo
+    // pesquisa em segundo plano: roda junto com a resposta e atualiza o painel ao vivo.
+    // Token próprio (não canceladoRef, que o próximo envio reseta): cancelar
+    // marca ESTA pesquisa para sempre, e aoPasso/.then descartam o resultado
+    // tardio em vez de entregá-lo sobre a mensagem cancelada.
+    const tokenPesquisa = { cancelada: false };
+    pesquisaTokenRef.current = tokenPesquisa;
     const aoPasso = (estado) => {
+      if (tokenPesquisa.cancelada) return;
       setMessages((prev) => {
         const idx = prev.findIndex((m) => m.mid === mid);
         if (idx < 0) return prev;
@@ -682,6 +719,7 @@ export default function Home() {
     const valeAPenaPesquisar = lerConfig().autoArtefato !== false && !conversaCurta && !sobreOAgente;
     if (valeAPenaPesquisar) montarArtefato(text, { imagens: anexos, aoPasso })
       .then((specs) => {
+        if (tokenPesquisa.cancelada) return; // cancelada: não entrega, não guarda dossiê, não fundamenta
         specsPesquisa = specs || null;
         setMessages((prev) => {
           const idx = prev.findIndex((m) => m.mid === mid);
@@ -690,13 +728,14 @@ export default function Home() {
           if (/```artefat/i.test(alvoMsg.text || "")) return prev;
           const copy = [...prev];
           if (!specs || !specs.length) {
-            copy[idx] = { ...alvoMsg, artefatos: (alvoMsg.artefatos || []).filter((a) => a.tipo !== "pesquisa") };
+            copy[idx] = { ...alvoMsg, estadoPesquisa: { ...(alvoMsg.estadoPesquisa || {}), carregando: false }, artefatos: (alvoMsg.artefatos || []).filter((a) => a.tipo !== "pesquisa") };
             return copy;
           }
           const dossie = specs.find((x) => x.tipo === "fontes");
           if (dossie) guardarDossie(text, dossie);
           copy[idx] = {
             ...alvoMsg,
+            estadoPesquisa: { ...(alvoMsg.estadoPesquisa || {}), carregando: false },
             artefatos: specs,
           };
           return copy;
@@ -916,6 +955,9 @@ export default function Home() {
           ...copy[i],
           cancelada: true,
           incompleto: true,
+          estadoPesquisa: { ...(copy[i].estadoPesquisa || {}), carregando: false, cancelada: true },
+          artefatos: (copy[i].artefatos || []).map((a) =>
+            a.tipo === "pesquisa" && a.carregando ? { ...a, subtitulo: "cancelada", carregando: false } : a),
           erroStream: "Você interrompeu esta tarefa.",
           passos: cancelarPassos(copy[i].passos || []),
           atividadeEventos: copy[i].atividadeEventos
@@ -1579,6 +1621,7 @@ export default function Home() {
     // Invalidar a geração impede o envio antigo de desligar o estado
     // "gerando" de um envio novo feito logo em seguida.
     canceladoRef.current = true;
+    if (pesquisaTokenRef.current) pesquisaTokenRef.current.cancelada = true;
     geracaoRef.current.invalidar();
     abortRef.current?.abort();
     midiaAbortRef.current?.abort();
@@ -1858,6 +1901,7 @@ export default function Home() {
                         key={message.mid || message.atividadeEventos.taskId || message.id || index}
                         estado={message.atividadeEventos}
                         compacto
+                        trabalhoExternoRodando={!message.cancelada && (message.artefatos || []).some((a) => a.tipo === "pesquisa" && a.carregando)}
                       />
                     )}
                     {message.role === "assistant" && !(message.atividadeEventos?.eventos?.length > 0) &&

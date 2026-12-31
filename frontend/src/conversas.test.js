@@ -74,6 +74,16 @@ describe("mensagensDoHistorico", () => {
     expect(msgs[1].clima).toEqual({ temp: 30 });
     expect(mensagensDoHistorico("nada")).toEqual([]);
   });
+
+  it("eco JSON de ferramenta no histórico vira nota honesta, não JSON bruto", () => {
+    const msgs = mensagensDoHistorico([
+      { role: "assistant", content: '{"acao": "buscar", "consulta": "último jogo"}', created_at: "2026-12-31T01:00:00Z" },
+      { role: "assistant", content: '{"cidade":"Vitória","temp":30}', created_at: "2026-12-31T01:01:00Z" },
+    ]);
+    expect(msgs[0].text).not.toContain("{");
+    expect(msgs[0].incompleto).toBe(true);
+    expect(msgs[1].text).toBe('{"cidade":"Vitória","temp":30}');
+  });
 });
 
 describe("buscarMensagensConversa", () => {
