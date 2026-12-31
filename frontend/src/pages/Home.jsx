@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { FavReal, Marca, marcaDe } from "../marcas.jsx";
+import { marcaDe } from "../marca-de.js";
 import ClimaHome, { RestaurarClima, useClimaHome } from "../widgets/ClimaHome.jsx";
 import { chaveStorage, criarWidget, carregarWidgets, daSpec, porPalavras, salvarWidgets } from "../widgets/registry.js";
 import { IconBell, IconBrain, IconChatPlus, IconChevron, IconCode, IconEdit, IconGlobe, IconImage, IconMenu, IconMic, IconMoon, IconPlus, IconSearch, IconSpark, IconStop, IconSun, IconTheme, IconTools, IconWave } from "../components/Icons.jsx";
@@ -32,7 +32,7 @@ import {
 } from "../execucao.js";
 import * as voz from "../voz.js";
 import RichText from "../rich.jsx";
-import { Artefato, montarArtefato, resumoDoArtefato, separarArtefatos } from "../artefatos.jsx";
+import { resumoDoArtefato, separarArtefatos } from "../artefatos-texto.js";
 import { lerConfig, assinarConfig } from "../agente-config.js";
 import { Logotipo, Simbolo, aplicarFavicon } from "../components/Marca.jsx";
 import AcoesMensagem from "../components/AcoesMensagem.jsx";
@@ -62,6 +62,10 @@ import {
 } from "../conversas.js";
 import { aplicarTransicao, destinoRetomada, estadoCartao, podeDecidir } from "../permissao-fluxo.js";
 import { criarCoalescedor } from "../coalescer.js";
+import { anexosParaEnvio, ehArquivoDeTexto, resumoAnexos } from "../anexos.js";
+import {
+  AGENTES, agentePorId, lerAgenteSelecionado, payloadAgente, salvarAgenteSelecionado,
+} from "../agentes.js";
 
 // Pesados e fora do caminho inicial: só baixam quando aparecem na tela
 // (banner de cookies, paleta Ctrl+K, player, clima, print ao vivo, zoom).
@@ -72,6 +76,11 @@ const MediaPlayer = lazy(() => import("../media.jsx"));
 const ClimaCard = lazy(() => import("../clima.jsx"));
 const NavegadorAoVivo = lazy(() => import("../artefato.jsx").then((m) => ({ default: m.NavegadorAoVivo })));
 const Lightbox = lazy(() => import("../widgets/avancado.jsx").then((m) => ({ default: m.Lightbox })));
+// Painel de artefato e logos das marcas: só quando uma resposta os mostra.
+// (Os helpers puros separarArtefatos/marcaDe ficam no chunk inicial.)
+const Artefato = lazy(() => import("../artefatos.jsx").then((m) => ({ default: m.Artefato })));
+const Marca = lazy(() => import("../marcas.jsx").then((m) => ({ default: m.Marca })));
+const FavReal = lazy(() => import("../marcas.jsx").then((m) => ({ default: m.FavReal })));
 
 const actions = [
   { label: "Pesquisar na web agora", icon: IconGlobe, color: "#60a5fa", desc: "fontes primárias e notícias ao vivo" },
@@ -267,6 +276,13 @@ export default function Home() {
   const [listening, setListening] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const [abaMotor, setAbaMotor] = useState("modo");
+  // agente especialista selecionado (vai no corpo do chat; auto = backend
+  // classifica) e ferramenta armada pelo atalho do composer p/ o próximo envio
+  const [agenteSelecionado, setAgenteSelecionado] = useState(() => lerAgenteSelecionado());
+  const [ferramentaAtiva, setFerramentaAtiva] = useState(null); // { nome, args, rotulo }
+  const trocarAgente = useCallback((id) => {
+    setAgenteSelecionado(salvarAgenteSelecionado(id));
+  }, []);
   const [habilidades, setHabilidades] = useState([]);
   const [habBusca, setHabBusca] = useState("");
   const [habPacote, setHabPacote] = useState("todos");
@@ -703,8 +719,13 @@ export default function Home() {
     const text = (typeof textoDireto === "string" ? textoDireto : draft).trim();
     const anexos = prints.slice();
     if ((!text && !anexos.length) || busy) return false;
+    // anexos/ferramenta/agente REAIS no corpo do chat (não só exibição/texto)
+    const anexosPayload = anexosParaEnvio(anexos);
+    const ferramentaPayload = opcoes.ferramenta ?? ferramentaAtiva ?? null;
+    const agentePayload = payloadAgente(agenteSelecionado).agente ?? null;
     setDraft("");
     setPrints([]);
+    setFerramentaAtiva(null);
     apagarRascunho();
     setRascunhoSalvo(null);
     const mid = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -759,7 +780,8 @@ export default function Home() {
     const conversaCurta = text.length < 28;
     const sobreOAgente = /\b(o que voc[eê]|voc[eê] (acha|prefere|consegue)|quem [eé] voc[eê]|em \d+ linhas|explique em)\b/i.test(text);
     const valeAPenaPesquisar = lerConfig().autoArtefato !== false && !conversaCurta && !sobreOAgente;
-    if (valeAPenaPesquisar) montarArtefato(text, { imagens: anexos, aoPasso })
+    if (valeAPenaPesquisar) import("../artefatos.jsx")
+      .then((m) => m.montarArtefato(text, { imagens: anexos, aoPasso }))
       .then((specs) => {
         if (tokenPesquisa.cancelada) return; // cancelada: não entrega, não guarda dossiê, não fundamenta
         specsPesquisa = specs || null;
@@ -960,7 +982,13 @@ export default function Home() {
       });
     };
     const coalescedor = criarCoalescedor({ intervaloMs: 50, aoEntregar: aplicarDelta });
-    await streamChatAuto({ conversationId: convIdRef.current, content: conteudo, model: pref.model, modo: pref.modo, continuar: opcoes.continuar, signal: abortRef.current?.signal }, {
+    await streamChatAuto({
+      conversationId: convIdRef.current, content: conteudo, model: pref.model, modo: pref.modo,
+      continuar: opcoes.continuar, signal: abortRef.current?.signal,
+      anexos: anexosPayload,
+      ferramenta: ferramentaPayload ? { nome: ferramentaPayload.nome, args: ferramentaPayload.args ?? {} } : null,
+      agente: agentePayload,
+    }, {
       onEvento: (ev) => {
         const g = gerenteRef.current;
         if (!g) return;
@@ -1361,7 +1389,7 @@ export default function Home() {
     });
     if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
     return true;
-  }, [draft, busy, model, inteligencia, catalogo, say, prints, definirConvId]);
+  }, [draft, busy, model, inteligencia, catalogo, say, prints, definirConvId, ferramentaAtiva, agenteSelecionado]);
 
   // Autorização dada no meio do stream: a retomada espera o busy cair e
   // dispara sozinha (antes caía no guard do send e o clique parecia morto).
@@ -1558,19 +1586,23 @@ export default function Home() {
         continue;
       }
       if (f.size > 20 * 1024 * 1024) { say(`"${f.name}" passa de 20 MB.`); continue; }
-      const texto = /^text\//.test(f.type) || /\.(txt|md|json|csv|log|yml|yaml|js|ts|tsx|py|html|css)$/i.test(f.name);
-      if (texto) {
+      if (ehArquivoDeTexto(f)) {
         try {
           const conteudo = await f.text();
-          setPrints((p) => [...p, { url: "", nome: f.name, tipo: f.type || "text/plain", tamanho: f.size }]);
-          setDraft((d) => `${d}${d ? "\n\n" : ""}Arquivo "${f.name}":\n${conteudo.slice(0, 120000)}\n`);
-          say(`"${f.name}" anexado e lido.`);
+          // conteúdo viaja como anexo estruturado (delimitado no backend),
+          // não despejado no campo de digitação
+          setPrints((p) => (p.length >= 8 ? p : [...p, {
+            url: "", nome: f.name, tipo: f.type || "text/plain", tamanho: f.size,
+            texto: conteudo.slice(0, 20000),
+          }]));
+          say(`"${f.name}" anexado e lido (${Math.min(conteudo.length, 20000)} caracteres vão no pedido).`);
           continue;
         } catch { /* cai no aviso abaixo */ }
       }
-      // PDF, doc, planilha: fica como anexo identificado, sem inventar leitura
-      setPrints((p) => [...p, { url: "", nome: f.name, tipo: f.type || "application/octet-stream", tamanho: f.size }]);
-      say(`"${f.name}" anexado. Esse formato não é lido inteiro aqui, mas o nome e o tipo vão junto no pedido.`);
+      // PDF, doc, planilha: metadado honesto — nome/tipo vão junto e o
+      // modelo é avisado de que NÃO leu o conteúdo (sem inventar leitura)
+      setPrints((p) => (p.length >= 8 ? p : [...p, { url: "", nome: f.name, tipo: f.type || "application/octet-stream", tamanho: f.size }]));
+      say(`"${f.name}" anexado como metadado: esse formato não é lido aqui, e o SKYNET vai dizer isso em vez de inventar o conteúdo.`);
     }
   }, [prints.length, say]);
 
@@ -1673,7 +1705,7 @@ export default function Home() {
     return () => { vivo = false; };
   }, [modelOpen, habilidades.length]);
 
-  const enviarTexto = useCallback((texto) => {
+  const enviarTexto = useCallback((texto, opcoes = {}) => {
     // Ocupado: NÃO fecha a folha nem perde o texto em silêncio (antes o
     // clique em "Enviar" fechava a folha e o send descartava sem avisar).
     if (busyRef.current) {
@@ -1681,7 +1713,7 @@ export default function Home() {
       return false;
     }
     setAcaoSheet(null);
-    return send(null, texto);
+    return send(null, texto, opcoes);
   }, [send, say]);
 
   const pararGeracao = useCallback(() => {
@@ -2092,7 +2124,7 @@ export default function Home() {
                                     <span className="trilha-icone">
                                       {(() => {
                                         const marca = marcaDe(`${p.ferramenta || ""} ${p.titulo || ""} ${p.detalhe || ""}`);
-                                        return marca ? <Marca slug={marca} size={13} /> : (ICONES_PASSO[p.ferramenta] || "•");
+                                        return marca ? <Suspense fallback={ICONES_PASSO[p.ferramenta] || "•"}><Marca slug={marca} size={13} /></Suspense> : (ICONES_PASSO[p.ferramenta] || "•");
                                       })()}
                                     </span>
                                   </span>
@@ -2113,7 +2145,7 @@ export default function Home() {
                                       <span className="fontes-chips">
                                         {p.fontes.map((f, j) => (
                                           <a key={j} href={f.url} target="_blank" rel="noopener noreferrer" className="fonte-chip" title={f.url}>
-                                            <FavReal url={f.url} titulo={f.titulo} size={13} />
+                                            <Suspense fallback={null}><FavReal url={f.url} titulo={f.titulo} size={13} /></Suspense>
                                             <span>{f.titulo || f.url}</span>
                                           </a>
                                         ))}
@@ -2274,7 +2306,7 @@ export default function Home() {
                     {message.image && !message.text ? null : (
                       separarArtefatos(message.text || "").map((parte, pi) =>
                         parte.tipo === "artefato" ? (
-                          <Artefato key={"a" + pi} spec={parte.spec} />
+                          <Suspense key={"a" + pi} fallback={null}><Artefato spec={parte.spec} /></Suspense>
                         ) : (
                           <ResponseStream
                             key={"t" + pi}
@@ -2291,7 +2323,7 @@ export default function Home() {
                       )
                     )}
                     {(message.artefatos || (message.artefato ? [message.artefato] : [])).map((spec, ai) => (
-                      <Artefato key={"art" + ai} spec={spec} />
+                      <Suspense key={"art" + ai} fallback={null}><Artefato spec={spec} /></Suspense>
                     ))}
                     {message.role === "assistant" && message.fontes && message.fontes.length > 0 && (
                       <>
@@ -2419,11 +2451,51 @@ export default function Home() {
           }}
           aoRemover={(i) => setPrints((l) => l.filter((_, k) => k !== i))}
         />
+        {(ferramentaAtiva || agenteSelecionado !== "auto" || prints.length > 0) && (
+          <div className="composer-ativos" aria-label="Recursos ativos neste envio">
+            {ferramentaAtiva && (
+              <span className="composer-ativo">
+                Ferramenta: {ferramentaAtiva.rotulo || ferramentaAtiva.nome}
+                <button type="button" aria-label="Desarmar ferramenta" onClick={() => setFerramentaAtiva(null)}>×</button>
+              </span>
+            )}
+            {agenteSelecionado !== "auto" && (
+              <span className="composer-ativo">
+                Agente: {agentePorId(agenteSelecionado).rotulo}
+                <button type="button" aria-label="Voltar agente para automático" onClick={() => trocarAgente("auto")}>×</button>
+              </span>
+            )}
+            {prints.length > 0 && (
+              <span className="composer-ativo" title={resumoAnexos(prints)}>
+                {prints.length} anexo(s) vão no pedido
+              </span>
+            )}
+          </div>
+        )}
         <div className="m-tools" role="toolbar" aria-label="Pesquisa e recursos">
           <button type="button" className="m-tool" onClick={() => setAcaoSheet("Pesquisar na web agora")}><IconSearch width={13} height={13} /> Pesquisar web</button>
           <button type="button" className="m-tool" onClick={() => setAcaoSheet("Gerar uma imagem")}><IconImage width={13} height={13} /> Criar imagem</button>
-          <button type="button" className="m-tool" onClick={() => setDraft("Investigue com atenção: ")}><IconGlobe width={13} height={13} /> Investigar</button>
-          <button type="button" className="m-tool" onClick={() => setDraft("Gere o código: ")}><IconCode width={13} height={13} /> Código</button>
+          <button
+            type="button"
+            className={`m-tool${ferramentaAtiva?.nome === "web_pesquisar" ? " on" : ""}`}
+            aria-pressed={ferramentaAtiva?.nome === "web_pesquisar"}
+            title="Arma a pesquisa web real para o próximo envio"
+            onClick={() => {
+              setFerramentaAtiva((atual) => (atual?.nome === "web_pesquisar" ? null : { nome: "web_pesquisar", args: {}, rotulo: "Pesquisa web" }));
+              say(ferramentaAtiva?.nome === "web_pesquisar" ? "Pesquisa web desarmada." : "Pesquisa web armada: o próximo envio pesquisa de verdade, com fontes.");
+            }}
+          ><IconGlobe width={13} height={13} /> Investigar</button>
+          <button
+            type="button"
+            className={`m-tool${agenteSelecionado === "programador" ? " on" : ""}`}
+            aria-pressed={agenteSelecionado === "programador"}
+            title="Seleciona o agente Programador no backend"
+            onClick={() => {
+              const novo = agenteSelecionado === "programador" ? "auto" : "programador";
+              trocarAgente(novo);
+              say(novo === "programador" ? "Agente Programador selecionado." : "Agente voltou para Automático.");
+            }}
+          ><IconCode width={13} height={13} /> Código</button>
           <button type="button" className="m-tool" onClick={() => { window.location.hash = "#/ferramentas"; }}><IconTools width={13} height={13} /> Ferramentas</button>
         </div>
 
@@ -2480,10 +2552,10 @@ export default function Home() {
               <button type="button" onClick={() => { setPlusOpen(false); setAcaoSheet("Gerar uma imagem"); }}><IconImage width={14} height={14} /> Criar imagem</button>
               <button type="button" onClick={() => { setPlusOpen(false); setVidPrompt(""); }}><IconImage width={14} height={14} /> Criar vídeo</button>
               <button type="button" onClick={() => { setPlusOpen(false); window.location.hash = "#/ferramentas"; }}><IconTools width={14} height={14} /> Ferramentas do agente</button>
-              <button type="button" onClick={() => { setPlusOpen(false); setAcaoSheet("Pesquisar na web agora"); }}><IconBrain width={14} height={14} /> Pensar</button>
-              <button type="button" onClick={() => { setPlusOpen(false); setDraft("Investigue com atenção: "); }}><IconSearch width={14} height={14} /> Investigar</button>
-              <button type="button" onClick={() => { setPlusOpen(false); setDraft("Gere o código: "); }}><IconCode width={14} height={14} /> Gerar código</button>
-              <button type="button" onClick={() => { setPlusOpen(false); setDraft("Traduza para português: "); }}><IconGlobe width={14} height={14} /> Traduzir texto</button>
+              <button type="button" onClick={() => { setPlusOpen(false); trocarAgente("analista"); say("Agente Analista selecionado (pensar com estrutura)."); }}><IconBrain width={14} height={14} /> Pensar (Analista)</button>
+              <button type="button" onClick={() => { setPlusOpen(false); setFerramentaAtiva({ nome: "web_pesquisar", args: {}, rotulo: "Pesquisa web" }); say("Pesquisa web armada para o próximo envio."); }}><IconSearch width={14} height={14} /> Investigar (pesquisa real)</button>
+              <button type="button" onClick={() => { setPlusOpen(false); trocarAgente("programador"); say("Agente Programador selecionado."); }}><IconCode width={14} height={14} /> Gerar código (Programador)</button>
+              <button type="button" onClick={() => { setPlusOpen(false); trocarAgente("criador"); setDraft("Traduza para português: "); say("Agente Criador selecionado para traduzir."); }}><IconGlobe width={14} height={14} /> Traduzir texto (Criador)</button>
             </div>
           )}
           {imgPrompt !== null && (
@@ -2507,7 +2579,7 @@ export default function Home() {
             </div>
           )}
         </div>
-        <input ref={fileRef} type="file" hidden onChange={onFile} accept="image/*,.txt,.md,.json,.csv,.js,.ts,.tsx,.py,.html,.css,.log,.yml,.yaml" />
+        <input ref={fileRef} type="file" hidden onChange={onFile} accept="image/*,.pdf,.doc,.docx,.txt,.md,.json,.csv,.js,.ts,.tsx,.py,.html,.css,.log,.yml,.yaml,.xls,.xlsx,.ppt,.pptx,.zip,.rtf" />
           <div className="m-motor-wrap">
         <button
           type="button"
@@ -2536,7 +2608,7 @@ export default function Home() {
             </div>
 
             <div className="pm-abas" role="tablist">
-              {[["modo", "Modo"], ["inteligencia", "Inteligência"], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
+              {[["modo", "Modo"], ["agentes", `Agente: ${agentePorId(agenteSelecionado).rotulo}`], ["inteligencia", "Inteligência"], ["habilidades", `Habilidades${habilidades.length ? ` ${habilidades.length}` : ""}`]].map(([id, rotulo]) => (
                 <button
                   key={id}
                   type="button"
@@ -2569,6 +2641,27 @@ export default function Home() {
                     {modo === v && <em>ativo</em>}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {abaMotor === "agentes" && (
+              <div className="pm-corpo">
+                {AGENTES.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`pm-modo${agenteSelecionado === a.id ? " on" : ""}`}
+                    aria-pressed={agenteSelecionado === a.id}
+                    onClick={() => { trocarAgente(a.id); setModelOpen(false); say(a.id === "auto" ? "Agente automático: o backend classifica cada pedido." : `Agente ${a.rotulo} selecionado.`); }}
+                  >
+                    <span>
+                      <strong>{a.rotulo}</strong>
+                      <small>{a.desc}</small>
+                    </span>
+                    {agenteSelecionado === a.id && <em>ativo</em>}
+                  </button>
+                ))}
+                <p className="pm-dica">A seleção vai ao backend em cada envio: muda o especialista do plano, a instrução do sistema e, no Pesquisador, força a pesquisa web real.</p>
               </div>
             )}
 

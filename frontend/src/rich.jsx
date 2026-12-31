@@ -3,11 +3,13 @@
 // separador, fórmula), imagem, galeria, vídeo (YouTube/Vimeo/MP4), áudio,
 // código e artefatos HTML/SVG. O parsing é o de markdown-blocos.js (puro,
 // sem HTML cru: texto sempre vira texto, sem caminho de XSS).
-import { memo, useMemo, useState } from "react";
-import { ArtefatoFrame } from "./artefato.jsx";
+import { Suspense, lazy, memo, useMemo, useState } from "react";
+// Frame de artefato HTML/SVG: só baixa quando uma resposta traz um.
+const ArtefatoFrame = lazy(() => import("./artefato.jsx").then((m) => ({ default: m.ArtefatoFrame })));
 import { CitationReference } from "./components/Streaming.jsx";
 import { CORES, parseBlocos, parseInline, tabelaParaCsv, textoPuro } from "./markdown-blocos.js";
-import { embedDeMidia } from "./media.jsx";
+import { embedDeMidia } from "./media-embed.js";
+import { tokenizarCodigo } from "./highlight.js";
 
 const RE_URL = /(https?:\/\/[^\s<>"')]+)/gi;
 
@@ -89,7 +91,7 @@ function BlocoCodigo({ linguagem, codigo }) {
   const l = String(linguagem || "").toLowerCase();
   // código de interface vira artefato rodando; nunca despejamos HTML cru na tela
   if (LINGUAGENS_DE_INTERFACE.includes(l) && String(codigo).length > 240) {
-    return <ArtefatoFrame html={codigo} linguagem={l === "svg" ? "svg" : "html"} />;
+    return <Suspense fallback={null}><ArtefatoFrame html={codigo} linguagem={l === "svg" ? "svg" : "html"} /></Suspense>;
   }
   return (
     <div className="rich-code">
@@ -102,7 +104,11 @@ function BlocoCodigo({ linguagem, codigo }) {
           }}
         >{copiado ? "copiado" : "copiar"}</button>
       </div>
-      <pre><code>{codigo}</code></pre>
+      <pre><code className={`ling-${String(linguagem || "texto").toLowerCase()}`}>
+        {tokenizarCodigo(codigo, linguagem).map((t, i) => (
+          <span key={i} className={`tok-${t.tipo}`}>{t.valor}</span>
+        ))}
+      </code></pre>
     </div>
   );
 }
@@ -246,7 +252,7 @@ function RichText({ texto = "", vivo = false, fontes = [] }) {
 
   return (
     <div className={`rich${vivo ? " vivo" : ""}`}>
-      {htmlCru ? <ArtefatoFrame html={htmlCru} /> : null}
+      {htmlCru ? <Suspense fallback={null}><ArtefatoFrame html={htmlCru} /></Suspense> : null}
       {blocos.map((b, i) => renderBloco(b, `b${i}`))}
       {vivo && <span className="caret" aria-hidden="true" />}
     </div>

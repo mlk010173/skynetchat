@@ -3,7 +3,7 @@
 // POST /permissoes?action=politica      -> { ferramenta, politica } grava a escolha do usuário
 // POST /permissoes?action=decidir       -> { id, autorizar } autoriza ou nega um pedido
 // POST /permissoes?action=reset         -> volta tudo ao padrão
-import { contaDaSessao, contaPorAuthUserId, svc } from "../_shared/sessao.ts";
+import { contaDaSessao, contaPorAuthUserId, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
 import { decidir, matrizDoModo, modoDaConta, painel, PADROES } from "../_shared/permissoes.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -39,6 +39,8 @@ Deno.serve(async (req) => {
     if (auth.startsWith("Bearer ") && auth.length > 30) {
       const { data } = await svc().auth.getUser(auth.slice(7));
       dono = data?.user?.id ?? "";
+      // Item 4: JWT pré-rotação de código não é mais sessão.
+      if (dono && await jwtInvalidadoParaAuthUser(auth.slice(7).trim(), dono)) dono = "";
     }
   }
   if (!dono) return json({ ok: false, error: "Entre na sua conta para ver as permissões." }, 401);

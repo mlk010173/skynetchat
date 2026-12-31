@@ -10,7 +10,7 @@
 // Sem nenhuma das três (ou com token inválido/expirado), devolve null e a
 // função chamadora responde 401. A chave anon NÃO autentica ninguém aqui:
 // auth.getUser a recusa, como deve ser.
-import { contaDaSessao, contaPorAuthUserId, svc } from "./sessao.ts";
+import { contaDaSessao, contaPorAuthUserId, jwtAceitoParaConta, svc } from "./sessao.ts";
 import { podeAvancado } from "./plano.ts";
 
 export type Identidade = {
@@ -131,6 +131,8 @@ export async function resolverIdentidade(req: Request): Promise<Identidade | nul
   if (!user?.id) return null;
   const dono = await comTimeout(contaPorAuthUserId(user.id));
   if (dono?.bloqueada) return null;
+  // Item 4: JWT emitido antes da rotação de código não autentica mais.
+  if (dono && !jwtAceitoParaConta(token, dono.sessionsInvalidatedAt)) return null;
   return montar({
     id: dono?.id ?? user.id,
     contaId: dono?.id ?? null,

@@ -3,7 +3,7 @@
 // POST /lembretes?acao=criar|concluir|reabrir|excluir|adiar|editar
 // Auth: sessão por código (x-session), JWT do Supabase Auth ou chamada interna
 // (service role + x-conta-id) para o chat.
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { contaDaSessao, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -20,7 +20,11 @@ async function dono(req: Request): Promise<string> {
   if (auth.startsWith("Bearer ") && auth.length > 30) {
     const db = svc();
     const { data } = await db.auth.getUser(auth.slice(7));
-    if (data?.user?.id) return data.user.id;
+    if (data?.user?.id) {
+      // Item 4: JWT pré-rotação de código não é mais sessão.
+      if (await jwtInvalidadoParaAuthUser(auth.slice(7).trim(), data.user.id)) return "";
+      return data.user.id;
+    }
     // interno: prova que a chave é service role de verdade
     const cliente = (await import("npm:@supabase/supabase-js@2")).createClient(
       Deno.env.get("SUPABASE_URL")!, auth.slice(7), { auth: { persistSession: false } },

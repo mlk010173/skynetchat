@@ -19,7 +19,7 @@
 // verify_jwt=false no config.toml porque a função faz a própria
 // autenticação (x-session não é JWT e o OPTIONS do navegador não traz
 // Authorization) — igual à função auth.
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { contaDaSessao, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
 import { firestoreApagar, firestoreAtivo } from "../_shared/firebase.ts";
 import {
   ehChamadaInterna,
@@ -109,6 +109,10 @@ Deno.serve(async (req: Request) => {
     const { data, error } = await db.auth.getUser(token);
     const user = data?.user;
     if (error || !user?.id) {
+      return json({ ok: false, error: "Sessão inválida. Entre de novo." }, 401);
+    }
+    // Item 4: JWT pré-rotação de código não exclui conta nenhuma.
+    if (await jwtInvalidadoParaAuthUser(token, user.id)) {
       return json({ ok: false, error: "Sessão inválida. Entre de novo." }, 401);
     }
     authUserId = user.id;

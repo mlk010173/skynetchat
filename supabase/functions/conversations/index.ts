@@ -1,10 +1,12 @@
 // Edge Function: conversations — histórico do usuário.
 // GET           → lista de conversas
 // GET ?id=X     → mensagens da conversa X
-// PATCH ?id=X   → renomear { title }
+// PATCH ?id=X   → renomear/organizar { title?, fixada?, arquivada?, pasta? }
+//                 (fixar/arquivar/pasta exigem a migration
+//                  20261231070000; sem ela, 503 honesto, nunca sucesso fingido)
 // DELETE ?id=X  → apagar conversa
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { contaDaSessao } from "../_shared/sessao.ts";
+import { contaDaSessao, jwtInvalidadoParaAuthUser } from "../_shared/sessao.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
 import { criarLimitador, ehUuid, validarTexto } from "../_shared/seguranca.ts";
 import {
@@ -13,6 +15,10 @@ import {
   SELECT_MENSAGENS,
   SELECT_MENSAGENS_SEM_PAYLOAD,
 } from "../_shared/mensagens.ts";
+import {
+  conversaParaTela, ehErroColunaAusente, ordenarConversas,
+  SELECT_CONVERSAS, SELECT_CONVERSAS_BASICO, validarPatchConversa,
+} from "../_shared/conversas-organizacao.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -21,7 +27,7 @@ const CORS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
 };
 
-interface ConvRow { id: string; title: string; updated_at: string }
+interface ConvRow { id: string; title: string; updated_at: string; pinned_at?: string | null; archived_at?: string | null; folder?: string | null }
 
 // primeira camada de rate limit por dono (por isolate)
 const limiteConversas = criarLimitador({ limite: 240, janelaMs: 60_000 });
@@ -81,6 +87,10 @@ Deno.serve(async (req) => {
     const { data } = await svc.auth.getUser(authHeader.slice(7));
     userId = data?.user?.id ?? null;
     if (!userId) return json({ ok: false, error: "Sessão inválida ou expirada." }, 401);
+    // Item 4: JWT pré-rotação de código não é mais sessão.
+    if (await jwtInvalidadoParaAuthUser(authHeader.slice(7).trim(), userId)) {
+      return json({ ok: false, error: "Sessão inválida ou expirada. Entre de novo." }, 401);
+    }
   }
 
   const dono = (query: any) => (accountId ? query.eq("account_id", accountId) : query.eq("user_id", userId!));
@@ -100,35 +110,42 @@ Deno.serve(async (req) => {
   const q = qV.texto || null;
 
   // ---- lista (com busca opcional por título ou conteúdo das mensagens) ----
+  // Organização (fixada/arquivada/pasta) entra quando a migration existe;
+  // sem ela a lista básica responde com organizacaoDisponivel:false.
   if (req.method === "GET" && !id) {
-    let conversations: ConvRow[] | null = null;
-    let error: unknown = null;
-    if (q && userId && !accountId) {
-      const r = await svc.rpc("search_conversations", { uid: userId, q });
-      conversations = r.data as ConvRow[] | null;
-      error = r.error;
-    } else if (q) {
-      // dono-conta (login por código): a RPC só busca por user_id; aqui a
-      // busca é por título nas conversas da própria conta
-      const r = await dono(
-        svc.from("conversations").select("id, title, updated_at"),
-      )
-        .ilike("title", `%${q.replace(/[%_]/g, "")}%`)
-        .order("updated_at", { ascending: false })
-        .limit(100);
-      conversations = r.data as ConvRow[] | null;
-      error = r.error;
-    } else {
-      const r = await dono(
-        svc.from("conversations").select("id, title, updated_at"),
-      )
-        .order("updated_at", { ascending: false })
-        .limit(100);
-      conversations = r.data as ConvRow[] | null;
-      error = r.error;
+    const listar = async (colunas: string) => {
+      if (q && userId && !accountId) {
+        // RPC devolve setof conversations: com a migration, já traz as
+        // colunas novas; o select abaixo só vale p/ os outros caminhos
+        const r = await svc.rpc("search_conversations", { uid: userId, q });
+        return { data: r.data as ConvRow[] | null, error: r.error };
+      }
+      let consulta = dono(svc.from("conversations").select(colunas));
+      if (q) consulta = consulta.ilike("title", `%${q.replace(/[%_]/g, "")}%`);
+      const r = await consulta.order("updated_at", { ascending: false }).limit(100);
+      return { data: r.data as ConvRow[] | null, error: r.error };
+    };
+    let { data: conversations, error } = await listar(SELECT_CONVERSAS);
+    let organizacaoDisponivel = true;
+    if (error && ehErroColunaAusente(error)) {
+      organizacaoDisponivel = false;
+      registrarLog({
+        servico: "conversations", evento: "organizacao_ausente_fallback", execucaoId,
+        nivel: "warn", ...resumoErroBanco(error),
+      });
+      ({ data: conversations, error } = await listar(SELECT_CONVERSAS_BASICO));
     }
     if (error) return falhar("Falha ao listar conversas.", error);
-    return json({ ok: true, conversations });
+    // caminho RPC sem migration: linhas sem as colunas novas denunciam
+    if (conversations?.length && !("pinned_at" in conversations[0])) {
+      organizacaoDisponivel = false;
+    }
+    const linhas = ordenarConversas((conversations ?? []) as unknown as Record<string, unknown>[]);
+    return json({
+      ok: true,
+      organizacaoDisponivel,
+      conversations: linhas.map((c) => conversaParaTela(c)),
+    });
   }
 
   if (!id) return json({ ok: false, error: "Parâmetro id obrigatório." }, 400);
@@ -163,11 +180,31 @@ Deno.serve(async (req) => {
 
   if (req.method === "PATCH") {
     const body = await req.json().catch(() => null);
-    const title = typeof body?.title === "string" ? body.title.trim().slice(0, 120) : "";
-    if (!title) return json({ ok: false, error: "Título inválido." }, 400);
-    const { error } = await dono(svc.from("conversations").update({ title }).eq("id", id));
-    if (error) return falhar("Falha ao renomear.", error);
-    return json({ ok: true });
+    const validado = validarPatchConversa(body);
+    if (!validado.ok) return json({ ok: false, error: validado.erro }, 400);
+    const { data: atualizada, error } = await dono(
+      svc.from("conversations").update(validado.patch).eq("id", id),
+    ).select(SELECT_CONVERSAS).maybeSingle();
+    if (error && ehErroColunaAusente(error)) {
+      if (validado.organizacao) {
+        return json({
+          ok: false,
+          error: "Fixar/arquivar/pasta ainda não está ativo no servidor (migration de organização pendente). Nada foi alterado.",
+        }, 503);
+      }
+      // renomear puro continua funcionando sem a migration
+      const { error: erroTitulo } = await dono(
+        svc.from("conversations").update({ title: validado.patch.title }).eq("id", id),
+      );
+      if (erroTitulo) return falhar("Falha ao renomear.", erroTitulo);
+      return json({ ok: true, organizacaoDisponivel: false });
+    }
+    if (error) return falhar("Falha ao atualizar a conversa.", error);
+    return json({
+      ok: true,
+      organizacaoDisponivel: true,
+      conversation: atualizada ? conversaParaTela(atualizada as unknown as Record<string, unknown>) : null,
+    });
   }
 
   if (req.method === "DELETE") {
