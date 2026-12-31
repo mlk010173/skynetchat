@@ -86,6 +86,9 @@ export function validarEvento(bruto) {
     return { ok: false, erro: `status fora do contrato: ${status}` };
   }
   if (!status) status = statusDoTipo(type);
+  // Contrato: agent.cancelled é cancelled, nunca failed (linhas antigas do
+  // banco persistiam failed; normalizar na entrada protege replay e ao vivo).
+  if (type === "agent.cancelled") status = "cancelled";
   const seq = typeof bruto.seq === "number" && Number.isFinite(bruto.seq) ? bruto.seq : null;
   const metadata = bruto.metadata && typeof bruto.metadata === "object" && !Array.isArray(bruto.metadata)
     ? { ...bruto.metadata }
@@ -147,6 +150,11 @@ export function aplicarEvento(estado, bruto) {
       evento.conversation_id !== base.conversationId) return base;
   if (base.taskId && evento.task_id && evento.task_id !== base.taskId) return base;
   if (base.eventos.some((e) => e.event_id === evento.event_id)) return base;
+  // Terminal do agente é único por tipo+tarefa: cancelamento local e o
+  // persistido (event_id diferente) não duplicam o desfecho no replay.
+  const TERMINAIS_AGENTE = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
+  if (TERMINAIS_AGENTE.has(evento.type) && base.eventos.some((e) =>
+    e.type === evento.type && (e.task_id ?? null) === (evento.task_id ?? null))) return base;
   const eventos = [...base.eventos, evento].sort(compararEventos);
   return {
     conversationId: base.conversationId ?? evento.conversation_id,
@@ -251,6 +259,8 @@ function chaveDoEvento(e) {
   if (categoria === "agent") return `agent:${e.agent_id ?? "geral"}`;
   if (categoria === "response") return `response:${e.agent_id ?? "geral"}`;
   if (CATEGORIAS_ETAPA.has(categoria)) {
+    const chamada = texto(m.tool_call_id ?? m.call_id ?? m.step_id ?? m.execution_id);
+    if (chamada) return `${categoria}:call:${chamada}`;
     const nome = texto(m.tool_id ?? m.tool ?? m.tool_name ?? m.ferramenta ?? m.name ??
       m.file_id ?? m.filename ?? m.arquivo) ?? e.title ?? categoria;
     return `${categoria}:${nome}`;
@@ -343,13 +353,18 @@ export function itensFeed(estado) {
     if (!FINAIS.has(e.status)) abertos.set(chave, itens.length - 1);
   }
 
-  // Desfecho do agente encerra o que ficou aberto (cancelado/falhou).
+  // Desfecho do agente encerra o que ficou aberto: em cancelamento/falha,
+  // tudo; em conclusão, só itens instantâneos (model/memory/connection) —
+  // ferramenta em execução continua aberta (nunca concluída enquanto executa).
+  const CATEGORIAS_INSTANTANEAS = new Set(["model", "memory", "connection"]);
   const finalAgente = [...eventos].reverse()
-    .find((e) => e.type === "agent.cancelled" || e.type === "agent.failed");
+    .find((e) => ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
   if (finalAgente) {
     for (let i = 0; i < itens.length; i++) {
       const item = itens[i];
       if (item.categoria === "agent" || !ATIVOS.has(item.status)) continue;
+      if (finalAgente.type === "agent.completed" &&
+          !CATEGORIAS_INSTANTANEAS.has(item.categoria)) continue;
       const fim = finalAgente.timestamp ?? item.fim;
       itens[i] = {
         ...item,

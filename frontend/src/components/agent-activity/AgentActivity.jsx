@@ -2,7 +2,7 @@
 // Componentes burros de propósito: recebem o estado já resolvido por
 // src/agent-activity/atividade.js e desenham. Nenhum inventa etapa,
 // porcentagem ou conclusão — sem evento, nada aparece.
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   IconBrain, IconChat, IconCheck, IconChevron, IconClock, IconClose,
   IconCode, IconDatabase, IconFolder, IconGlobe, IconPlug, IconSearch,
@@ -66,13 +66,14 @@ export function formatarDuracao(duracaoMs) {
 }
 
 /** Indicador "pensando" (pontinhos). Só renderiza quando ativo. */
-export function ThinkingIndicator({ ativo = true, esperando = false, rotulo = null }) {
+export function ThinkingIndicator({ ativo = true, esperando = false, rotulo = null, decorativo = false }) {
   if (!ativo) return null;
   return (
     <span
       className={`aa-thinking${esperando ? " aa-esperando" : ""}`}
-      role="status"
-      aria-label={rotulo ?? (esperando ? "Aguardando" : "Agente pensando")}
+      {...(decorativo
+        ? { "aria-hidden": true }
+        : { role: "status", "aria-label": rotulo ?? (esperando ? "Aguardando" : "Agente pensando") })}
     >
       <i /><i /><i />
     </span>
@@ -102,7 +103,7 @@ export function DynamicStatusText({ estado = null, status = null, compacto = fal
   return (
     <div className="aa-status" role="status" aria-live="polite">
       {atual.ativo
-        ? <ThinkingIndicator ativo esperando={esperando} rotulo={atual.titulo} />
+        ? <ThinkingIndicator ativo esperando={esperando} decorativo />
         : <StatusBadge status={atual.status} />}
       <span className="aa-status-texto">
         <span className="aa-status-titulo" key={atual.eventoId ?? atual.titulo}>
@@ -163,6 +164,7 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
  */
 export function ActivityFeed({ estado = null, itens = null, abertoInicial = false, titulo = "Atividades" }) {
   const [aberto, setAberto] = useState(abertoInicial);
+  const listaId = useId();
   const lista = itens ?? (estado ? itensFeed(estado) : []);
   if (!lista.length) return null;
   const concluidas = lista.filter((i) => i.status === "completed").length;
@@ -178,7 +180,7 @@ export function ActivityFeed({ estado = null, itens = null, abertoInicial = fals
         type="button"
         className="aa-feed-cabecalho"
         aria-expanded={aberto}
-        aria-label={`${aberto ? "Recolher" : "Expandir"} atividades`}
+        aria-controls={listaId}
         onClick={() => setAberto((v) => !v)}
       >
         <span className="aa-feed-titulo">{titulo}</span>
@@ -188,7 +190,7 @@ export function ActivityFeed({ estado = null, itens = null, abertoInicial = fals
         </span>
       </button>
       {aberto ? (
-        <ol className="aa-feed-lista">
+        <ol className="aa-feed-lista" id={listaId}>
           {lista.map((item) => {
             const hora = formatarHora(item.inicio);
             const duracao = formatarDuracao(item.duracaoMs);
@@ -244,7 +246,7 @@ export function Toasts({ toasts = [], aoFechar = null }) {
         <div
           key={toast.id}
           className={`aa-toast aa-${toast.tipo}`}
-          role={toast.tipo === "error" || toast.tipo === "warning" ? "alert" : "status"}
+          role={toast.tipo === "error" ? "alert" : "status"}
           aria-live={toast.tipo === "error" ? "assertive" : "polite"}
         >
           {toast.tipo === "loading" ? <span className="aa-spinner" aria-hidden="true" /> : null}
