@@ -53,6 +53,11 @@ const envMs = (nome: string, padrao: number) => {
 export const timeoutMs = () => envMs("SKYNET_MODEL_TIMEOUT_MS", DEFAULT_TIMEOUT_MS);
 export const orcamentoMs = () => envMs("SKYNET_ORCAMENTO_MS", DEFAULT_ORCAMENTO_MS);
 export const ocioStreamMs = () => envMs("SKYNET_OCIO_STREAM_MS", DEFAULT_OCIO_STREAM_MS);
+// Conferência/fallback de texto é chamada NÃO-streaming: o prazo é até a
+// resposta INTEIRA, não até o 1º token. Reusar timeoutMs() (8s, 1º token)
+// aqui matava modelo saudável lento (ultra 550b) e o usuário ficava sem texto.
+export const textoFallbackMs = () => envMs("SKYNET_TEXTO_FALLBACK_MS", 15_000);
+export const textoFallbackTotalMs = () => envMs("SKYNET_TEXTO_FALLBACK_TOTAL_MS", 40_000);
 export const hedgeMs = (tier?: ModelTier) => {
   const forcado = Number(Deno.env.get("SKYNET_HEDGE_MS"));
   if (Number.isFinite(forcado) && forcado > 0) return forcado;
@@ -222,25 +227,45 @@ function emCooldown(h: HealthRow | undefined): boolean {
 }
 
 /**
- * Preferência por saúde/latência já medidas em produção (casamento por trecho
- * do id, pois o catálogo real vive no secret SKYNET_CATALOG):
- * rápido: bolt → lightning → qwen 35b · equilibrado: super-vl · potente: ultra 550b.
- * step-5, laguna e minimax foram rebaixados (lentos/instáveis); kimi e glm
- * nunca abrem a fila (ver a trava em pickChain) — só entram como reserva.
+ * Prior de preferência a partir da verificação AO VIVO de 2026-12-30
+ * (casamento por trecho do id, pois o catálogo real vive no secret
+ * SKYNET_CATALOG e a ordem dele pode estar velha):
+ * - saudáveis comprovados: ultra-550b, super-vl-120b, laguna-xs-2.1,
+ *   nano-omni (responderam texto final na 1ª tentativa);
+ * - falhos na 1ª tentativa: bolt e lightning (só raciocínio / truncado
+ *   "pr"), kimi-k3.1-pro, step-5-preview, glm-5.3-flash,
+ *   minimax-m3.1-flash e qwen4-35b (caíram para o fallback Ultra).
+ * Isto é só um PRIOR: o peso cai conforme model_health acumula amostras
+ * (ver pontuacao), então saúde medida em produção assume a decisão e um
+ * modelo que se recuperar volta sozinho — nada de hardcode cego eterno.
+ * Os falhos também nunca ABREM a fila automática (trava em pickChain):
+ * só entram como reserva, atrás de qualquer modelo não-reserva.
  */
 const PREFERENCIAS: { teste: RegExp; bonus: number }[] = [
-  { teste: /bolt/, bonus: 40 },
-  { teste: /lightning/, bonus: 32 },
-  { teste: /qwen[^/]*35b/, bonus: 24 },
-  { teste: /super[-_.]?vl/, bonus: 40 },
   { teste: /ultra[^/]*550b|550b/, bonus: 40 },
-  { teste: /step[-_.]?5/, bonus: -25 },
-  { teste: /laguna/, bonus: -25 },
-  { teste: /minimax/, bonus: -25 },
+  { teste: /super[-_.]?vl/, bonus: 40 },
+  { teste: /laguna/, bonus: 32 },
+  { teste: /nano[-_.]?omni/, bonus: 32 },
+  { teste: /bolt/, bonus: -40 },
+  { teste: /lightning/, bonus: -32 },
+  { teste: /qwen[^/]*35b/, bonus: -32 },
+  { teste: /minimax/, bonus: -32 },
+  { teste: /step[-_.]?5/, bonus: -32 },
   { teste: /kimi/, bonus: -40 },
   { teste: /(^|[/_.-])glm/, bonus: -40 },
 ];
-const ehKimiOuGlm = (id: string) => /kimi/.test(id.toLowerCase()) || /(^|[/_.-])glm/.test(id.toLowerCase());
+const RESERVA = /bolt|lightning|qwen[^/]*35b|minimax|step[-_.]?5|kimi|(^|[/_.-])glm/;
+export const ehReserva = (id: string) => RESERVA.test(id.toLowerCase());
+/**
+ * Reserva pelo prior, MAS reabilitável: com histórico medido suficiente e
+ * taxa alta, o modelo volta a disputar a cabeça — saúde manda, não o prior.
+ */
+export function ehReservaAgora(m: ModelInfo, h: HealthRow | undefined): boolean {
+  if (!ehReserva(m.id)) return false;
+  const total = (h?.ok ?? 0) + (h?.fail ?? 0);
+  if (total >= 20 && (h!.ok / total) >= 0.8 && !emCooldown(h)) return false;
+  return true;
+}
 function preferencia(id: string): number {
   const minusculo = id.toLowerCase();
   for (const p of PREFERENCIAS) if (p.teste.test(minusculo)) return p.bonus;
@@ -257,7 +282,26 @@ function pontuacao(m: ModelInfo, h: HealthRow | undefined): number {
   const penalPrioridade = m.priority * 0.8;
   // A taxa já entra como 100*taxa; a antiga penalFalha=(1-taxa)*60 punia a
   // mesma falha uma segunda vez e enterrava modelo bom com poucas amostras.
-  return 100 * taxa - penalLatencia - penalPrioridade + preferencia(m.id);
+  // O prior de preferência decai com o nº de amostras (10 amostras = metade
+  // do peso, 90 = 1/10): saúde medida manda, o prior só desempata o começo.
+  const pesoPrior = 10 / (10 + total);
+  return 100 * taxa - penalLatencia - penalPrioridade + preferencia(m.id) * pesoPrior;
+}
+
+/**
+ * Ordena modelos pela saúde atual (nota + reserva/cooldown por último).
+ * Usado por /models (catálogo exibido já vem com saudáveis na frente mesmo
+ * se a ordem do secret estiver velha) e pelo fallback de texto.
+ */
+export function ordenarPorSaude(
+  modelos: ModelInfo[],
+  saude: Map<string, HealthRow>,
+): ModelInfo[] {
+  return [...modelos].sort((a, b) => {
+    const grupo = (m: ModelInfo) =>
+      (emCooldown(saude.get(m.id)) ? 2 : 0) + (ehReservaAgora(m, saude.get(m.id)) ? 1 : 0);
+    return grupo(a) - grupo(b) || pontuacao(b, saude.get(b.id)) - pontuacao(a, saude.get(a.id));
+  });
 }
 
 /**
@@ -338,11 +382,15 @@ export async function pickChain(
     fila = [...fortes, ...resto];
   }
 
-  // kimi/glm nunca abrem a fila automática (1º token lento demais): vão para o
-  // fim, como reserva. Pedido explícito por id continua sendo respeitado.
-  if (!pedidoValido && fila.length > 1 && ehKimiOuGlm(fila[0].id)) {
-    const cabeca = fila.filter((m) => !ehKimiOuGlm(m.id));
-    if (cabeca.length) fila = [...cabeca, ...fila.filter((m) => ehKimiOuGlm(m.id))];
+  // Reserva (falhos verificados em 2026-12-30: bolt/lightning/kimi/glm/
+  // step/minimax/qwen35) nunca abre a fila automática nem fica na frente de
+  // modelo não-reserva: vai para o fim. Pedido explícito por id continua
+  // sendo respeitado (o usuário escolheu aquele modelo).
+  if (!pedidoValido && fila.length > 1) {
+    const cabeca = fila.filter((m) => !ehReservaAgora(m, h.get(m.id)));
+    if (cabeca.length && cabeca.length < fila.length) {
+      fila = [...cabeca, ...fila.filter((m) => ehReservaAgora(m, h.get(m.id)))];
+    }
   }
 
   const filaFinal = fila.slice(0, orcamentoModo.maxCandidatos);
@@ -350,7 +398,7 @@ export async function pickChain(
   // EXPLORAÇÃO: modelos sem histórico nunca entram na conta se só a nota decidir
   // (os já medidos sempre ganham). Reservamos a última vaga para um deles, em rodízio,
   // para que a base de saúde cresça e o roteador descubra modelos novos e bons.
-  const semHistorico = todos.filter((m) => !h.get(m.id) && !ehKimiOuGlm(m.id));
+  const semHistorico = todos.filter((m) => !h.get(m.id) && !ehReserva(m.id));
   if (semHistorico.length && filaFinal.length > 1) {
     const semente = Math.abs(Number(pedidoLimpo.length) * 7 + new Date().getUTCMinutes()) % semHistorico.length;
     const escolhido = semHistorico[semente];
@@ -407,4 +455,163 @@ export async function registrar(
     }, { onConflict: "model_id" });
     cacheSaude = null; // próxima pickChain já enxerga o novo cooldown
   } catch { /* métrica é opcional: nunca quebra o chat */ }
+}
+
+// ------------------------------------------------------- texto final / fallback
+// Verificação 2026-12-30: no modo auto o vencedor do hedge era quem
+// entregava o 1º token de RACIOCÍNIO (bolt/lightning), cancelava os
+// saudáveis em paralelo, registrava "sucesso" e no fim não havia texto
+// final. A conferência então tentava o MESMO modelo primeiro, com um
+// orçamento único de 8s e um catch em volta do loop inteiro: o timeout
+// dele matava a fila e o usuário recebia a frase de erro com HTTP 200.
+// As peças abaixo são a correção, testáveis sem rede:
+// 1) avaliarTextoFinal decide se o que chegou é resposta de verdade;
+// 2) executarFallbackTexto tenta candidatos um a um, cada um com seu
+//    timeout e seu catch — timeout de um nunca mata o próximo nem uma
+//    resposta parcial boa já obtida;
+// 3) candidatosFallbackTexto busca no catálogo INTEIRO (não só na fila
+//    cortada do hedge), ordenado por saúde, excluindo quem já falhou.
+
+export type MotivoTexto = "ok" | "vazio" | "so-raciocinio" | "truncado";
+
+/** Abaixo disto, finish_reason=length é truncamento (ex.: "pr"), não resposta. */
+export const TRUNCADO_MAX_CHARS = 48;
+/** Texto segurado no stream até validar: truncado descartado nunca aparece. */
+export const SEGURAR_TEXTO_CHARS = TRUNCADO_MAX_CHARS;
+
+export function avaliarTextoFinal(entrada: {
+  texto: string;
+  finishReason?: string | null;
+  /** houve token de raciocínio (reasoning_content/reasoning) */
+  raciocinio?: boolean;
+  /** stream cortou sem finish_reason/[DONE] (ócio, queda de conexão) */
+  cortado?: boolean;
+}): { ok: boolean; motivo: MotivoTexto; texto: string } {
+  const texto = String(entrada.texto ?? "").trim();
+  if (!texto) {
+    return { ok: false, motivo: entrada.raciocinio ? "so-raciocinio" : "vazio", texto };
+  }
+  // Bateu no teto de saída com quase nada de texto: o raciocínio comeu o
+  // orçamento (lightning devolveu "pr"). Texto substantivo cortado no teto
+  // (>= TRUNCADO_MAX_CHARS) é resposta parcial boa: mantém, não descarta.
+  if (entrada.finishReason === "length" && texto.length < TRUNCADO_MAX_CHARS) {
+    return { ok: false, motivo: "truncado", texto };
+  }
+  // Stream cortado no meio de uma palavra/frase curta, sem pontuação final.
+  if (entrada.cortado && texto.length < 16 && !/[.!?…:;)\]"'»]$/.test(texto)) {
+    return { ok: false, motivo: "truncado", texto };
+  }
+  return { ok: true, motivo: "ok", texto };
+}
+
+export interface TentativaTexto {
+  id: string;
+  ok: boolean;
+  motivo: MotivoTexto | "timeout" | "erro";
+  ms: number;
+  detalhe?: string;
+}
+
+export interface ResultadoFallbackTexto {
+  /** texto final válido; parcial mais longo se todos falharem; null se nada */
+  texto: string | null;
+  /** modelo que entregou `texto` (null quando texto é o parcial inicial) */
+  modelo: string | null;
+  motivoFinal: "ok" | "parcial" | "sem-texto";
+  tentativas: TentativaTexto[];
+}
+
+/**
+ * Tenta cada candidato até um entregar texto final válido.
+ * `tentar(cand, timeoutMs)` deve respeitar timeoutMs (AbortSignal) e
+ * devolver {texto, finishReason, raciocinio}. Nunca lança por causa de
+ * um candidato: erro/timeout/vazio/truncado só registram a tentativa e
+ * passam para o próximo. Parcial truncado é guardado e só usado se
+ * nenhum candidato entregar texto completo.
+ */
+export async function executarFallbackTexto<T extends { id: string }>(
+  candidatos: T[],
+  tentar: (
+    cand: T,
+    timeoutMs: number,
+  ) => Promise<{ texto: string; finishReason?: string | null; raciocinio?: boolean }>,
+  opts: {
+    timeoutPorCandidatoMs?: number;
+    orcamentoTotalMs?: number;
+    /** parcial já obtido (ex.: truncado do stream) — nunca piora o resultado */
+    parcialInicial?: string | null;
+    maxCandidatos?: number;
+  } = {},
+): Promise<ResultadoFallbackTexto> {
+  const porCandidato = opts.timeoutPorCandidatoMs ?? textoFallbackMs();
+  const prazo = Date.now() + (opts.orcamentoTotalMs ?? textoFallbackTotalMs());
+  const tentativas: TentativaTexto[] = [];
+  let parcial: string | null = opts.parcialInicial?.trim() ? opts.parcialInicial.trim() : null;
+  let modeloParcial: string | null = null;
+
+  for (const cand of candidatos.slice(0, opts.maxCandidatos ?? 6)) {
+    const restante = prazo - Date.now();
+    if (restante <= 0) break;
+    const limite = Math.min(porCandidato, restante);
+    const t0 = Date.now();
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const r = await Promise.race([
+        tentar(cand, limite),
+        new Promise<never>((_, rejeitar) => {
+          timer = setTimeout(() => rejeitar(new Error("timeout conferência")), limite);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      const avaliacao = avaliarTextoFinal(r);
+      tentativas.push({
+        id: cand.id,
+        ok: avaliacao.ok,
+        motivo: avaliacao.motivo,
+        ms: Date.now() - t0,
+      });
+      if (avaliacao.ok) {
+        return { texto: avaliacao.texto, modelo: cand.id, motivoFinal: "ok", tentativas };
+      }
+      if (avaliacao.texto && (!parcial || avaliacao.texto.length > parcial.length)) {
+        parcial = avaliacao.texto;
+        modeloParcial = cand.id;
+      }
+    } catch (e) {
+      const nome = String((e as Error)?.name ?? "");
+      const msg = String((e as Error)?.message ?? e);
+      tentativas.push({
+        id: cand.id,
+        ok: false,
+        motivo: nome === "TimeoutError" || /timeout/i.test(msg) ? "timeout" : "erro",
+        ms: Date.now() - t0,
+        detalhe: msg.slice(0, 120),
+      });
+      // segue para o próximo candidato: timeout/erro de um não mata a fila
+    }
+  }
+
+  if (parcial) {
+    return { texto: parcial, modelo: modeloParcial, motivoFinal: "parcial", tentativas };
+  }
+  return { texto: null, modelo: null, motivoFinal: "sem-texto", tentativas };
+}
+
+/**
+ * Candidatos do fallback de texto: catálogo inteiro conversável, ordenado
+ * por saúde (saudáveis primeiro, reserva/cooldown por último), sem quem
+ * já falhou nesta resposta. Mesmo com o secret antigo (ordem errada) e
+ * mesmo se o saudável ficou fora da fila cortada do hedge, ele é achado.
+ */
+export async function candidatosFallbackTexto(
+  svc: any,
+  excluirIds: string[] = [],
+): Promise<ModelInfo[]> {
+  const sobrescritas = lerSobrescritas(Deno.env.get("SKYNET_CAPACIDADES"));
+  const excluir = new Set(excluirIds);
+  const conversaveis = catalog().filter(
+    (m) => !excluir.has(m.id) && providerOf(m.provider) &&
+      atende(capacidadesDe(m.id, sobrescritas), {}),
+  );
+  const saude = await health(svc).catch(() => new Map<string, HealthRow>());
+  return ordenarPorSaude(conversaveis, saude);
 }

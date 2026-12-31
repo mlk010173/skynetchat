@@ -316,7 +316,10 @@ test("pickChain respeita modo leve/máximo e mantém automático sem modo", asyn
 
   const leve = await router.pickChain(svc, "auto", { modo: "leve" });
   assert.equal(leve.modo, "leve");
-  assert.equal(leve.fila[0].tier, "rapido");
+  // leve abre com tier leve, mas bolt é reserva (só raciocínio, verificado
+  // em 2026-12-30): não abre a fila nem no modo leve
+  assert.equal(leve.fila[0].id, "acme/neutro-eq");
+  assert.ok(leve.fila.findIndex((m: any) => m.id === "acme/bolt-1") > 0);
 
   const maximo = await router.pickChain(svc, "auto", { modo: "maximo" });
   assert.equal(maximo.modo, "maximo");

@@ -83,11 +83,20 @@ async function executePrompt(prompt: string): Promise<string> {
   return fullText.trim();
 }
 
+function segredoConfere(recebido: string, esperado: string): boolean {
+  if (!esperado || recebido.length !== esperado.length) return false;
+  let dif = 0;
+  for (let i = 0; i < esperado.length; i++) dif |= recebido.charCodeAt(i) ^ esperado.charCodeAt(i);
+  return dif === 0;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
 
-  const reqTickToken = req.headers.get("x-tick-token") || new URL(req.url).searchParams.get("x-tick-token");
-  if (!TICK_TOKEN || reqTickToken !== TICK_TOKEN) {
+  // Token SOMENTE no header x-tick-token (o chamador pg_cron/pg_net já usa
+  // header; token em query vaza em log) e comparação timing-safe.
+  const reqTickToken = req.headers.get("x-tick-token") ?? "";
+  if (!segredoConfere(reqTickToken, TICK_TOKEN)) {
     return new Response(JSON.stringify({ ok: false, error: "nao autorizado: token invalido ou ausente" }), {
       status: 401,
       headers: { ...CORS, "Content-Type": "application/json" },

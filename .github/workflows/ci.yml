@@ -1,5 +1,8 @@
 # CI do SKYNETchat: testes, build e verificação de segredos no bundle.
 # Complementa (não substitui) pages.yml (publicação) e platform-smoke.yml.
+# Atenção: push de arquivo em .github/workflows/ pode ser recusado para
+# conectores/agentes sem permissão de workflow; nesse caso o dono sobe o
+# arquivo pela interface web do GitHub (rota browser) ou concede a permissão.
 name: ci
 
 on:
@@ -61,7 +64,8 @@ jobs:
         with:
           # tests/*.mts importam TypeScript direto (type stripping do Node 24)
           node-version: "24"
-      - name: Testes do agente/computer
-        run: node --test tests/agent.test.mjs tests/computer.test.mjs tests/agent-security.test.mjs
-      - name: Testes do roteador de modelos
-        run: node --test tests/router.test.mts tests/models.test.mts
+      # Suíte Node completa (89 testes em 2026-12-30): todo tests/*.test.*
+      # entra sozinho pelo glob — arquivo novo de teste não precisa editar o CI.
+      # tests/computer.local.mjs fica fora de propósito (manual, exige ambiente).
+      - name: Testes do servidor, engines e roteador (suíte completa)
+        run: node --test tests/*.test.mjs tests/*.test.mts

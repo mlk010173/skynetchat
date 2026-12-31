@@ -3,7 +3,10 @@
 // histórico persistido, MEMÓRIA VETORIAL (pgvector) entre conversas,
 // detecção de FERRAMENTAS REAIS e resposta em STREAMING (SSE).
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { catalog, hedgeMs, ocioStreamMs, orcamentoMs, pickChain, providerOf, registrar, timeoutMs } from "../_shared/router.ts";
+import {
+  avaliarTextoFinal, candidatosFallbackTexto, catalog, executarFallbackTexto, hedgeMs,
+  ocioStreamMs, orcamentoMs, pickChain, providerOf, registrar, SEGURAR_TEXTO_CHARS, timeoutMs,
+} from "../_shared/router.ts";
 import { planejar } from "../_shared/agent-core/orquestrador.ts";
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
@@ -1695,10 +1698,163 @@ Deno.serve(async (req) => {
     }
   }
 
+  // Cancelamento real do stream (cliente desconectou): o callback cancel() do
+  // ReadableStream chama o emissor registrado dentro de start() para persistir
+  // agent.cancelled. Nada é enfileirado num stream já cancelado.
+  let aoCancelarStream: (() => void) | null = null;
+
   // ---- streaming da resposta (SSE) ----
   const stream = new ReadableStream({
     async start(controller) {
       const legado = new URL(req.url).searchParams.get("protocol") === "legacy";
+
+      // ---- eventos estruturados de atividade (REAL-TIME AGENT ACTIVITY UI) ----
+      // Aditivo ao protocolo: quadro 2:{tipo:'atividade',evento} no AI SDK e
+      // {atividade:evento} no legado; clientes antigos ignoram o tipo novo.
+      // Só operações reais emitem evento (nada simulado) e a metadata é enxuta:
+      // ferramenta, ms e contagens — nunca prompt, resposta, argumentos ou segredo.
+      // Contrato completo em docs/agent-activity-ui.md.
+      let seqAtividade = 0;
+      let atividadeFinalizada = false;
+      const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      type Atividade = {
+        type: string; status: string; title: string; message: string; icon: string;
+        metadata?: Record<string, unknown>; enviar?: boolean;
+      };
+      const enviaAtividade = (a: Atividade) => {
+        try {
+          const evento = {
+            event_id: crypto.randomUUID(),
+            task_id: execucaoId,
+            conversation_id: convId,
+            agent_id: plano.classificacao.agente,
+            type: a.type,
+            status: a.status,
+            title: a.title,
+            message: a.message,
+            icon: a.icon,
+            timestamp: new Date().toISOString(),
+            seq: ++seqAtividade,
+            metadata: a.metadata ?? {},
+          };
+          if (a.enviar !== false) {
+            try {
+              controller.enqueue(legado ? sse({ atividade: evento }) : tDados({ tipo: "atividade", evento }));
+            } catch { /* stream fechado */ }
+          }
+          // Persistência fail-soft e fora do caminho crítico (void + catch):
+          // nunca bloqueia nem derruba o stream. Só com dono identificado —
+          // anônimo não tem a quem a RLS entregar a leitura depois. Se a
+          // migration ainda não foi aplicada, o insert falha em silêncio e o
+          // evento ao vivo continua valendo.
+          if (authUserIdObs || contaId) {
+            void (async () => {
+              try {
+                await svc.from("agent_activity_events").insert({
+                  event_id: evento.event_id,
+                  user_id: authUserIdObs,
+                  account_id: contaId,
+                  conversation_id: convId && UUID_RE.test(convId) ? convId : null,
+                  task_id: execucaoId,
+                  agent_id: evento.agent_id,
+                  event_type: evento.type,
+                  status: evento.status,
+                  title: evento.title,
+                  message: evento.message,
+                  icon: evento.icon,
+                  seq: evento.seq,
+                  metadata: evento.metadata,
+                  created_at: evento.timestamp,
+                });
+              } catch { /* atividade persistida é opcional */ }
+            })();
+          }
+          return evento;
+        } catch { return null; }
+      };
+      aoCancelarStream = () => {
+        if (atividadeFinalizada) return;
+        atividadeFinalizada = true;
+        enviaAtividade({
+          type: "agent.cancelled", status: "failed", title: "Execução cancelada",
+          message: "O cliente encerrou o stream", icon: "error", enviar: false,
+        });
+      };
+      // Categoria pelo nome REAL da ferramenta (detectTools/callTool).
+      const categoriaFerramenta = (nome: string): { prefixo: string; icone: string } => {
+        if (["web_pesquisar", "abrir", "navegar", "vendo"].includes(nome)) return { prefixo: "search", icone: "search" };
+        if (["arquivo", "documento"].includes(nome)) return { prefixo: "file", icone: "file" };
+        if (["sandbox", "terminal", "devtool"].includes(nome)) return { prefixo: "code", icone: "code" };
+        if (nome === "memoria") return { prefixo: "tool", icone: "memory" };
+        return { prefixo: "tool", icone: "tool" };
+      };
+      // Espelha uma etapa real (enviaEtapa) como evento de atividade.
+      const atividadeDaEtapa = (o: Record<string, unknown>) => {
+        const ferramenta = String(o.ferramenta ?? o.tool ?? "ferramenta");
+        const titulo = String(o.titulo ?? rotuloFerramenta(ferramenta));
+        const estado = String(o.estado ?? o.status ?? "");
+        const ms = typeof o.ms === "number" ? Math.round(o.ms) : undefined;
+        const fontes = Array.isArray(o.fontes) ? o.fontes.length : undefined;
+        const metadata: Record<string, unknown> = {
+          ferramenta,
+          ...(ms !== undefined ? { ms } : {}),
+          ...(fontes !== undefined ? { fontes } : {}),
+        };
+        // plano/pensando/retomando são decisão do agente, não ferramenta.
+        if (ferramenta === "plano" || ferramenta === "pensando" || ferramenta === "retomando") {
+          enviaAtividade({
+            type: "agent.planning",
+            status: estado === "executando" ? "running" : "completed",
+            title: titulo,
+            message: ferramenta === "plano"
+              ? `modo ${plano.modo} · ${plano.classificacao.intencao} · ${plano.etapas.length} etapa(s)`
+              : titulo,
+            icon: "brain",
+            metadata: { ...metadata, modo: plano.modo, intencao: plano.classificacao.intencao, etapas: plano.etapas.length },
+          });
+          return;
+        }
+        // "conferindo" executando é o retry real de texto (modelo só raciocinou).
+        if (ferramenta === "conferindo" && estado === "executando") {
+          enviaAtividade({
+            type: "model.retrying", status: "retrying", title: titulo,
+            message: "Pedindo a resposta em texto ao modelo", icon: "model", metadata,
+          });
+          return;
+        }
+        const { prefixo, icone } = categoriaFerramenta(ferramenta);
+        // Permissão pendente chega como etapa "falhou" aguardando autorização:
+        // o estado real é waiting, não falha.
+        if (estado === "falhou" && String(o.detalhe ?? "").includes("aguardando sua autorização")) {
+          enviaAtividade({
+            type: "tool.waiting", status: "waiting", title: titulo,
+            message: "Aguardando sua autorização", icon: icone, metadata,
+          });
+          return;
+        }
+        if (estado === "executando") {
+          enviaAtividade({
+            type: `${prefixo}.${prefixo === "file" ? "processing" : "started"}`,
+            status: "running", title: titulo, message: `Executando: ${titulo}`,
+            icon: icone, metadata,
+          });
+        } else if (estado === "concluida" || estado === "concluido") {
+          enviaAtividade({
+            type: `${prefixo}.completed`, status: "completed", title: titulo,
+            message: ms !== undefined
+              ? `Concluído em ${ms} ms${fontes ? ` · ${fontes} fonte(s)` : ""}`
+              : "Concluído",
+            icon: icone, metadata,
+          });
+        } else if (estado === "falhou" || estado === "falha" || o.erro) {
+          enviaAtividade({
+            type: `${prefixo}.failed`, status: "failed", title: titulo,
+            message: "Falhou", icon: "error", metadata,
+          });
+        }
+        // estado desconhecido: nenhum evento inventado
+      };
+
       const enviaEtapa = (o: Record<string, unknown>) => {
         const fontes = Array.isArray(o.fontes) ? (o.fontes as { titulo?: string; url?: string }[]) : [];
         const estado = String(o.estado ?? o.status ?? "");
@@ -1718,8 +1874,19 @@ Deno.serve(async (req) => {
           });
         }
         controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
+        atividadeDaEtapa(o);
       };
-      const enviaModelo = (modelo: string, tentativas: string[]) => controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
+      const enviaModelo = (modelo: string, tentativas: string[]) => {
+        controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
+        enviaAtividade({
+          type: tentativas.length > 1 ? "model.fallback" : "model.selected",
+          status: tentativas.length > 1 ? "retrying" : "running",
+          title: tentativas.length > 1 ? "Modelo alternativo assumiu" : "Modelo selecionado",
+          message: modelo,
+          icon: "model",
+          metadata: { modelo, tentativas: tentativas.length },
+        });
+      };
       const enviaTexto = (d: string) => {
         enviaEvento("response.output_text.delta", { delta: d, output_index: 0, content_index: 0 });
         controller.enqueue(legado ? sse({ delta: d }) : tTexto(d));
@@ -1743,6 +1910,14 @@ Deno.serve(async (req) => {
           error: { message: e, type: "server_error" },
         }));
         controller.enqueue(legado ? sse({ ok: false, error: e }) : tErro(e));
+        if (!atividadeFinalizada) {
+          atividadeFinalizada = true;
+          enviaAtividade({
+            type: "agent.failed", status: "failed", title: "Execução falhou",
+            message: "A execução falhou", icon: "error",
+            metadata: { erro_chars: e.length },
+          });
+        }
       };
       const enviaFim = (meta: Record<string, unknown>) => {
         if (execucaoCliente) EXECUCOES.concluir(execucaoCliente);
@@ -1796,6 +1971,27 @@ Deno.serve(async (req) => {
             })();
           }
         } catch { /* métrica nunca derruba a resposta */ }
+        if (!atividadeFinalizada) {
+          atividadeFinalizada = true;
+          if (meta.model === "permissao") {
+            // fim real é espera por autorização, não conclusão
+            enviaAtividade({
+              type: "agent.waiting", status: "waiting", title: "Aguardando autorização",
+              message: "A execução aguarda sua autorização para continuar", icon: "tool",
+              metadata: { modelo: "permissao" },
+            });
+          } else {
+            enviaAtividade({
+              type: "agent.completed", status: "completed", title: "Execução concluída",
+              message: "Resposta concluída", icon: "check",
+              metadata: {
+                modelo: String(meta.model ?? "auto"),
+                tentativas: Array.isArray(meta.tentativas) ? meta.tentativas.length : 0,
+                fallback: Boolean(meta.fallback),
+              },
+            });
+          }
+        }
         controller.enqueue(sse({ type: "response.completed", response: { id: meta.conversationId ?? null, model: meta.model ?? null, status: "completed" } }));
         controller.enqueue(legado ? sse({ done: true, execucaoId, ...meta }) : tFim({ execucaoId, ...meta }));
       };
@@ -1808,6 +2004,12 @@ Deno.serve(async (req) => {
         // abertura canônica: a interface sabe imediatamente que a geração começou
         enviaEvento("response.created", { response: { id: convId ?? null, status: "in_progress", model: (typeof model === "string" ? model : null) } });
         enviaEvento("response.in_progress", { response: { status: "in_progress" } });
+        enviaAtividade({
+          type: "agent.started", status: "running", title: "Agente iniciou",
+          message: `agente ${plano.classificacao.agente} · modo ${plano.modo}`,
+          icon: "brain",
+          metadata: { modo: plano.modo, intencao: plano.classificacao.intencao },
+        });
         // plano do Agent Core (modo/intenção/agente/etapas) — aditivo, não quebra o protocolo
         enviaEtapa({
           ferramenta: "plano",
@@ -2216,13 +2418,24 @@ Deno.serve(async (req) => {
           reader: ReadableStreamDefaultReader<Uint8Array> | null;
           prefixo: Uint8Array[]; // chunks já lidos até o 1º token (repetidos no loop principal)
           encerrado: boolean;
+          raciocinou: boolean; // já entregou raciocínio (vivo, mas ainda sem texto)
+          tConteudo: number; // quando o 1º conteúdo chegou (latência de saúde)
+          prazoTimer: ReturnType<typeof setTimeout> | null;
           registro: { id: string; estado: "" | "!" | "~" };
         };
         const registros: { id: string; estado: "" | "!" | "~" }[] = [];
         let usado = "";
         let ultimoErro = "";
 
-        const temToken = (texto: string): boolean => {
+        // Só CONTEÚDO (ou tool_call) vence o hedge. Raciocínio sozinho NÃO
+        // vence: em 2026-12-30 bolt/lightning ganhavam assim, cancelavam os
+        // modelos saudáveis em paralelo e no fim não havia texto final.
+        // Quem só raciocina continua vivo (prazo estendido uma vez, abaixo)
+        // e pode vencer se o texto chegar; o próximo da fila já entrou pelo
+        // hedge e um saudável com texto assume antes.
+        const explicitoId = fila.find((m) => m.id.toLowerCase() === model.toLowerCase())?.id ?? null;
+        const classificarChunk = (texto: string): { conteudo: boolean; raciocinio: boolean } => {
+          let raciocinio = false;
           for (const linha of texto.split("\n")) {
             const t = linha.trim();
             if (!t.startsWith("data:")) continue;
@@ -2230,10 +2443,12 @@ Deno.serve(async (req) => {
             if (!payload || payload === "[DONE]") continue;
             try {
               const delta = JSON.parse(payload)?.choices?.[0]?.delta;
-              if (delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.tool_calls?.length) return true;
+              if (typeof delta?.content === "string" && delta.content.trim()) return { conteudo: true, raciocinio };
+              if (delta?.tool_calls?.length) return { conteudo: true, raciocinio };
+              if (delta?.reasoning_content || delta?.reasoning) raciocinio = true;
             } catch { /* fragmento parcial */ }
           }
-          return false;
+          return { conteudo: false, raciocinio };
         };
 
         const vencedor = await new Promise<Lancado | null>((resolver) => {
@@ -2276,16 +2491,26 @@ Deno.serve(async (req) => {
             registros.push(registro);
             const l: Lancado = {
               cand, ctrl: new AbortController(), t0: Date.now(),
-              reader: null, prefixo: [], encerrado: false, registro,
+              reader: null, prefixo: [], encerrado: false, raciocinou: false, tConteudo: 0,
+              prazoTimer: null, registro,
             };
             lancados.push(l);
             ativos++;
 
-            // deadline até o 1º token deste candidato (limitado pelo orçamento)
-            timers.push(setTimeout(() => {
-              try { l.ctrl.abort(); } catch { /* idem */ }
-              falhou(l, "timeout 1º token");
-            }, Math.max(Math.min(timeoutMs(), prazoTotal - Date.now()), 0)));
+            // deadline até o 1º token de CONTEÚDO deste candidato (limitado
+            // pelo orçamento). Se ele entregar raciocínio, o prazo é
+            // estendido uma vez: modelo de raciocínio legítimo não é morto
+            // por pensar antes de escrever — mas também não bloqueia os
+            // outros, que já entraram pelo hedge.
+            const armarPrazo = (ms: number) => {
+              if (l.prazoTimer) clearTimeout(l.prazoTimer);
+              l.prazoTimer = setTimeout(() => {
+                try { l.ctrl.abort(); } catch { /* idem */ }
+                falhou(l, l.raciocinou ? "timeout só-raciocínio" : "timeout 1º token");
+              }, Math.max(Math.min(ms, prazoTotal - Date.now()), 0));
+              timers.push(l.prazoTimer);
+            };
+            armarPrazo(timeoutMs());
 
             // hedge: próximo candidato entra em paralelo se este demorar
             if (proximo < fila.length) {
@@ -2303,15 +2528,25 @@ Deno.serve(async (req) => {
                 let buf = "";
                 for (;;) {
                   const { done, value } = await reader.read();
-                  if (done) throw new Error("stream vazio");
+                  if (done) throw new Error(l.raciocinou ? "só-raciocínio" : "stream vazio");
                   l.prefixo.push(value);
                   buf += dec.decode(value, { stream: true });
-                  if (temToken(buf)) {
+                  const classe = classificarChunk(buf);
+                  if (classe.raciocinio && !l.raciocinou) {
+                    l.raciocinou = true;
+                    armarPrazo(timeoutMs()); // pensando: ganha um prazo a mais p/ escrever
+                  }
+                  // modelo explicitamente pedido pelo usuário: raciocínio
+                  // dele também vence (a validação/fallback abaixo ainda
+                  // garante texto final); no auto, só conteúdo vence.
+                  if (classe.conteudo || (classe.raciocinio && cand.id === explicitoId)) {
                     if (decidido) return;
                     l.encerrado = true;
+                    l.tConteudo = Date.now();
                     usado = cand.id;
-                    // latência registrada = até o 1º TOKEN, não até os headers
-                    registrar(svc, cand.id, true, Date.now() - l.t0);
+                    // NÃO registra sucesso aqui: 1º token de conteúdo ainda
+                    // pode truncar ("pr"). Saúde só é registrada depois que
+                    // o texto final é validado (ou falha: vazio/truncado).
                     encerrar(l);
                     return;
                   }
@@ -2321,7 +2556,7 @@ Deno.serve(async (req) => {
               } catch (e) {
                 if (decidido) return;
                 const nome = l.ctrl.signal.aborted
-                  ? "timeout 1º token"
+                  ? (l.raciocinou ? "timeout só-raciocínio" : "timeout 1º token")
                   : ((e as Error)?.message ?? "falha");
                 falhou(l, nome);
               }
@@ -2339,71 +2574,109 @@ Deno.serve(async (req) => {
         const tentativasFeitas = registros.map((r) => r.id + r.estado);
         enviaModelo(usado || "auto", tentativasFeitas);
 
-        if (!vencedor || !vencedor.reader) {
-          enviaErro(`Nenhum modelo respondeu (${ultimoErro}).`);
-          controller.close();
-          return;
-        }
-
-        const reader = vencedor.reader;
-        const decoder = new TextDecoder();
+        // Sem vencedor (todos só raciocinaram / timeout / erro) NÃO é erro
+        // final: cai para a conferência com fallback em modelo saudável,
+        // abaixo. Antes o usuário recebia erro com HTTP 200.
         let full = "";
-        let buffer = "";
-        const emissor = criarEmissorLimpo(enviaTexto);
-        const prefixo = [...vencedor.prefixo];
-        // timeout de ócio: 15s sem chunk aborta o stream e entrega o parcial
-        const lerComOcio = async () => {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            return await Promise.race([
-              reader.read(),
-              new Promise<never>((_, rejeitar) => {
-                timer = setTimeout(() => rejeitar(new Error("ocio-stream")), ocioStreamMs());
-              }),
-            ]);
-          } finally { clearTimeout(timer); }
+        let finishReason: string | null = null;
+        let viuDone = false;
+        let cortado = false;
+        let houveRaciocinio = false;
+        // Texto curto fica SEGURADO até validar: se truncar ("pr"), ele é
+        // descartado sem nunca aparecer e o fallback escreve limpo. A
+        // partir de SEGURAR_TEXTO_CHARS o stream libera e segue ao vivo
+        // (texto desse tamanho já é resposta, mesmo se cortar no teto).
+        let segurado = "";
+        let textoLiberado = false;
+        const liberarTexto = () => {
+          if (textoLiberado) return;
+          textoLiberado = true;
+          if (segurado) enviaTexto(segurado);
+          segurado = "";
         };
-        while (true) {
-          let chunk: { done: boolean; value?: Uint8Array };
-          if (prefixo.length) {
-            chunk = { done: false, value: prefixo.shift() };
-          } else {
+        const emissor = criarEmissorLimpo((t) => {
+          if (textoLiberado) enviaTexto(t);
+          else segurado += t;
+        });
+
+        if (vencedor?.reader) {
+          const reader = vencedor.reader;
+          const decoder = new TextDecoder();
+          let buffer = "";
+          const prefixo = [...vencedor.prefixo];
+          // timeout de ócio: 15s sem chunk aborta o stream (parcial avaliado abaixo)
+          const lerComOcio = async () => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-              chunk = await lerComOcio();
-            } catch {
-              try { vencedor.ctrl.abort(); } catch { /* já abortado */ }
-              break; // ócio: fica com o que já chegou (full parcial ou vazio p/ retry)
+              return await Promise.race([
+                reader.read(),
+                new Promise<never>((_, rejeitar) => {
+                  timer = setTimeout(() => rejeitar(new Error("ocio-stream")), ocioStreamMs());
+                }),
+              ]);
+            } finally { clearTimeout(timer); }
+          };
+          while (true) {
+            let chunk: { done: boolean; value?: Uint8Array };
+            if (prefixo.length) {
+              chunk = { done: false, value: prefixo.shift() };
+            } else {
+              try {
+                chunk = await lerComOcio();
+              } catch {
+                try { vencedor.ctrl.abort(); } catch { /* já abortado */ }
+                cortado = true; // ócio: avalia o parcial (pode ir p/ fallback)
+                break;
+              }
+            }
+            const { done, value } = chunk;
+            if (done || !value) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() ?? "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              const payload = trimmed.slice(5).trim();
+              if (payload === "[DONE]") { viuDone = true; continue; }
+              try {
+                const parsed = JSON.parse(payload);
+                const escolha = parsed?.choices?.[0];
+                if (escolha?.finish_reason) finishReason = String(escolha.finish_reason);
+                const delta = escolha?.delta?.content;
+                const pensamento = escolha?.delta?.reasoning_content ?? escolha?.delta?.reasoning;
+                if (pensamento) { houveRaciocinio = true; enviaRaciocinio(String(pensamento)); }
+                if (delta) {
+                  full += delta;
+                  emissor.push(delta);
+                  if (emissor.texto.length >= SEGURAR_TEXTO_CHARS) liberarTexto();
+                }
+              } catch { /* ignora fragmentos parciais */ }
             }
           }
-          const { done, value } = chunk;
-          if (done || !value) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("data:")) continue;
-            const payload = trimmed.slice(5).trim();
-            if (payload === "[DONE]") continue;
-            try {
-              const parsed = JSON.parse(payload);
-              const delta = parsed?.choices?.[0]?.delta?.content;
-              const pensamento = parsed?.choices?.[0]?.delta?.reasoning_content ?? parsed?.choices?.[0]?.delta?.reasoning;
-              if (pensamento) enviaRaciocinio(String(pensamento));
-              if (delta) {
-                full += delta;
-                emissor.push(delta);
-              }
-            } catch { /* ignora fragmentos parciais */ }
-          }
+          if (!finishReason && !viuDone) cortado = true;
         }
 
-        // modelo de raciocínio às vezes devolve só o "pensamento" e nenhum texto:
-        // nesse caso pede de novo, sem raciocínio, para o usuário não ficar no vazio.
         // texto limpo (sem markup de ferramenta) é o que conta como resposta
         full = full ? emissor.texto : "";
+        const avaliacao = avaliarTextoFinal({
+          texto: full,
+          finishReason,
+          raciocinio: houveRaciocinio || Boolean(vencedor?.raciocinou),
+          cortado,
+        });
+        let textoValido = avaliacao.ok;
+        if (textoValido) {
+          liberarTexto(); // resposta curta boa ("Sim.") sai agora
+          if (vencedor) registrar(svc, vencedor.cand.id, true, (vencedor.tConteudo || Date.now()) - vencedor.t0);
+        }
+        // inválido: segurado é descartado (nunca foi emitido) e a
+        // conferência abaixo busca texto em outro modelo. A falha do
+        // vencedor é registrada lá, depois de saber se ele pediu
+        // ferramenta em XML (nesse caso ele não "falhou": pediu ação).
 
         // o modelo pediu uma ferramenta em XML: executa de verdade e devolve o resultado a ele
+        let ferramentasDoModelo = 0;
         if (!entregaDireta && !full) {
           const pedidos = lerChamadasDoModelo(emissor.bruto);
           for (const p of pedidos.slice(0, 2)) {
@@ -2417,6 +2690,7 @@ Deno.serve(async (req) => {
               detalhe: JSON.stringify(p.args).slice(0, 120),
             });
             try {
+              ferramentasDoModelo++;
               const r = await callTool({ name: nome, payload: p.args }, userId ?? contaId, jwtDoUsuario);
               const saida = processToolResult(nome, p.args, r);
               for (const f of saida.fontes) fontesColetadas.push(f);
@@ -2443,69 +2717,111 @@ Deno.serve(async (req) => {
           }
         }
 
-        if (!full && !entregaDireta) {
+        // ---- conferência com fallback de texto ----
+        // Entra quando o stream não entregou texto final válido (vazio,
+        // só-raciocínio, truncado, sem vencedor) ou quando o modelo pediu
+        // ferramenta em XML e agora precisa sintetizar. Correções vs. antes:
+        // quem falhou NÃO é o primeiro do retry; candidatos vêm do catálogo
+        // inteiro ordenados por saúde (saudável fora da fila do hedge é
+        // achado); cada candidato tem timeout e catch próprios (timeout de
+        // um não mata a fila nem o parcial já obtido); saúde é registrada
+        // por tentativa, então model_health passa a refletir a verdade.
+        if (!textoValido && !entregaDireta) {
+          const motivo = ferramentasDoModelo
+            ? "sintetizando o resultado da ferramenta"
+            : avaliacao.motivo === "so-raciocinio"
+              ? "o modelo devolveu apenas raciocínio"
+              : avaliacao.motivo === "truncado"
+                ? "a resposta veio truncada"
+                : vencedor
+                  ? "o modelo respondeu vazio"
+                  : `nenhum modelo entregou texto (${ultimoErro || "sem vencedor"})`;
           enviaEtapa({
             ferramenta: "conferindo",
             titulo: "Pedindo a resposta em texto",
             estado: "executando",
-            detalhe: "o modelo devolveu apenas raciocínio",
+            detalhe: motivo,
           });
-          try {
-            const primeiro = fila.find((f) => f.id === usado) ?? fila[0];
-            const candidatosRetry = [primeiro, ...fila.filter((f) => f.id !== primeiro.id)].slice(0, 3);
-            const prazoRetry = Date.now() + 8000; // orçamento compartilhado do retry
-            for (const candR of candidatosRetry) {
-              if (Date.now() >= prazoRetry) break;
+          if (vencedor && !ferramentasDoModelo) {
+            registrar(svc, vencedor.cand.id, false, Date.now() - vencedor.t0, avaliacao.motivo);
+          }
+          // quem já falhou nesta resposta não volta; se o vencedor só pediu
+          // ferramenta, ele pode sintetizar (entra ordenado por saúde)
+          const jaFalharam = registros.filter((r) => r.estado === "!").map((r) => r.id);
+          const excluir = ferramentasDoModelo ? jaFalharam : [...jaFalharam, ...(usado ? [usado] : [])];
+          const candidatos = await candidatosFallbackTexto(svc, excluir).catch(() => []);
+          const resultado = await executarFallbackTexto(
+            candidatos,
+            async (candR, limiteMs) => {
               const prov = providerOf(candR.provider);
-              if (!prov) continue;
-              const r2 = await fetch(`${prov.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+              if (!prov) throw new Error(`provedor ${candR.provider} sem chave`);
+              const r2 = await fetch(`${prov.baseUrl}/chat/completions`, {
                 method: "POST",
                 headers: { "Authorization": `Bearer ${Deno.env.get(prov.keyEnv)!}`, "Content-Type": "application/json" },
                 body: JSON.stringify({
                   model: candR.id,
                   messages: [
                     ...llmMessages,
-                    { role: "user", content: "Responda agora em português, apenas com a resposta final em texto. Não use raciocínio." },
+                    { role: "user", content: "Responda agora em português, apenas com a resposta final em texto, completa e direta. Não use raciocínio." },
                   ],
                   max_tokens: limiteSaida,
                   temperature: 0.5,
                   stream: false,
                 }),
-                signal: AbortSignal.timeout(Math.max(Math.min(timeoutMs(), prazoRetry - Date.now()), 1)),
+                signal: AbortSignal.timeout(Math.max(limiteMs, 1)),
               });
+              if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
               const d2 = await r2.json().catch(() => null);
-              const texto2 = String(d2?.choices?.[0]?.message?.content ?? "").trim();
-              if (texto2) {
-                full = texto2;
-                enviaTexto(texto2);
-                enviaEtapa({
-                  ferramenta: "conferindo",
-                  titulo: "Pedindo a resposta em texto",
-                  estado: "concluida",
-                  detalhe: `${texto2.length} caracteres com ${candR.id}`,
-                });
-                break;
-              }
+              const msg = d2?.choices?.[0]?.message;
+              const bruto = msg?.content;
+              const texto2 = typeof bruto === "string"
+                ? bruto
+                : Array.isArray(bruto)
+                  ? bruto.map((parte: any) => String(parte?.text ?? "")).join("")
+                  : "";
+              return {
+                texto: texto2,
+                finishReason: d2?.choices?.[0]?.finish_reason ?? null,
+                raciocinio: Boolean(msg?.reasoning_content ?? msg?.reasoning),
+              };
+            },
+            { parcialInicial: avaliacao.motivo === "truncado" ? avaliacao.texto : null },
+          );
+          for (const t of resultado.tentativas) {
+            registrar(svc, t.id, t.ok, t.ms, t.ok ? undefined : (t.detalhe ?? t.motivo));
+            tentativasFeitas.push(t.id + (t.ok ? "" : "!"));
+          }
+          if (ferramentasDoModelo && vencedor &&
+              !resultado.tentativas.some((t) => t.id === vencedor.cand.id)) {
+            registrar(svc, vencedor.cand.id, false, Date.now() - vencedor.t0, "sem-texto-apos-ferramenta");
+          }
+          if (resultado.texto) {
+            full = resultado.texto;
+            textoValido = resultado.motivoFinal === "ok";
+            if (resultado.modelo && resultado.modelo !== usado) {
+              usado = resultado.modelo;
+              enviaModelo(usado, tentativasFeitas); // model.fallback real
             }
-            if (!full) {
-              enviaEtapa({
-                ferramenta: "conferindo",
-                titulo: "Pedindo a resposta em texto",
-                estado: "falhou",
-                detalhe: "os modelos responderam vazio",
-              });
-            }
-          } catch (e) {
+            enviaTexto(full);
+            enviaEtapa({
+              ferramenta: "conferindo",
+              titulo: "Pedindo a resposta em texto",
+              estado: textoValido ? "concluida" : "falhou",
+              detalhe: textoValido
+                ? `${full.length} caracteres com ${usado}`
+                : "mantive o melhor parcial obtido",
+            });
+          } else {
+            // último recurso honesto: nunca terminar sem texto final
+            full = "Não consegui montar a resposta em texto agora (os modelos não devolveram texto final). Tenta de novo em instantes?";
+            if (!usado) usado = "auto";
+            enviaTexto(full);
             enviaEtapa({
               ferramenta: "conferindo",
               titulo: "Pedindo a resposta em texto",
               estado: "falhou",
-              detalhe: (e as Error)?.name === "TimeoutError" ? "tempo esgotado" : String((e as Error)?.message ?? "falha"),
+              detalhe: "os modelos responderam vazio",
             });
-          }
-          if (!full) {
-            full = "Não consegui montar a resposta em texto agora (o modelo devolveu só raciocínio). Tenta reformular em uma frase?";
-            enviaTexto(full);
           }
         }
 
@@ -2564,7 +2880,7 @@ Deno.serve(async (req) => {
             modo: plano.modo,
             intencao: plano.classificacao.intencao,
             agente: plano.classificacao.agente,
-            fallback: !rota.auto && usado !== model,
+            fallback: tentativasFeitas.length > 1 || (!rota.auto && usado !== model),
             tentativas: tentativasFeitas,
           });
         } else {
@@ -2584,6 +2900,10 @@ Deno.serve(async (req) => {
         enviaErro(`Sem conexão com o provedor de IA (${nome}: ${msg}).`);
         controller.close();
       }
+    },
+    cancel() {
+      // cliente desconectou/cancelou: persiste agent.cancelled (sem enqueue)
+      aoCancelarStream?.();
     },
   });
 
