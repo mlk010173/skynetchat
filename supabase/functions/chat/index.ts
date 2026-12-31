@@ -2175,6 +2175,7 @@ Deno.serve(async (req) => {
                 headers: {
                   "content-type": "application/json",
                   authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}`,
+                  ...(contaId ? { "x-conta-id": contaId } : {}),
                 },
                 body: JSON.stringify({ prompt: tool.payload?.prompt }),
                 signal: AbortSignal.timeout(120_000),

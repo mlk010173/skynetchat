@@ -393,7 +393,12 @@ export async function gerarImagem(prompt, aspect) {
   try {
     const r = await fetch(`${SUPA_FN}/imagem`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      // A edge exige identidade: chamada interna com a service role do
+      // ambiente (nunca exposta ao navegador; este processo é o Render).
+      headers: {
+        "content-type": "application/json",
+        ...(SUPA_KEY ? { authorization: `Bearer ${SUPA_KEY}` } : {}),
+      },
       body: JSON.stringify({ prompt: p, aspect_ratio: aspect || "1:1" }),
       signal: AbortSignal.timeout(90000),
     });

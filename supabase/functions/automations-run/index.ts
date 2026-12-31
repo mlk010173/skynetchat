@@ -95,6 +95,13 @@ Deno.serve(async (req: Request) => {
 
   const urlObj = new URL(req.url);
   const automation_id = body.automation_id || body.automationId || urlObj.searchParams.get("automation_id") || urlObj.searchParams.get("automationId");
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (automation_id && !UUID_RE.test(String(automation_id))) {
+    return new Response(JSON.stringify({ ok: false, error: "automation_id inválido" }), {
+      status: 400,
+      headers: { ...CORS, "Content-Type": "application/json" },
+    });
+  }
   if (!automation_id) {
     return new Response(JSON.stringify({ ok: false, error: "automation_id é obrigatório" }), {
       status: 400,
@@ -107,7 +114,8 @@ Deno.serve(async (req: Request) => {
     : `Bearer ${token}`;
   const dbApiKey = SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
 
-  const autoRes = await fetch(`${SUPABASE_URL}/rest/v1/automations?id=eq.${automation_id}&user_id=eq.${user.id}`, {
+  const busca = new URLSearchParams({ id: `eq.${automation_id}`, user_id: `eq.${user.id}` });
+  const autoRes = await fetch(`${SUPABASE_URL}/rest/v1/automations?${busca}`, {
     headers: {
       "apikey": dbApiKey,
       "Authorization": dbAuthHeader,

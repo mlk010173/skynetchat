@@ -13,7 +13,7 @@
 // chama a NVIDIA (vídeo é caro; não há fallback grátis como na imagem).
 //
 // Orçamento: 110s no total (geração de vídeo é lenta). Corpo validado ANTES
-// da quota: POST vazio/sem prompt = 400 imediato. Quota: 2/hora por IP,
+// da quota: POST vazio/sem prompt = 400 imediato. Quota: 2/hora por conta autenticada,
 // reusando a RPC consume_image_quota com chave prefixada "video:" (contador
 // separado do de imagem, sem migration nova).
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -24,6 +24,8 @@ import {
   prepararPrompt,
   URL_VIDEO_NVIDIA,
 } from "../_shared/midia-geracao.ts";
+import { resolverIdentidade } from "../_shared/identidade.ts";
+import { liberar } from "../_shared/limite.ts";
 
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
 const SUPA_URL = Deno.env.get("SUPABASE_URL") ?? "";
@@ -38,7 +40,7 @@ const TIMEOUT_QUOTA_MS = 5_000;
 
 const cors = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session",
+  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session, x-conta-id",
   "access-control-allow-methods": "POST, OPTIONS",
 };
 const json = (c: number, b: unknown) =>
@@ -46,20 +48,19 @@ const json = (c: number, b: unknown) =>
 
 type Quota = { estado: "ok" } | { estado: "excedida" } | { estado: "indisponivel" };
 
-async function quotaDeVideo(req: Request): Promise<Quota> {
-  if (!admin) return { estado: "indisponivel" };
-  const rawIp = req.headers.get("cf-connecting-ip") ?? req.headers.get("x-real-ip") ??
-    req.headers.get("x-forwarded-for") ?? "desconhecido";
-  const ip = rawIp.split(",")[0].trim().slice(0, 120) || "desconhecido";
-  try {
-    const { data, error } = await admin
-      .rpc("consume_image_quota", { p_ip: `video:${ip}`, p_limit: LIMITE_VIDEOS_HORA })
-      .abortSignal(AbortSignal.timeout(TIMEOUT_QUOTA_MS));
-    if (error) return { estado: "indisponivel" };
-    return data === true ? { estado: "ok" } : { estado: "excedida" };
-  } catch {
-    return { estado: "indisponivel" };
+// Quota por CONTA autenticada (não por IP forjável/compartilhado).
+async function quotaDeVideo(contaId: string): Promise<Quota> {
+  if (admin) {
+    try {
+      const { data, error } = await admin
+        .rpc("consume_image_quota", { p_ip: `video:conta:${contaId}`, p_limit: LIMITE_VIDEOS_HORA })
+        .abortSignal(AbortSignal.timeout(TIMEOUT_QUOTA_MS));
+      if (!error) return data === true ? { estado: "ok" } : { estado: "excedida" };
+    } catch { /* cai para o limitador genérico abaixo */ }
   }
+  return (await liberar(`video:${contaId}`, LIMITE_VIDEOS_HORA, "hour"))
+    ? { estado: "ok" }
+    : { estado: "indisponivel" };
 }
 
 Deno.serve(async (req) => {
@@ -99,11 +100,17 @@ Deno.serve(async (req) => {
     });
   }
 
-  // 3) Quota por IP. Excedida = 429; RPC indisponível = 503 (sem fallback
-  // grátis, não chamamos a NVIDIA sem quota confirmada).
-  const quota = await quotaDeVideo(req);
+  // 3) Identidade obrigatória: sessão, JWT ou chamada interna.
+  const identidade = await resolverIdentidade(req).catch(() => null);
+  if (!identidade) {
+    return json(401, { ok: false, error: "Entre na sua conta para gerar vídeos." });
+  }
+
+  // 4) Quota por conta. Excedida = 429; indisponível = 503 (não chamamos a
+  // NVIDIA sem quota confirmada).
+  const quota = await quotaDeVideo(identidade.id);
   if (quota.estado === "excedida") {
-    return json(429, { ok: false, error: `limite de ${LIMITE_VIDEOS_HORA} vídeos por hora atingido para este IP` });
+    return json(429, { ok: false, error: `limite de ${LIMITE_VIDEOS_HORA} vídeos por hora atingido para esta conta` });
   }
   if (quota.estado === "indisponivel") {
     return json(503, {
@@ -114,7 +121,7 @@ Deno.serve(async (req) => {
     });
   }
 
-  // 4) NVIDIA Cosmos3 Nano dentro do orçamento.
+  // 5) NVIDIA Cosmos3 Nano dentro do orçamento.
   const payload = corpoVideoCosmos(promptFinal, {
     aspecto,
     resolucao: String(body.resolucao ?? body.resolution ?? "480"),

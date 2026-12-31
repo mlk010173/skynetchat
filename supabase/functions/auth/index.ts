@@ -363,19 +363,27 @@ Deno.serve(async (req) => {
       if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email)) {
         return json({ ok: false, error: "Digite um e-mail válido." }, 400);
       }
-      const { data: conta } = await svc.from("accounts")
-        .select("*").ilike("recovery_email", email).limit(1).maybeSingle();
+      // Igualdade sobre o e-mail normalizado (nunca ilike: "_" e "%" do
+      // endereço digitado são curingas e casariam a conta de outra pessoa).
+      // lower() via RPC não existe aqui; o cadastro grava recovery_email já
+      // em minúsculas, e a migration de índice único parcial usa lower().
+      const { data: contas } = await svc.from("accounts")
+        .select("*").eq("recovery_email", email)
+        .eq("recovery_email_verified", true).limit(2);
+      // Duplicado verificado (legado): não envia para ninguém até resolver.
+      const conta = contas?.length === 1 ? contas[0] : null;
 
       // resposta neutra: não conta se o e-mail existe
       if (!conta || conta.recovery_email_verified !== true) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
 
       const codigo = await decifrar(String(conta.code_enc));
       const formatado = `${codigo.slice(0, 4)}-${codigo.slice(4, 8)}-${codigo.slice(8, 12)}`;
+      const destino = String(conta.recovery_email ?? "").trim().toLowerCase();
       const envio = await enviarEmail(svc, {
         accountId: conta.id,
-        to: email,
+        to: destino,
         subject: "Seu código de acesso ao SKYNETchat",
-        body: corpoRecuperacao(formatado, email),
+        body: corpoRecuperacao(formatado, destino),
         kind: "recovery",
       });
       return json({
