@@ -16,6 +16,17 @@ function dormirPadrao(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/**
+ * Espera de reconexão: backoff exponencial com teto + jitter.
+ * tentativa 0 = primeira repetição. Pura (aleatorio injetável p/ teste);
+ * usada pelo retry HTTP e pela reconexão do stream do chat (lib.js).
+ */
+export function esperaBackoff(tentativa, { baseMs = 600, tetoMs = 8000, jitterMs = 250, aleatorio = Math.random } = {}) {
+  const expoente = Math.max(0, Math.floor(tentativa) || 0);
+  const base = Math.min(baseMs * 2 ** expoente, tetoMs);
+  return base + aleatorio() * jitterMs;
+}
+
 /** Liga um sinal externo a um AbortController próprio (fallback sem AbortSignal.any). */
 function ligarSinal(ctl, sinalExterno) {
   if (!sinalExterno) return () => {};
@@ -70,7 +81,7 @@ export async function fetchComTimeout(url, init = {}, opcoes = {}) {
         const retryAfter = Number(res.headers?.get?.("retry-after"));
         const espera = Number.isFinite(retryAfter) && retryAfter > 0
           ? Math.min(retryAfter * 1000, 5000)
-          : backoffMs * 2 ** tentativa + aleatorio() * 250;
+          : esperaBackoff(tentativa, { baseMs: backoffMs, aleatorio });
         await dormir(espera);
         continue;
       }
@@ -79,7 +90,7 @@ export async function fetchComTimeout(url, init = {}, opcoes = {}) {
       if (sinalExterno?.aborted) throw erro; // cancelamento de quem chamou: não repete
       ultimoErro = estourou ? erroTimeout(timeoutMs) : erro;
       if (tentativa >= retries) throw ultimoErro;
-      await dormir(backoffMs * 2 ** tentativa + aleatorio() * 250);
+      await dormir(esperaBackoff(tentativa, { baseMs: backoffMs, aleatorio }));
     } finally {
       if (timer) clearTimeout(timer);
       desligar();

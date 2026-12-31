@@ -185,3 +185,72 @@ describe("patch 2026-12-31: acessibilidade", () => {
     expect(erro).toContain('aria-live="assertive"');
   });
 });
+
+describe("auditoria frontend: toast sem título e progresso acessível", () => {
+  it("toast só com mensagem (caminho do say) ganha título e nome de fechar", () => {
+    const toasts = adicionarToast([], { tipo: "info", mensagem: "Conexão oscilou.", agora: 0 });
+    const html = renderToStaticMarkup(<Toasts toasts={toasts} aoFechar={() => {}} />);
+    expect(html).toContain("Conexão oscilou.");
+    expect(html).toContain('aria-label="Fechar aviso: Conexão oscilou."');
+    expect(html.match(/Conexão oscilou\./g)).toHaveLength(2); // título + aria-label, sem duplicar no corpo
+  });
+
+  it("progressbar expõe aria-valuetext com percentual e rótulo", () => {
+    const html = renderToStaticMarkup(
+      <ProgressIndicator progresso={{ percentual: 50, feitas: 2, total: 4, executando: true, falhou: false, rotulo: "etapa 3 de 4" }} />
+    );
+    expect(html).toContain('aria-valuetext="50% · etapa 3 de 4"');
+  });
+
+  it("feed aberto expõe dateTime ISO no horário do item", () => {
+    const estado = estadoCom([ev("tool.started", { metadata: { tool: "web" } })]);
+    const html = renderToStaticMarkup(<ActivityFeed estado={estado} abertoInicial />);
+    expect(html).toMatch(/dateTime="\d{4}-\d{2}-\d{2}T/);
+  });
+});
+
+describe("patch 2026-12-31 (2): progresso e toast", () => {
+  it("planning completed não mostra concluído nem 100% no meio da execução", () => {
+    const estado = estadoCom([
+      ev("agent.started", { title: "Agente iniciou" }),
+      ev("agent.planning", { status: "completed", title: "Plano do agente" }),
+    ]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} />);
+    expect(html).toContain("aa-thinking");
+    expect(html).not.toContain("100%");
+    expect(html).not.toContain("aa-concluido");
+  });
+
+  it("tarefa concluída com etapa que falhou e recuperou: barra verde, não vermelha", () => {
+    const estado = estadoCom([
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "a" } }),
+      ev("tool.failed", { metadata: { tool: "a" } }),
+      ev("tool.started", { metadata: { tool: "b" } }),
+      ev("tool.completed", { metadata: { tool: "b" } }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} />);
+    expect(html).toContain("aa-concluido");
+    expect(html).not.toContain("aa-progresso aa-erro");
+  });
+
+  it("cancelado pinta o progresso de cinza (aa-cancelado)", () => {
+    const estado = estadoCom([
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "a" } }),
+      ev("agent.cancelled", { title: "Execução cancelada" }),
+    ]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} />);
+    expect(html).toContain("aa-cancelado");
+    expect(html).toContain("cancelado");
+  });
+
+  it("toast só com mensagem (say do Home) tem título e fechar rotulado", () => {
+    const toasts = adicionarToast([], { tipo: "info", mensagem: "Resposta copiada.", agora: 0 });
+    const html = renderToStaticMarkup(<Toasts toasts={toasts} aoFechar={() => {}} />);
+    expect(html).toContain("Resposta copiada.");
+    expect(html).toContain('aria-label="Fechar aviso: Resposta copiada."');
+    expect(html).not.toContain("aa-toast-mensagem");
+  });
+});

@@ -2,7 +2,7 @@
 // Componentes burros de propósito: recebem o estado já resolvido por
 // src/agent-activity/atividade.js e desenham. Nenhum inventa etapa,
 // porcentagem ou conclusão — sem evento, nada aparece.
-import { useId, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import {
   IconBrain, IconChat, IconCheck, IconChevron, IconClock, IconClose,
   IconCode, IconDatabase, IconFolder, IconGlobe, IconPlug, IconSearch,
@@ -106,7 +106,8 @@ export function DynamicStatusText({ estado = null, status = null, compacto = fal
         ? <ThinkingIndicator ativo esperando={esperando} decorativo />
         : <StatusBadge status={atual.status} />}
       <span className="aa-status-texto">
-        <span className="aa-status-titulo" key={atual.eventoId ?? atual.titulo}>
+        {/* key pelo texto, não pelo evento: delta novo com o mesmo título não reinicia a animação (sem piscar) */}
+        <span className="aa-status-titulo" key={`${atual.status}:${atual.titulo}`}>
           {atual.titulo}
           {atual.ativo ? "…" : ""}
           {!compacto && atual.agentId
@@ -131,11 +132,15 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
   const prog = progresso ?? (estado ? progressoAtividade(estado) : null);
   if (!prog) return null;
   const determinado = prog.percentual != null;
-  const classe = prog.falhou && !prog.executando
-    ? " aa-erro"
-    : prog.percentual === 100
-      ? " aa-concluido"
-      : determinado ? "" : " aa-indeterminado";
+  // Desfecho da execução manda na cor: etapa que falhou e foi recuperada
+  // não pinta de vermelho uma tarefa concluída; cancelado é cinza.
+  const classe = prog.percentual === 100 || prog.concluido
+    ? " aa-concluido"
+    : prog.cancelado
+      ? " aa-cancelado"
+      : prog.falhou && !prog.executando
+        ? " aa-erro"
+        : determinado ? "" : " aa-indeterminado";
   return (
     <div className={`aa-progresso${classe}`}>
       <div
@@ -144,7 +149,9 @@ export function ProgressIndicator({ progresso = null, estado = null }) {
         aria-label="Progresso da tarefa"
         aria-valuemin={0}
         aria-valuemax={100}
-        {...(determinado ? { "aria-valuenow": prog.percentual } : {})}
+        {...(determinado
+          ? { "aria-valuenow": prog.percentual, "aria-valuetext": `${prog.percentual}% · ${prog.rotulo}` }
+          : { "aria-valuetext": prog.rotulo })}
       >
         <div
           className="aa-progresso-barra"
@@ -206,7 +213,7 @@ export function ActivityFeed({ estado = null, itens = null, abertoInicial = fals
                     <span className="aa-item-titulo">{item.titulo}</span>
                     <StatusBadge status={item.status} />
                     {duracao ? <span className="aa-item-duracao">{duracao}</span> : null}
-                    {hora ? <time className="aa-item-hora">{hora}</time> : null}
+                    {hora ? <time className="aa-item-hora" dateTime={new Date(item.inicio).toISOString()}>{hora}</time> : null}
                   </span>
                   {item.descricao && item.descricao !== item.erro
                     ? <span className="aa-item-descricao">{item.descricao}</span>
@@ -242,7 +249,12 @@ export function Toasts({ toasts = [], aoFechar = null }) {
   if (!toasts.length) return null;
   return (
     <div className="aa-toasts">
-      {toasts.map((toast) => (
+      {toasts.map((toast) => {
+        // quem chama via say() manda só mensagem: título vazio deixava o
+        // botão "Fechar aviso: " sem nome acessível útil. (O redutor já
+        // promove a mensagem a título; isto cobre toast montado à mão.)
+        const titulo = toast.titulo || toast.mensagem || "Aviso";
+        return (
         <div
           key={toast.id}
           className={`aa-toast aa-${toast.tipo}`}
@@ -251,8 +263,8 @@ export function Toasts({ toasts = [], aoFechar = null }) {
         >
           {toast.tipo === "loading" ? <span className="aa-spinner" aria-hidden="true" /> : null}
           <span className="aa-toast-corpo">
-            <span className="aa-toast-titulo">{toast.titulo}</span>
-            {toast.mensagem
+            <span className="aa-toast-titulo">{titulo}</span>
+            {toast.mensagem && toast.mensagem !== titulo
               ? <span className="aa-toast-mensagem">{toast.mensagem}</span>
               : null}
           </span>
@@ -260,14 +272,15 @@ export function Toasts({ toasts = [], aoFechar = null }) {
             <button
               type="button"
               className="aa-toast-fechar"
-              aria-label={`Fechar aviso: ${toast.titulo}`}
+              aria-label={`Fechar aviso: ${titulo}`}
               onClick={() => aoFechar(toast.id)}
             >
               <IconClose width={14} height={14} />
             </button>
           ) : null}
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -276,16 +289,29 @@ export function Toasts({ toasts = [], aoFechar = null }) {
  * Composição completa: status dinâmico + progresso + feed.
  * Sem eventos não renderiza nada (nada falso na tela).
  */
-export function AgentActivityManager({ estado = null, compacto = false, abertoInicial = false }) {
-  if (!estado || !estado.eventos?.length) return null;
-  const atual = statusAtual(estado);
+// memo: durante o streaming a mensagem muda a cada delta, mas o estado
+// de atividade só muda em evento de atividade — sem isto o feed inteiro
+// era recalculado por delta em todas as mensagens da conversa.
+export const AgentActivityManager = memo(function AgentActivityManager({ estado = null, compacto = false, abertoInicial = false }) {
+  // Derivações memoizadas por estado: com replay paginado (milhares de
+  // eventos) recalcular feed/status/progresso a cada render da mensagem
+  // pesaria; itens já derivados vão prontos para o feed.
+  const derivado = useMemo(() => {
+    if (!estado?.eventos?.length) return null;
+    return {
+      atual: statusAtual(estado),
+      progresso: progressoAtividade(estado),
+      itens: itensFeed(estado),
+    };
+  }, [estado]);
+  if (!derivado) return null;
   return (
     <div className={`aa-manager${compacto ? " aa-compacto" : ""}`}>
-      <DynamicStatusText status={atual} compacto={compacto} />
-      <ProgressIndicator progresso={progressoAtividade(estado)} />
-      <ActivityFeed estado={estado} abertoInicial={abertoInicial} />
+      <DynamicStatusText status={derivado.atual} compacto={compacto} />
+      <ProgressIndicator progresso={derivado.progresso} />
+      <ActivityFeed itens={derivado.itens} abertoInicial={abertoInicial} />
     </div>
   );
-}
+});
 
 export default AgentActivityManager;

@@ -41,7 +41,7 @@ render.yaml              blueprint do agente no Render (start: node server/agent
 android/                 app Android (Gradle) — fora do fluxo web
 mirror/                  captura de referência do site original (não é o app)
 skynet-expansion-pack/   pacote histórico já aplicado em grande parte (referência)
-integrations/registry.json  catálogo declarativo de conectores (catalog_only)
+integrations/registry.json  catálogo de conectores auditado (status por entrada; ver docs/conectores-publicos.md)
 ```
 
 **Regra do espelho:** mexeu em `frontend/`, regenere `site/` no mesmo commit,
@@ -70,6 +70,7 @@ Edge Functions em `supabase/functions/` (30 pastas em 2026-12-30). Principais:
 | `/functions/v1/lembretes` `/functions/v1/automations-tick` `/functions/v1/automations-run` | GET/POST | lembretes e automações |
 | `/functions/v1/crm` `/functions/v1/computer` `/functions/v1/sandbox` `/functions/v1/devtool` | GET/POST | CRM, computador, sandbox de código, devtool |
 | `/functions/v1/integracoes` `/functions/v1/skills` `/functions/v1/mcp` `/functions/v1/api` | GET/POST | integrações, habilidades, MCP, API pública |
+| `/functions/v1/conectores` | GET/POST | conectores públicos sem chave (32 adaptadores reais; GET lista, POST `{id,params}` executa; verify_jwt=true; criada 2026-12-31, deploy pendente de merge) |
 | `/functions/v1/email` `/functions/v1/print` `/functions/v1/status` `/functions/v1/diag` `/functions/v1/keepalive` `/functions/v1/mock-llm` | — | e-mail, captura de tela, saúde, diagnóstico, keepalive, mock de LLM p/ teste |
 | `/rest/v1/<tabela>` | CRUD | PostgREST com RLS (sessão do usuário; `anon` só onde a política libera; `service_role` ignora RLS e NUNCA vai ao navegador) |
 
@@ -127,7 +128,7 @@ Regras do contrato:
 1. **O frontend NUNCA fala com o Render direto para chat.** Chat é sempre `functions/v1/chat`; ferramenta do agente vai pela ponte `functions/v1/agent` (o token fica no backend).
 2. **O Render nunca guarda estado próprio**: memória e dados vivem no Supabase.
 3. **CORS**: funções e agente liberam `*`; endpoints com token exigem header explícito.
-4. **Segredo só em variável de ambiente**, nunca no código nem no repo. O catálogo de conectores (`integrations/registry.json`, `frontend/src/data/connectors.json`) é `catalog_only`: vitrine declarativa, não integração ativa.
+4. **Segredo só em variável de ambiente**, nunca no código nem no repo. O catálogo de conectores (`integrations/registry.json`, `frontend/src/data/connectors.json`) tem status honesto por entrada desde 2026-12-31: `ativo` (32, adaptador real sem chave com teste ao vivo), `requer_chave` (441), `requer_instancia` (84), `invalido` (7), `catalog_only` (2), `capacidade_interna` (2, MCP/cron) — detalhe e evidências em `docs/conectores-publicos.md`. Nunca marcar ativo sem adaptador + teste real.
 
 ## 5. Variáveis de ambiente (nomes — valores nunca no repo)
 - Frontend (build Vite, públicas): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_AGENT_URL` (opcional), `VITE_BASE`. Valores de produção em `frontend/.env.production`; modelo em `.env.example`.

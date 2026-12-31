@@ -13,7 +13,7 @@ import {
 import { api } from "../lib.js";
 import { useAuth } from "../auth.jsx";
 
-// catálogo de 568 itens (260 KB de JSON): só carrega quando o usuário abre
+// catálogo de 568 itens auditados (JSON): só carrega quando o usuário abre
 const ConnectorExplorer = lazy(() => import("../components/ConnectorExplorer.jsx"));
 import { Marca, marcaDe } from "../marcas.jsx";
 
@@ -266,12 +266,12 @@ export default function Integracoes() {
       )}
 
       <p className="hint" style={{ marginTop: "12px", textAlign: "center" }}>
-        Acima: integrações reais, testadas ao vivo. Abaixo: catálogo de serviços ainda NÃO conectados (vitrine).
+        Acima: integrações reais, testadas ao vivo. Abaixo: catálogo auditado — ativos sem chave com teste real, e o resto marcado honestamente (requer chave/instância, inválido ou só catálogo).
       </p>
       <div style={{ textAlign: "center", margin: "12px 0" }}>
         <button type="button" aria-expanded={catalogoAberto} onClick={() => setCatalogoAberto((v) => !v)}
           style={{ background: "#161616", border: "1px solid #333", color: "#fff", borderRadius: "6px", padding: "8px 14px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>
-          {catalogoAberto ? "Fechar catálogo (568, só vitrine)" : "Ver catálogo de conectores (568, só vitrine)"}
+          {catalogoAberto ? "Fechar catálogo de conectores (568 auditados)" : "Ver catálogo de conectores (568 auditados)"}
         </button>
       </div>
       {catalogoAberto ? (

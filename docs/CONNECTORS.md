@@ -1,6 +1,6 @@
 # Catálogo e estratégia de conectores
 
-`frontend/src/data/connectors.json` contém 568 entradas em categorias; `integrations/registry.json` é a cópia canônica para backend/catalogação. Todas as entradas estão marcadas `status: "catalog_only"`. Isso evita a falsa promessa de que um serviço está conectado quando só aparece em uma lista.
+`frontend/src/data/connectors.json` contém 568 entradas em categorias; `integrations/registry.json` é a cópia canônica para backend/catalogação. Desde 2026-12-31 cada entrada tem status honesto auditado (`ativo` 32 sem chave com teste real, `requer_chave` 441, `requer_instancia` 84, `invalido` 7, `catalog_only` 2, `capacidade_interna` 2) — ver `docs/conectores-publicos.md`. Regenerar com `scripts/generate-catalog.py` apaga a classificação: rodar `node scripts/classificar-conectores.mjs` logo depois.
 
 ## Como transformar uma entrada em integração real
 
@@ -21,3 +21,18 @@
 - **Onda 5 — ações financeiras ou destrutivas:** pagamentos, CRM de escrita, envio em redes sociais e exclusão de dados — só após revisão de segurança e consentimento em cada ação.
 
 O catálogo é uma fundação de interface e metadados; ele não autoriza automaticamente serviços externos nem cria credenciais.
+
+## Metadados de acesso e condições de uso
+
+Entradas revisadas trazem `kind` (`service` ou `capability`), `access`
+(`public_read`, `conditional_terms`, `api_key`, `capability` ou
+`api_key_or_oauth2`) e `usageNote` com limites/condições que mudam a decisão
+(patch de metadados, passo 1, integrado em 2026-12-31; o gerador emite esses
+campos e `scripts/classificar-conectores.mjs` os preserva ao aplicar o status).
+MCP Server, HTTP API, Webhooks e Cron/Scheduler são capacidades genéricas, não
+serviços conectáveis. OpenRouteService exige chave. Open-Meteo, BBC RSS e
+Google News RSS têm condição não comercial/pessoal no caminho sem chave;
+Nominatim público tem teto estrito e não deve virar geocodificador genérico
+de plataforma. `ativo` (= `available`) só depois de adaptador backend e testes
+de sucesso, timeout, 429 e payload inválido — feito para os 32 sem chave em
+`docs/conectores-publicos.md`.

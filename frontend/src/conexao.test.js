@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cacheSWR, fetchComTimeout, imagemDeResposta, lerChunkComOciosidade, limparCacheSWR } from "./conexao.js";
+import { cacheSWR, esperaBackoff, fetchComTimeout, imagemDeResposta, lerChunkComOciosidade, limparCacheSWR } from "./conexao.js";
 
 const semEspera = async () => {};
 const resposta = (status, corpo = {}) => ({
@@ -133,5 +133,16 @@ describe("imagemDeResposta", () => {
     expect(imagemDeResposta({ ok: true, url: "https://exemplo.test/j.png" })).toBe("https://exemplo.test/j.png");
     expect(imagemDeResposta({ ok: false, erro: "falhou" })).toBe("");
     expect(imagemDeResposta(null)).toBe("");
+  });
+});
+
+describe("esperaBackoff (reconexão do stream)", () => {
+  it("dobra a cada tentativa, com teto e jitter", () => {
+    const semJitter = { baseMs: 1200, aleatorio: () => 0 };
+    expect(esperaBackoff(0, semJitter)).toBe(1200);
+    expect(esperaBackoff(1, semJitter)).toBe(2400);
+    expect(esperaBackoff(2, semJitter)).toBe(4800);
+    expect(esperaBackoff(10, semJitter)).toBe(8000); // teto
+    expect(esperaBackoff(0, { baseMs: 1200, aleatorio: () => 1 })).toBe(1450);
   });
 });

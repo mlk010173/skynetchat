@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  validarEvento, estadoInicialAtividade, aplicarEvento, mesclarHistorico,
+  validarEvento, estadoInicialAtividade, aplicarEvento, aplicarEventoAoVivo, mesclarHistorico,
   itensFeed, statusAtual, progressoAtividade, rotuloAgente,
   adicionarToast, removerToast, expirarToasts, LIMITE_TOASTS,
 } from "./atividade.js";
@@ -362,5 +362,165 @@ describe("patch 2026-12-31: itens instantâneos, cancelamento, paralelismo", () 
     expect(ferramentas).toHaveLength(2);
     expect(ferramentas.every((i) => i.status === "completed")).toBe(true);
     expect(ferramentas[0].duracaoMs).toBeGreaterThan(ferramentas[1].duracaoMs);
+  });
+});
+
+describe("auditoria frontend: mesclarHistorico em lote", () => {
+  it("equivale a aplicar um a um (dedup, isolamento, dono, terminal único)", () => {
+    const eventos = [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "web" } }),
+      ev("tool.completed", { metadata: { tool: "web" } }),
+      ev("agent.completed"),
+      ev("agent.completed"), // terminal duplicado, event_id novo
+      ev("tool.started", { conversation_id: "outra", metadata: { tool: "x" } }),
+    ];
+    eventos.push(eventos[1]); // duplicado por event_id
+    const lote = mesclarHistorico(estadoInicialAtividade(), eventos);
+    const sequencial = aplicarTodos(estadoInicialAtividade(), eventos);
+    expect(lote).toEqual(sequencial);
+    expect(lote.eventos).toHaveLength(4);
+    expect(mesclarHistorico(lote, eventos)).toBe(lote); // nada novo = mesmo estado
+  });
+
+  it("mescla 5000 eventos ordenados sem perder nem duplicar", () => {
+    const eventos = Array.from({ length: 5000 }, (_, i) => ({
+      event_id: `m${i}`, task_id: "t1", conversation_id: "c1",
+      type: "tool.progress", seq: 5000 - i, timestamp: 1_700_000_000_000 + (5000 - i),
+      metadata: { tool: "web" },
+    }));
+    const estado = mesclarHistorico(
+      estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), eventos);
+    expect(estado.eventos).toHaveLength(5000);
+    expect(estado.eventos[0].seq).toBe(1);
+    expect(estado.eventos[4999].seq).toBe(5000);
+  });
+});
+
+describe("patch 2026-12-31 (2): planning, progresso, multi-tarefa, toast", () => {
+  it("agent.planning completed NÃO conclui a execução (sequência real do backend)", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started", { title: "Agente iniciou" }),
+      ev("agent.planning", { status: "completed", title: "Plano do agente" }),
+    ]);
+    const agente = itensFeed(estado).find((i) => i.categoria === "agent");
+    expect(agente.status).toBe("running");
+    expect(statusAtual(estado).status).toBe("running");
+    expect(statusAtual(estado).ativo).toBe(true);
+    expect(progressoAtividade(estado).percentual).toBeNull();
+    expect(progressoAtividade(estado).rotulo).not.toBe("concluído");
+  });
+
+  it("search.completed sozinho não é 100% nem final da execução", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("search.completed", { metadata: { tool: "web" } }),
+    ]);
+    expect(statusAtual(estado).final).toBe(false);
+    expect(progressoAtividade(estado).percentual).toBeNull();
+    expect(progressoAtividade(estado).concluido).toBe(false);
+  });
+
+  it("total atingido / percentual explícito 100 executando têm teto 99", () => {
+    const comTotal = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("agent.planning", { status: "completed", metadata: { total_steps: 1 } }),
+      ev("tool.started", { metadata: { tool: "a" } }),
+      ev("tool.completed", { metadata: { tool: "a" } }),
+      ev("response.started"),
+    ]);
+    expect(progressoAtividade(comTotal).percentual).toBe(99);
+    expect(progressoAtividade(comTotal).executando).toBe(true);
+    const explicito = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("tool.progress", { metadata: { tool: "a", percentual: 100 } }),
+    ]);
+    expect(progressoAtividade(explicito).percentual).toBe(99);
+  });
+
+  it("cancelado é desfecho próprio; tool tardia não contradiz o feed", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("agent.cancelled"),
+      ev("tool.started", { metadata: { tool: "tardia" } }),
+    ]);
+    expect(statusAtual(estado).status).toBe("cancelled");
+    expect(statusAtual(estado).final).toBe(true);
+    expect(progressoAtividade(estado).cancelado).toBe(true);
+    expect(progressoAtividade(estado).rotulo).toBe("cancelado");
+  });
+
+  it("instantâneo velho (model/connection) não vence o status atual", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [
+      ev("agent.started"),
+      ev("agent.planning", { status: "completed", title: "Plano do agente" }),
+      ev("model.selected", { status: "running", title: "Modelo selecionado" }),
+      ev("tool.started", { metadata: { tool: "web" } }),
+      ev("tool.completed", { metadata: { tool: "web" } }),
+    ]);
+    // ferramenta concluiu e o agente segue: status é do agente, não do modelo
+    expect(statusAtual(estado).tipo).toBe("agent.planning");
+    expect(statusAtual(estado).status).toBe("running");
+  });
+
+  it("reconectando local (sem seq, último evento) vence o status no backoff", () => {
+    let estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "web" } }),
+    ]);
+    estado = aplicarEvento(estado, {
+      event_id: "local-reconectando-1", task_id: "t1", conversation_id: "c1",
+      type: "connection.reconnecting", status: "retrying",
+      title: "Reconectando", timestamp: 1_700_000_100_000,
+    });
+    expect(statusAtual(estado).tipo).toBe("connection.reconnecting");
+    expect(statusAtual(estado).status).toBe("retrying");
+  });
+
+  it("fallback de modelo: nova tarefa (agent.started) substitui a que falhou", () => {
+    let estado = estadoInicialAtividade({ conversationId: "c1" });
+    estado = aplicarEventoAoVivo(estado, ev("agent.started", { task_id: "t1" }));
+    // evento avulso de outra tarefa com a atual rodando continua ignorado
+    expect(aplicarEventoAoVivo(estado, ev("tool.started", { task_id: "tX", metadata: { tool: "x" } }))).toBe(estado);
+    estado = aplicarEventoAoVivo(estado, ev("agent.failed", { task_id: "t1" }));
+    estado = aplicarEventoAoVivo(estado, ev("agent.started", { task_id: "t2" }));
+    expect(estado.taskId).toBe("t2");
+    expect(estado.eventos.map((e) => e.type)).toEqual(["agent.started"]);
+    estado = aplicarEventoAoVivo(estado, ev("agent.completed", { task_id: "t2" }));
+    expect(statusAtual(estado).status).toBe("completed");
+  });
+
+  it("toast só com mensagem promove a mensagem a título e não empilha repetido", () => {
+    let toasts = adicionarToast([], { tipo: "info", mensagem: "Resposta copiada.", agora: 0 });
+    expect(toasts[0].titulo).toBe("Resposta copiada.");
+    expect(toasts[0].mensagem).toBeNull();
+    toasts = adicionarToast(toasts, { tipo: "info", mensagem: "Resposta copiada.", agora: 1000 });
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].expiraEm).toBe(6000);
+  });
+
+  it("rótulo dos agentes reais do orquestrador", () => {
+    expect(rotuloAgente("programador")).toBe("Agente de código");
+    expect(rotuloAgente("pesquisador")).toBe("Agente de pesquisa");
+    expect(rotuloAgente("operador")).toBe("Agente de automação");
+    expect(rotuloAgente("conversa")).toBe("Agente geral");
+  });
+});
+
+describe("patch 2026-12-31 (2): terminal não reabre", () => {
+  it("agent.waiting local depois do agent.completed do replay não reabre", () => {
+    let estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+    ]);
+    // espera local (sem seq) entra antes de o replay trazer o desfecho
+    estado = aplicarEvento(estado, {
+      event_id: "local-espera", task_id: "t1", conversation_id: "c1",
+      type: "agent.waiting", status: "waiting", title: "Aguardando reconexão",
+      timestamp: 1_700_000_100_000,
+    });
+    expect(statusAtual(estado).status).toBe("waiting");
+    estado = aplicarEvento(estado, ev("agent.completed", { title: "Execução concluída" }));
+    expect(statusAtual(estado).status).toBe("completed");
+    expect(statusAtual(estado).final).toBe(true);
+    expect(itensFeed(estado).filter((i) => i.categoria === "agent")).toHaveLength(1);
   });
 });

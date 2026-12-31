@@ -164,16 +164,73 @@ export function aplicarEvento(estado, bruto) {
 }
 
 /**
+ * Aplica um evento ao vivo na mensagem que está sendo gerada.
+ * O fallback de modelo no cliente abre uma NOVA execução (task_id novo)
+ * para a mesma mensagem: sem isto, o isolamento por tarefa descartaria
+ * todos os eventos da tentativa que realmente respondeu e a tela ficaria
+ * presa na tentativa que falhou. Nova execução só substitui a anterior
+ * quando ela se anuncia (agent.started) ou a anterior já terminou —
+ * evento avulso de outra tarefa continua ignorado. O feed da tentativa
+ * anterior sai da tela (o estado é de uma execução só, por desenho:
+ * seq reinicia por tarefa e misturar as duas embaralharia a ordem).
+ */
+export function aplicarEventoAoVivo(estado, bruto) {
+  const base = estado && Array.isArray(estado.eventos) ? estado : estadoInicialAtividade();
+  const { ok, evento } = validarEvento(bruto);
+  if (!ok) return base;
+  const outraTarefa = base.taskId && evento.task_id && evento.task_id !== base.taskId;
+  if (!outraTarefa) return aplicarEvento(base, bruto);
+  const anteriorTerminou = base.eventos.some((e) =>
+    ["agent.completed", "agent.failed", "agent.cancelled"].includes(e.type));
+  if (evento.type !== "agent.started" && !anteriorTerminou) return base;
+  const nova = estadoInicialAtividade({
+    conversationId: base.conversationId ?? evento.conversation_id,
+    taskId: evento.task_id,
+  });
+  return aplicarEvento(nova, bruto);
+}
+
+/**
  * Mescla eventos persistidos (histórico pós-reconexão/reload) no estado,
  * sem duplicar e respeitando o isolamento. Devolve o mesmo estado (===)
  * se nada novo entrou.
  */
 export function mesclarHistorico(estado, eventosPersistidos) {
-  let atual = estado && Array.isArray(estado.eventos) ? estado : estadoInicialAtividade();
+  const base = estado && Array.isArray(estado.eventos) ? estado : estadoInicialAtividade();
+  // Em lote (uma ordenação só): replay paginado pode trazer milhares de
+  // eventos; aplicar um a um reordenava a lista inteira a cada evento.
+  // Mesma semântica de aplicarEvento em sequência: inválido/duplicado/
+  // outra conversa-tarefa fora, primeiro evento válido define o dono
+  // quando o estado não tem, terminal do agente único por tipo+tarefa.
+  const TERMINAIS_AGENTE = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
+  let conversationId = base.conversationId;
+  let taskId = base.taskId;
+  const ids = new Set(base.eventos.map((e) => e.event_id));
+  const terminais = new Set(base.eventos
+    .filter((e) => TERMINAIS_AGENTE.has(e.type))
+    .map((e) => `${e.type}|${e.task_id ?? ""}`));
+  const novos = [];
   for (const bruto of Array.isArray(eventosPersistidos) ? eventosPersistidos : []) {
-    atual = aplicarEvento(atual, bruto);
+    const { ok, evento } = validarEvento(bruto);
+    if (!ok) continue;
+    if (conversationId && evento.conversation_id &&
+        evento.conversation_id !== conversationId) continue;
+    if (taskId && evento.task_id && evento.task_id !== taskId) continue;
+    if (ids.has(evento.event_id)) continue;
+    const chaveTerminal = `${evento.type}|${evento.task_id ?? ""}`;
+    if (TERMINAIS_AGENTE.has(evento.type) && terminais.has(chaveTerminal)) continue;
+    ids.add(evento.event_id);
+    if (TERMINAIS_AGENTE.has(evento.type)) terminais.add(chaveTerminal);
+    conversationId = conversationId ?? evento.conversation_id;
+    taskId = taskId ?? evento.task_id;
+    novos.push(evento);
   }
-  return atual;
+  if (!novos.length) return base;
+  return {
+    conversationId,
+    taskId,
+    eventos: [...base.eventos, ...novos].sort(compararEventos),
+  };
 }
 
 // --- Rótulos ---------------------------------------------------------------
@@ -191,11 +248,11 @@ export const ROTULOS_AGENTE = {
 const semAcento = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
 const PALAVRAS_AGENTE = [
-  ["research", ["research", "pesquisa", "busca", "search"]],
-  ["code", ["code", "codigo", "dev", "programacao"]],
+  ["research", ["research", "pesquisa", "pesquisador", "busca", "search"]],
+  ["code", ["code", "codigo", "dev", "programacao", "programador"]],
   ["browser", ["browser", "navegador", "web", "site"]],
   ["file", ["file", "arquivo", "documento", "doc"]],
-  ["automation", ["automation", "automacao", "workflow", "tarefa"]],
+  ["automation", ["automation", "automacao", "workflow", "tarefa", "operador"]],
   ["knowledge", ["knowledge", "conhecimento", "memoria", "memory", "rag"]],
   ["general", ["general", "geral", "main", "principal", "skynet"]],
 ];
@@ -256,8 +313,11 @@ const CATEGORIAS_ETAPA = new Set(["tool", "search", "file", "code"]);
 function chaveDoEvento(e) {
   const [categoria] = e.type.split(".");
   const m = e.metadata;
-  if (categoria === "agent") return `agent:${e.agent_id ?? "geral"}`;
-  if (categoria === "response") return `response:${e.agent_id ?? "geral"}`;
+  // Um item de agente/resposta por execução: evento local (cancelar,
+  // espera) não carrega agent_id e não pode abrir um segundo item
+  // deixando o do backend "running" para sempre.
+  if (categoria === "agent") return "agent";
+  if (categoria === "response") return "response";
   if (CATEGORIAS_ETAPA.has(categoria)) {
     const chamada = texto(m.tool_call_id ?? m.call_id ?? m.step_id ?? m.execution_id);
     if (chamada) return `${categoria}:call:${chamada}`;
@@ -269,8 +329,25 @@ function chaveDoEvento(e) {
   return `${categoria}:${e.event_id}`;
 }
 
+const TERMINAIS_AGENTE_TIPOS = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
+
+// O item "agent" representa a execução inteira, não a fase: o backend
+// emite agent.planning com status completed logo após o started (a fase
+// de plano terminou, a execução não). Status final em evento de agente
+// não-terminal NÃO fecha o item — só agent.completed/failed/cancelled
+// encerram a execução. Sem isto a tela mostrava "concluído" (e progresso
+// 100) no meio da geração.
+function statusDoItem(e) {
+  const [categoria] = e.type.split(".");
+  if (categoria === "agent" && !TERMINAIS_AGENTE_TIPOS.has(e.type) && FINAIS.has(e.status)) {
+    return "running";
+  }
+  return e.status;
+}
+
 function novoItem(e, chave, instancia) {
   const [categoria] = e.type.split(".");
+  const status = statusDoItem(e);
   return {
     id: instancia > 1 ? `${chave}#${instancia}` : chave,
     chave,
@@ -280,10 +357,10 @@ function novoItem(e, chave, instancia) {
     titulo: e.title ?? tituloDoTipo(e.type),
     descricao: e.type === "response.delta" ? null : e.message,
     icone: e.icon,
-    status: e.status,
+    status,
     agentId: e.agent_id,
     inicio: e.timestamp,
-    fim: FINAIS.has(e.status) ? e.timestamp : null,
+    fim: FINAIS.has(status) ? e.timestamp : null,
     duracaoMs: null,
     erro: null,
     eventos: [e.event_id],
@@ -293,7 +370,8 @@ function novoItem(e, chave, instancia) {
 }
 
 function atualizarItem(item, e) {
-  const final = FINAIS.has(e.status);
+  const status = statusDoItem(e);
+  const final = FINAIS.has(status);
   const fim = final ? e.timestamp : item.fim;
   return {
     ...item,
@@ -302,16 +380,17 @@ function atualizarItem(item, e) {
     // Título customizado do backend nunca é trocado pelo genérico do tipo;
     // só título genérico acompanha a mudança de fase (iniciado -> concluído).
     titulo: e.title ?? (item.titulo === tituloDoTipo(item.tipo) &&
-      (final || e.type.endsWith(".started") || e.type === "file.processing")
+      (final || e.type.endsWith(".started") || e.type === "file.processing" ||
+        item.categoria === "agent" || item.categoria === "response")
       ? tituloDoTipo(e.type) : item.titulo),
     // delta de resposta é texto da resposta, não descrição de atividade.
     descricao: e.type === "response.delta" ? item.descricao : (e.message ?? item.descricao),
     icone: e.icon ?? item.icone,
-    status: e.status,
+    status,
     agentId: e.agent_id ?? item.agentId,
     fim,
-    duracaoMs: fim != null && item.inicio != null ? Math.max(0, fim - item.inicio) : null,
-    erro: e.status === "failed"
+    duracaoMs: fim != null && item.inicio != null && fim >= item.inicio ? fim - item.inicio : null,
+    erro: status === "failed"
       ? (texto(e.metadata.error ?? e.metadata.erro) ?? e.message ?? item.erro)
       : item.erro,
     eventos: [...item.eventos, e.event_id],
@@ -335,22 +414,29 @@ export function itensFeed(estado) {
   const abertos = new Map(); // chave -> índice em itens
   const instancias = new Map(); // chave -> quantos itens já abertos
 
+  let viuTerminalAgente = false;
   for (const e of eventos) {
+    // Fase de agente depois do terminal não reabre a execução (ex.:
+    // agent.waiting local sem seq, ordenado depois do agent.completed
+    // que o replay trouxe com seq).
+    if (viuTerminalAgente && e.type.startsWith("agent.") &&
+        !TERMINAIS_AGENTE_TIPOS.has(e.type)) continue;
+    if (TERMINAIS_AGENTE_TIPOS.has(e.type)) viuTerminalAgente = true;
     const chave = chaveDoEvento(e);
     const idx = abertos.get(chave);
     if (idx != null) {
       itens[idx] = atualizarItem(itens[idx], e);
-      if (FINAIS.has(e.status)) abertos.delete(chave);
+      if (FINAIS.has(itens[idx].status)) abertos.delete(chave);
       continue;
     }
     const instancia = (instancias.get(chave) ?? 0) + 1;
     instancias.set(chave, instancia);
     const item = novoItem(e, chave, instancia);
-    if (e.status === "failed") {
+    if (item.status === "failed") {
       item.erro = texto(e.metadata.error ?? e.metadata.erro) ?? e.message;
     }
     itens.push(item);
-    if (!FINAIS.has(e.status)) abertos.set(chave, itens.length - 1);
+    if (!FINAIS.has(item.status)) abertos.set(chave, itens.length - 1);
   }
 
   // Desfecho do agente encerra o que ficou aberto: em cancelamento/falha,
@@ -370,7 +456,7 @@ export function itensFeed(estado) {
         ...item,
         status: finalAgente.status,
         fim,
-        duracaoMs: fim != null && item.inicio != null ? Math.max(0, fim - item.inicio) : null,
+        duracaoMs: fim != null && item.inicio != null && fim >= item.inicio ? fim - item.inicio : null,
       };
     }
   }
@@ -379,8 +465,9 @@ export function itensFeed(estado) {
 
 /**
  * Status atual para o texto dinâmico: o item ativo mais recente manda
- * (running/waiting/retrying); sem nada ativo, vale o último evento
- * (completed/failed/cancelled). Sem eventos: pending.
+ * (running/waiting/retrying); sem nada ativo, vale o terminal do agente
+ * (completed/failed/cancelled) ou, sem ele, o último evento como etapa
+ * (final=false). Sem eventos: pending.
  * Retorna { status, tipo, titulo, mensagem, agentId, eventoId, ativo, final }.
  */
 export function statusAtual(estado) {
@@ -392,12 +479,26 @@ export function statusAtual(estado) {
     };
   }
   const itens = itensFeed(estado);
+  const ultimoEvento = eventos[eventos.length - 1];
   const ativos = itens.filter((i) => ATIVOS.has(i.status));
-  if (ativos.length) {
-    // Ativo mais recente = maior seq (ou último na ordem do feed).
-    const atual = ativos.reduce((a, b) =>
-      (b.ultimoSeq ?? -Infinity) >= (a.ultimoSeq ?? -Infinity) ? b : a);
-    const ultimoEvento = eventos[eventos.length - 1];
+  // Item instantâneo (model/connection/memory) aberto não é "o que está
+  // acontecendo agora" depois que eventos posteriores já chegaram: sem
+  // isto, model.selected/connection.reconnecting velhos venciam o status
+  // mesmo com a ferramenta já concluída. Ele só manda se for o último
+  // evento; havendo item ativo de verdade (agente/etapa/resposta), é ele.
+  const INSTANTANEAS = new Set(["model", "memory", "connection"]);
+  const ativosReais = ativos.filter((i) =>
+    !INSTANTANEAS.has(i.categoria) ||
+    i.eventos[i.eventos.length - 1] === ultimoEvento.event_id);
+  if (ativosReais.length) {
+    // Ativo mais recente = o cujo último evento é o mais recente na ordem
+    // já ordenada. (Não é maior seq: evento local sem seq — ex.:
+    // connection.reconnecting do backoff — é o último e precisa vencer o
+    // item do agente, senão o status não mostra a reconexão.)
+    const posicao = new Map(eventos.map((e, i) => [e.event_id, i]));
+    const atual = ativosReais.reduce((a, b) =>
+      (posicao.get(b.eventos[b.eventos.length - 1]) ?? -1) >=
+        (posicao.get(a.eventos[a.eventos.length - 1]) ?? -1) ? b : a);
     return {
       status: atual.status,
       tipo: atual.tipo,
@@ -409,7 +510,15 @@ export function statusAtual(estado) {
       final: false,
     };
   }
-  const ultimo = eventos[eventos.length - 1];
+  // Sem nada ativo, o desfecho é o terminal DO AGENTE, quando existe —
+  // não o último evento qualquer (ex.: tool.started tardio depois do
+  // cancelamento já foi fechado como cancelled no feed; mostrar
+  // "running" aqui contradizia o feed). Sem terminal do agente, o
+  // último evento descreve a etapa, mas não é o fim da execução:
+  // final=false (search.completed sozinho não conclui a tarefa).
+  const terminal = [...eventos].reverse()
+    .find((e) => TERMINAIS_AGENTE_TIPOS.has(e.type));
+  const ultimo = terminal ?? ultimoEvento;
   return {
     status: ultimo.status,
     tipo: ultimo.type,
@@ -418,7 +527,7 @@ export function statusAtual(estado) {
     agentId: ultimo.agent_id,
     eventoId: ultimo.event_id,
     ativo: false,
-    final: FINAIS.has(ultimo.status),
+    final: Boolean(terminal),
   };
 }
 
@@ -450,8 +559,13 @@ function percentualExplicito(eventos) {
  * - percentual explícito do backend (metadata.percentual 0–100);
  * - tarefa concluída (agent.completed e nada executando): 100.
  * Caso contrário percentual = null (indeterminado), mesmo já havendo etapas.
+ * 100 só com agent.completed e nada executando: etapa concluída, total
+ * atingido ou percentual explícito 100 no meio da execução têm teto 99 —
+ * nunca "concluído" enquanto algo ainda executa (ou sem o terminal).
  * Retorna { percentual, determinado, feitas, total, totalConhecido,
- *           executando, falhou, rotulo }.
+ *           executando, falhou, concluido, cancelado, rotulo }.
+ * `falhou` = alguma etapa falhou (pode ter havido recuperação depois);
+ * concluido/cancelado são o desfecho da execução inteira.
  */
 export function progressoAtividade(estado) {
   const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
@@ -462,20 +576,24 @@ export function progressoAtividade(estado) {
   const falhou = itens.some((i) => i.status === "failed");
   const total = totalConhecido(eventos);
   const explicito = percentualExplicito(eventos);
-  const atual = statusAtual(estado);
+  const terminal = [...eventos].reverse()
+    .find((e) => TERMINAIS_AGENTE_TIPOS.has(e.type));
+  const concluido = terminal?.type === "agent.completed" && !executando;
+  const cancelado = terminal?.type === "agent.cancelled" && !executando;
+  const falhouExecucao = terminal?.type === "agent.failed" && !executando;
 
   let percentual = null;
-  if (atual.status === "completed" && !executando) percentual = 100;
-  else if (total) percentual = Math.min(100, Math.round((feitas / total) * 100));
-  else if (explicito != null) percentual = explicito;
+  if (concluido) percentual = 100;
+  else if (total) percentual = Math.min(99, Math.round((feitas / total) * 100));
+  else if (explicito != null) percentual = Math.min(99, explicito);
 
   const rotulo = !eventos.length
     ? "aguardando o servidor"
-    : atual.status === "completed" && !executando
+    : concluido
       ? "concluído"
-      : atual.status === "cancelled"
+      : cancelado
         ? "cancelado"
-        : atual.status === "failed" && !executando
+        : falhouExecucao
           ? "falhou"
           : total
             ? `etapa ${Math.min(feitas + 1, total)} de ${total}`
@@ -491,6 +609,8 @@ export function progressoAtividade(estado) {
     totalConhecido: total,
     executando,
     falhou,
+    concluido,
+    cancelado,
     rotulo,
   };
 }
@@ -516,16 +636,23 @@ export function adicionarToast(toasts, { id = null, tipo = "info", titulo = "", 
   const duracao = duracaoMs != null
     ? duracaoMs
     : tipoOk === "loading" ? null : DURACAO_PADRAO_TOAST_MS;
+  // Quem chama só com mensagem (o say() do Home) não pode gerar toast de
+  // título vazio: a mensagem vira o título (senão sobra uma linha vazia
+  // e o botão de fechar fica "Fechar aviso: " para leitor de tela).
+  const tituloOk = texto(titulo);
+  const mensagemOk = texto(mensagem);
   const toast = {
     id: texto(id) ?? `toast-${agora}-${++contadorToast}`,
     tipo: tipoOk,
-    titulo: texto(titulo) ?? "",
-    mensagem: texto(mensagem),
+    titulo: tituloOk ?? mensagemOk ?? "",
+    mensagem: tituloOk ? mensagemOk : null,
     criadoEm: agora,
     expiraEm: duracao != null && duracao > 0 ? agora + duracao : null,
   };
-  // Mesmo id substitui (ex.: loading -> success), sem duplicar.
-  const semMesmo = lista.filter((t) => t.id !== toast.id);
+  // Mesmo id substitui (ex.: loading -> success), sem duplicar. Aviso
+  // idêntico repetido também não empilha: renova o que já está na tela.
+  const semMesmo = lista.filter((t) => t.id !== toast.id &&
+    !(t.tipo === toast.tipo && t.titulo === toast.titulo && t.mensagem === toast.mensagem));
   return [...semMesmo, toast].slice(-LIMITE_TOASTS);
 }
 

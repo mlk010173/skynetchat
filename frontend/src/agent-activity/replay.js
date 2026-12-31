@@ -10,8 +10,12 @@
 // A associação evento -> mensagem é por execução (`task_id`): cada tarefa
 // vira o `atividadeEventos` de UMA mensagem do assistente, mesclado com
 // mesclarHistorico (dedup por event_id, ordenação por seq, isolamento por
-// conversa/tarefa). Sem `message_id` na tabela, o casamento usa, nesta
-// ordem: (1) mensagem que já carrega aquela task_id (reconexão no meio do
+// conversa/tarefa). A coluna `message_id` existe na migration corretiva
+// mas ainda não é selecionada aqui (selecionar coluna de migration não
+// aplicada derrubaria o replay inteiro para []); quando vier preenchida
+// numa linha, ela manda. Sem ela, o casamento usa, nesta ordem:
+// (0) message_id da linha = id da mensagem; (1) mensagem que já carrega
+// aquela task_id (reconexão no meio do
 // stream); (2) primeira mensagem do assistente gravada depois do fim da
 // execução, sem outra pergunta do usuário no meio (execução que falhou e
 // não gerou resposta NÃO é colada na resposta do turno seguinte);
@@ -21,7 +25,10 @@
 
 import { estadoInicialAtividade, mesclarHistorico } from "./atividade.js";
 
-export const LIMITE_REPLAY = 1000;
+// PostgREST devolve no máximo ~1000 linhas por resposta: o replay pagina
+// de 1000 em 1000 (range) até este teto total, mantendo os mais recentes.
+export const LIMITE_REPLAY = 5000;
+export const TAMANHO_PAGINA_REPLAY = 1000;
 
 const COLUNAS = "event_id, task_id, conversation_id, agent_id, event_type, status, title, message, icon, seq, metadata, created_at";
 
@@ -30,6 +37,7 @@ export function linhaParaEvento(linha) {
   if (!linha || typeof linha !== "object") return null;
   return {
     event_id: linha.event_id,
+    message_id: linha.message_id ?? null,
     task_id: linha.task_id ?? null,
     conversation_id: linha.conversation_id ?? null,
     agent_id: linha.agent_id ?? null,
@@ -75,16 +83,38 @@ export async function buscarHistoricoAtividade({ cliente, conversationId = null,
       const { data } = await cliente.auth.getSession();
       if (!data?.session) return [];
     }
-    let consulta = cliente.from("agent_activity_events").select(COLUNAS);
-    if (conversationId) consulta = consulta.eq("conversation_id", conversationId);
-    if (taskId) consulta = consulta.eq("task_id", taskId);
-    // Mais recentes primeiro com teto; a ordem final é refeita no cliente.
-    const { data, error } = await consulta
-      .order("created_at", { ascending: false })
-      .order("seq", { ascending: false })
-      .limit(limite);
-    if (error || !Array.isArray(data)) return [];
-    return ordenarEventos(data.map(linhaParaEvento).filter(Boolean));
+    const teto = Number.isFinite(limite) && limite > 0 ? Math.floor(limite) : LIMITE_REPLAY;
+    const linhas = [];
+    const vistos = new Set();
+    // Mais recentes primeiro, paginando: conversa com >1000 eventos não
+    // perde o começo das tarefas recentes no teto de uma resposta só.
+    // event_id como desempate final deixa a paginação estável (created_at
+    // empata e seq se repete entre tarefas). Linha nova inserida entre
+    // páginas desloca o offset e pode repetir uma linha: dedup por
+    // event_id. Erro na 1ª página (tabela ausente etc.) = []; erro numa
+    // página seguinte devolve o que já veio (fail-soft parcial).
+    for (let inicio = 0; inicio < teto; inicio += TAMANHO_PAGINA_REPLAY) {
+      const fim = Math.min(inicio + TAMANHO_PAGINA_REPLAY, teto) - 1;
+      let consulta = cliente.from("agent_activity_events").select(COLUNAS);
+      if (conversationId) consulta = consulta.eq("conversation_id", conversationId);
+      if (taskId) consulta = consulta.eq("task_id", taskId);
+      const { data, error } = await consulta
+        .order("created_at", { ascending: false })
+        .order("seq", { ascending: false })
+        .order("event_id", { ascending: false })
+        .range(inicio, fim);
+      if (error || !Array.isArray(data)) {
+        if (!linhas.length) return [];
+        break;
+      }
+      for (const linha of data) {
+        if (linha?.event_id && vistos.has(linha.event_id)) continue;
+        if (linha?.event_id) vistos.add(linha.event_id);
+        linhas.push(linha);
+      }
+      if (data.length < fim - inicio + 1) break; // última página
+    }
+    return ordenarEventos(linhas.map(linhaParaEvento).filter(Boolean));
   } catch {
     return []; // fail-soft: replay é melhoria, nunca requisito do chat
   }
@@ -122,10 +152,19 @@ export function associarHistoricoMensagens(mensagens, eventosBrutos, { conversat
 
   for (const [taskId, eventosTarefa] of tarefas) {
     const fimTarefa = Math.max(...eventosTarefa.map((e) => tempoMs(e.timestamp) ?? 0));
-    let idx = resultado.findIndex(
-      (m) => m?.role === "assistant" && taskId !== "__sem_tarefa__" &&
-        m.atividadeEventos?.taskId === taskId,
-    );
+    const messageId = eventosTarefa.find((e) => e.message_id)?.message_id ?? null;
+    let idx = messageId
+      ? resultado.findIndex(
+        (m, i) => m?.role === "assistant" && !ocupadas.has(i) &&
+          (m.id === messageId || m.message_id === messageId),
+      )
+      : -1;
+    if (idx < 0) {
+      idx = resultado.findIndex(
+        (m) => m?.role === "assistant" && taskId !== "__sem_tarefa__" &&
+          m.atividadeEventos?.taskId === taskId,
+      );
+    }
     if (idx < 0 && algumTempo) {
       idx = resultado.findIndex((m, i) => {
         if (m?.role !== "assistant" || ocupadas.has(i)) return false;

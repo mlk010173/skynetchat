@@ -1,6 +1,6 @@
 // Ligação real com o backend Supabase (Edge Functions + Auth + Realtime).
 import { createClient } from "@supabase/supabase-js";
-import { cacheSWR, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
+import { cacheSWR, esperaBackoff, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
 
 export { imagemDeResposta } from "./conexao.js";
 
@@ -75,14 +75,28 @@ export function novaExecucaoId() {
 }
 
 export async function streamChat(opcoesEntrada, handlers) {
-  // a MESMA chave vale para a retentativa: o servidor reconhece o reenvio e não processa duas vezes
+  // a MESMA chave vale para as retentativas: o servidor reconhece o reenvio
+  // e não processa duas vezes. Só repete quando NADA chegou (o interno
+  // devolve "retry" só nesse caso), com backoff exponencial + jitter
+  // (1,2s, 2,4s) e no máximo 2 reconexões; cancelar durante a espera
+  // interrompe na hora, sem disparar outra tentativa.
   const opcoes = { ...opcoesEntrada, execucaoId: opcoesEntrada.execucaoId || novaExecucaoId() };
-  const primeira = await streamChatInterno(opcoes, handlers);
-  if (primeira !== "retry") return;
-  handlers.onReconectando?.();
-  await new Promise((r) => setTimeout(r, 1200));
-  const segunda = await streamChatInterno(opcoes, handlers);
-  if (segunda === "retry") handlers.onError("Sem conexão com o servidor.");
+  for (let tentativa = 0; ; tentativa++) {
+    const resultado = await streamChatInterno(opcoes, handlers);
+    if (resultado !== "retry") return;
+    if (tentativa >= 2) { handlers.onError("Sem conexão com o servidor."); return; }
+    handlers.onReconectando?.(tentativa + 1);
+    const espera = esperaBackoff(tentativa, { baseMs: 1200 });
+    const cancelou = await new Promise((resolve) => {
+      const aoAbortar = () => { clearTimeout(timer); resolve(true); };
+      const timer = setTimeout(() => {
+        opcoes.signal?.removeEventListener("abort", aoAbortar);
+        resolve(false);
+      }, espera);
+      opcoes.signal?.addEventListener("abort", aoAbortar, { once: true });
+    });
+    if (cancelou || opcoes.signal?.aborted) { handlers.onAbort?.(); return; }
+  }
 }
 
 async function streamChatInterno({ conversationId, content, model, modo, continuar, signal, execucaoId }, handlers) {
@@ -332,8 +346,10 @@ export async function streamChatAuto({ conversationId, content, model, modo, con
         onArquivo: (a) => handlers.onArquivo?.(a),
         onReason: (txt) => handlers.onReason?.(txt),
         onEvento: (ev) => handlers.onEvento?.(ev),
-        onIncompleto: (motivo) => handlers.onIncompleto?.(motivo),
-        onReconectando: () => handlers.onReconectando?.(),
+        // incompleto também resolve: sem isto a promessa nunca assentava
+        // e o send() ficava pendurado para sempre após uma queda no meio
+        onIncompleto: (motivo) => { handlers.onIncompleto?.(motivo); resolve({ ok: false, incompleto: true, erro: motivo }); },
+        onReconectando: (tentativa) => handlers.onReconectando?.(tentativa),
         onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; handlers.onModelo?.(info); },
         onPermissao: (perm) => handlers.onPermissao?.(perm),
         onDelta: (t) => { recebeuTexto = true; handlers.onDelta(t); },
@@ -343,6 +359,7 @@ export async function streamChatAuto({ conversationId, content, model, modo, con
       });
     });
     if (r.abortado) { handlers.onAbort?.(); return; }
+    if (r.incompleto) return; // já avisado via onIncompleto; sem fallback nem onError duplicado
     if (r.ok) {
       // modelo usado de verdade (evento "modelo"/meta) vence o pedido
       // (auto/melhor); sem informação do servidor, fica o pedido e a tela

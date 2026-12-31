@@ -2,6 +2,8 @@ project_id = "rkgwhhtenfozdwzpvxjj"
 
 # verify_jwt espelhando produção (28 funções ACTIVE, conferido em 2026-12-30
 # via Management API): true SOMENTE em agent-exec, email e integracoes.
+# conectores (nova, 2026-12-31, ainda NÃO deployada): true de propósito —
+# adaptadores públicos sem chave atrás de login, não proxy aberto.
 # As demais fazem a própria autenticação (x-session, chave de API, token
 # ops/tick ou sessão do Supabase Auth) e precisam de verify_jwt=false para
 # o gateway não rejeitar o OPTIONS do navegador (sem Authorization) antes
@@ -32,6 +34,9 @@ verify_jwt = false
 
 [functions.chat]
 verify_jwt = false
+
+[functions.conectores]
+verify_jwt = true
 
 [functions.computer]
 verify_jwt = false

@@ -5,6 +5,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import bcrypt from "npm:bcryptjs@2.4.3";
 import { ipDe } from "../_shared/limite.ts";
 import { turnstileValidar } from "../_shared/firebase.ts";
+import { senhaInterna } from "../_shared/senha-interna.ts";
 
 const SUPA_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -110,10 +111,17 @@ Deno.serve(async (req) => {
       const existing = await admin.from("auth_codes").select("id").eq("code_lookup", lookup).maybeSingle();
       if (existing.data) continue;
       const email = `skynet.${lookup.slice(0, 16)}@auth.skynet.chat`;
+      // senhaInterna() satisfaz a política do Auth (minúscula+maiúscula+dígito);
+      // UUID puro é hex minúsculo e era recusado com 422 (ver _shared/senha-interna.ts).
+      // email_confirm: o endereço é sintético, sem caixa postal para confirmar.
       const { data: created, error: uerr } = await admin.auth.admin.createUser({
-        email, password: crypto.randomUUID() + crypto.randomUUID(), email_confirm: false,
+        email, password: senhaInterna(), email_confirm: true,
       });
-      if (uerr || !created?.user) return json(500, { ok: false, error: "user_create" });
+      if (uerr || !created?.user) {
+        // Cliente recebe erro genérico; o motivo real fica no log da função.
+        console.error("auth-code signup user_create", uerr?.status, uerr?.code, uerr?.message);
+        return json(500, { ok: false, error: "user_create", message: "Não foi possível criar a conta agora. Tente novamente em alguns minutos." });
+      }
       const { error: ierr } = await admin.from("auth_codes").insert({
         user_id: created.user.id, email,
         code_hash: bcrypt.hashSync(code, 10),
@@ -121,9 +129,21 @@ Deno.serve(async (req) => {
         code_enc: await aesEncrypt(code),
         recovery_email: recoveryEmail,
       });
-      if (ierr) return json(500, { ok: false, error: "code_store" });
+      if (ierr) {
+        console.error("auth-code signup code_store", ierr.code, ierr.message);
+        // Sem código gravado o usuário sintético é órfão: desfaz para o retry ser limpo.
+        await admin.auth.admin.deleteUser(created.user.id);
+        return json(500, { ok: false, error: "code_store", message: "Não foi possível gerar o código agora. Tente novamente em alguns minutos." });
+      }
       const mint = await mintSession(email);
-      if (mint.error) return json(500, { ok: false, error: mint.error });
+      if (mint.error) {
+        console.error("auth-code signup session", mint.error);
+        // O código nunca chegou ao usuário: desfaz conta e código para não
+        // deixar uma conta inacessível ocupando o lookup.
+        await admin.from("auth_codes").delete().eq("user_id", created.user.id);
+        await admin.auth.admin.deleteUser(created.user.id);
+        return json(500, { ok: false, error: "session_create", message: "Não foi possível iniciar a sessão agora. Tente novamente em alguns minutos." });
+      }
       return json(200, { ok: true, code, session: mint.session });
     }
     return json(500, { ok: false, error: "code_collision" });

@@ -19,16 +19,22 @@ const linha = (extra = {}) => ({
 });
 
 // Cliente Supabase falso: registra a consulta e devolve o combinado.
-function clienteFalso({ linhas = [], erro = null, sessao = { user: { id: "u1" } }, explodir = false } = {}) {
+function clienteFalso({ linhas = [], erro = null, erroNaPagina = null, sessao = { user: { id: "u1" } }, explodir = false } = {}) {
   const chamadas = [];
+  let pagina = 0;
   const consulta = {
     select: (c) => { chamadas.push(["select", c]); return consulta; },
     eq: (c, v) => { chamadas.push(["eq", c, v]); return consulta; },
     order: (c, o) => { chamadas.push(["order", c, o]); return consulta; },
-    limit: (n) => {
-      chamadas.push(["limit", n]);
+    range: (inicio, fim) => {
+      chamadas.push(["range", inicio, fim]);
       if (explodir) return Promise.reject(new Error("rede caiu"));
-      return Promise.resolve({ data: erro ? null : linhas, error: erro });
+      pagina += 1;
+      const erroPagina = erro ?? (erroNaPagina === pagina ? { code: "500", message: "falha" } : null);
+      return Promise.resolve({
+        data: erroPagina ? null : linhas.slice(inicio, fim + 1),
+        error: erroPagina,
+      });
     },
   };
   return {
@@ -162,5 +168,66 @@ describe("patch 2026-12-31: cancelamento no replay", () => {
     const e = linhaParaEvento(linha({ event_type: "agent.cancelled", status: "failed" }));
     expect(e.type).toBe("agent.cancelled");
     expect(e.status).toBe("cancelled");
+  });
+});
+
+describe("auditoria frontend: paginação do replay (>1000 eventos)", () => {
+  const muitasLinhas = (total) => Array.from({ length: total }, (_, i) => linha({
+    event_id: `e${total - i}`,
+    seq: total - i,
+    created_at: new Date(Date.UTC(2026, 11, 30, 12, 0, total - i)).toISOString(),
+  }));
+
+  it("pagina de 1000 em 1000 e devolve todos os 2500, ordenados", async () => {
+    const cliente = clienteFalso({ linhas: muitasLinhas(2500) });
+    const eventos = await buscarHistoricoAtividade({ cliente, conversationId: "c1" });
+    expect(eventos).toHaveLength(2500);
+    expect(eventos[0].event_id).toBe("e1");
+    expect(eventos[2499].event_id).toBe("e2500");
+    expect(cliente.chamadas.filter((c) => c[0] === "range")).toEqual([
+      ["range", 0, 999], ["range", 1000, 1999], ["range", 2000, 2999],
+    ]);
+    // desempate estável da paginação
+    expect(cliente.chamadas).toContainEqual(["order", "event_id", { ascending: false }]);
+  });
+
+  it("respeita o teto total e não pagina além dele", async () => {
+    const cliente = clienteFalso({ linhas: muitasLinhas(2500) });
+    const eventos = await buscarHistoricoAtividade({ cliente, conversationId: "c1", limite: 1500 });
+    expect(eventos).toHaveLength(1500);
+    expect(cliente.chamadas.filter((c) => c[0] === "range")).toEqual([
+      ["range", 0, 999], ["range", 1000, 1499],
+    ]);
+  });
+
+  it("linha repetida entre páginas (offset deslocado) entra uma vez só", async () => {
+    const linhas = muitasLinhas(1001);
+    linhas.splice(1000, 0, linhas[999]); // mesma linha no fim da pág. 1 e início da 2
+    const cliente = clienteFalso({ linhas });
+    const eventos = await buscarHistoricoAtividade({ cliente, conversationId: "c1" });
+    expect(eventos).toHaveLength(1001);
+    expect(new Set(eventos.map((e) => e.event_id)).size).toBe(1001);
+  });
+
+  it("erro numa página seguinte devolve o parcial já lido (fail-soft)", async () => {
+    const cliente = clienteFalso({ linhas: muitasLinhas(2500), erroNaPagina: 2 });
+    const eventos = await buscarHistoricoAtividade({ cliente, conversationId: "c1" });
+    expect(eventos).toHaveLength(1000);
+  });
+});
+
+describe("patch 2026-12-31 (2): message_id quando presente", () => {
+  it("linha com message_id casa direto com a mensagem dona, sem depender de tempo", () => {
+    const mensagens = [
+      { role: "assistant", id: "m-outra", text: "outra", created_at: "2026-12-30T12:00:05.000Z" },
+      { role: "assistant", id: "m-dona", text: "dona", created_at: "2026-12-30T12:00:04.000Z" },
+    ];
+    const r = associarHistoricoMensagens(mensagens, [
+      linha({ message_id: "m-dona" }),
+      linha({ event_id: "e2", message_id: "m-dona", event_type: "agent.completed", status: "completed", seq: 2, created_at: "2026-12-30T12:00:03.000Z" }),
+    ], { conversationId: "c1" });
+    expect(r[1].atividadeEventos.eventos.map((e) => e.event_id)).toEqual(["e1", "e2"]);
+    expect(r[0].atividadeEventos).toBeUndefined();
+    expect(linhaParaEvento(linha({ message_id: "m-dona" })).message_id).toBe("m-dona");
   });
 });
