@@ -1,3 +1,4 @@
+import { gravarLocal } from "../consentimento.js";
 // Registro de widgets do SKYNET: tipos, padrões e validação da spec vinda da IA.
 
 export const TIPOS = {
@@ -253,7 +254,7 @@ export function carregarWidgets(chave) {
 
 export function salvarWidgets(chave, widgets) {
   try {
-    localStorage.setItem(chave, JSON.stringify(widgets));
+    gravarLocal(chave, JSON.stringify(widgets));
     return true;
   } catch {
     return false;

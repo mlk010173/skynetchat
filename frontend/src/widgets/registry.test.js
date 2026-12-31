@@ -62,7 +62,7 @@ describe("daSpec", () => {
 describe("persistência", () => {
   // stub simples: o vitest roda em node, sem localStorage
   beforeEach(() => {
-    const memoria = new Map();
+    const memoria = new Map([["skynet.consentimento.v1", JSON.stringify({ versao: 2, categorias: { essenciais: true, preferencias: true, analiticos: true, marketing: false }, decididoEm: new Date().toISOString(), expiraEm: new Date(Date.now() + 864e5).toISOString(), registro: [] })]]); // aceite de preferencias
     vi.stubGlobal("localStorage", {
       getItem: (k) => (memoria.has(k) ? memoria.get(k) : null),
       setItem: (k, v) => memoria.set(k, String(v)),

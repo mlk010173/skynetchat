@@ -28,8 +28,10 @@ export default function ResetPassword() {
     e?.preventDefault?.();
     if (!podeSalvar) return;
     setBusy(true); setErro("");
-    const r = await definirNovaSenha(senha);
-    setBusy(false);
+    let r;
+    try { r = await definirNovaSenha(senha); }
+    catch { r = { ok: false, erro: "Sem conexão com o servidor. Tente de novo." }; }
+    finally { setBusy(false); }
     if (!r.ok) { setErro(r.erro); return; }
     setPronto(true);
   }

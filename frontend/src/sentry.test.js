@@ -17,3 +17,12 @@ describe("sentry", () => {
     expect(capturarErro(new Error("teste"))).toBe(false);
   });
 });
+
+describe("sentry x consentimento", () => {
+  it("com DSN válido mas sem aceite de analíticos, não inicia nem captura", () => {
+    // ambiente node sem localStorage = sem decisão = analíticos barrado
+    expect(iniciarSentry({ dsn: DSN })).toBe(false);
+    expect(sentryIniciado()).toBe(false);
+    expect(capturarErro(new Error("teste"))).toBe(false);
+  });
+});

@@ -5,6 +5,7 @@ import { Component, useCallback, useEffect, useRef, useState } from "react";
 import ClimaGoogle, { IconeTempo } from "./ClimaGoogle.jsx";
 import { carregarClima, formatarTemperatura, lerPreferenciasClima, tempoDoCodigo } from "./clima-api.js";
 import "./widgets-novos.css";
+import { gravarLocal } from "../consentimento.js";
 
 export const CHAVE_CLIMA_HOME = "skynet.widget.clima.home.v1";
 const ESTADOS = ["aberto", "minimizado", "removido"];
@@ -23,7 +24,7 @@ export function lerEstadoClimaHome() {
 
 export function salvarEstadoClimaHome(patch) {
   const novo = { ...lerEstadoClimaHome(), ...patch };
-  try { globalThis.localStorage?.setItem(CHAVE_CLIMA_HOME, JSON.stringify(novo)); } catch { /* modo privado */ }
+  gravarLocal(CHAVE_CLIMA_HOME, JSON.stringify(novo));
   globalThis.dispatchEvent?.(new CustomEvent("skynet:clima-home", { detail: novo }));
   return novo;
 }

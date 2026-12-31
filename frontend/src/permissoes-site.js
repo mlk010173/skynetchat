@@ -13,6 +13,7 @@
    5. Nada de senha, token de terceiro ou cookie de autenticação de outro
       site é guardado aqui. O registro local é só de uso da permissão.
    ========================================================================== */
+import { gravarLocal } from "./consentimento.js";
 
 export const CHAVE_USO = "skynet.permissoes.uso.v1";
 export const LIMITE_USO = 100;
@@ -244,7 +245,7 @@ export function registrarUso(nome, acao, extra = {}) {
   if (!ls) return entrada;
   try {
     const lista = [...lerRegistroUso(), entrada].slice(-LIMITE_USO);
-    ls.setItem(CHAVE_USO, JSON.stringify(lista));
+    gravarLocal(CHAVE_USO, JSON.stringify(lista), ls);
     evento("skynet:permissoes:uso", entrada);
   } catch {
     /* cota cheia: o registro é diagnóstico, não crítico */
@@ -745,7 +746,7 @@ function gravarLista(chave, lista) {
   const ls = est();
   if (!ls) return false;
   try {
-    ls.setItem(chave, JSON.stringify(lista.slice(0, 200)));
+    gravarLocal(chave, JSON.stringify(lista.slice(0, 200)), ls);
     evento("skynet:sites", { chave, total: lista.length });
     return true;
   } catch {

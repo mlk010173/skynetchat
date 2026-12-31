@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { aplicarTransicao, destinoRetomada, estadoCartao, podeDecidir } from "./permissao-fluxo.js";
+import {
+  aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, rotuloBotaoDecisao,
+} from "./permissao-fluxo.js";
 
 describe("cartão de permissão", () => {
   it("classifica os estados, inclusive sem-id (botão morto de antes)", () => {
@@ -41,6 +43,28 @@ describe("cartão de permissão", () => {
   it("pedido desconhecido não muda a lista (mesma referência)", () => {
     const msgs = [{ role: "assistant", permissao: { id: "p1" } }];
     expect(aplicarTransicao(msgs, "outro", "autorizado")).toBe(msgs);
+  });
+
+  it("feedback imediato cai no botão clicado: negar não vira 'Autorizando…'", () => {
+    const msgs = [{ role: "assistant", permissao: { id: "p1", ferramenta: "imagem" } }];
+    const negando = aplicarTransicao(msgs, "p1", "decidindo", null, "negar")[0].permissao;
+    expect(rotuloBotaoDecisao(negando, false)).toBe("Negando…");
+    expect(rotuloBotaoDecisao(negando, true)).toBe("Autorizar e executar");
+    expect(decisaoEmCurso(negando, false)).toBe(true);
+    expect(decisaoEmCurso(negando, true)).toBe(false);
+    expect(podeDecidir(negando)).toBe(false);
+
+    const autorizando = aplicarTransicao(msgs, "p1", "decidindo", null, "autorizar")[0].permissao;
+    expect(rotuloBotaoDecisao(autorizando, true)).toBe("Autorizando…");
+    expect(rotuloBotaoDecisao(autorizando, false)).toBe("Negar");
+
+    // erro limpa a escolha: botões voltam ao rótulo normal e clicáveis
+    const comErro = aplicarTransicao(
+      [{ role: "assistant", permissao: negando }], "p1", "erro", "Sem conexão.",
+    )[0].permissao;
+    expect(comErro.escolha).toBeNull();
+    expect(rotuloBotaoDecisao(comErro, false)).toBe("Negar");
+    expect(podeDecidir(comErro)).toBe(true);
   });
 
   it("autorizar com chat ocupado enfileira a retomada em vez de descartar", () => {

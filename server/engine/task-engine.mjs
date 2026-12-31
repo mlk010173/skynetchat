@@ -38,6 +38,7 @@ export function criarTaskEngine(opcoes = {}) {
   const aoMudar = opcoes.aoMudar ?? null;
   const maxAtivasPorUsuario = opcoes.maxAtivasPorUsuario ?? 5;
   const maxPassos = opcoes.maxPassos ?? 25;
+  const maxTarefas = opcoes.maxTarefas ?? 200;
 
   const tarefas = new Map(); // id -> tarefa
   const porIdempotencia = new Map(); // `${userId}:${chave}` -> id
@@ -128,6 +129,16 @@ export function criarTaskEngine(opcoes = {}) {
       criadaEm: iso(),
       atualizadaEm: iso(),
     };
+    // Teto de memória: despeja as terminais mais antigas (ativas nunca).
+    // Sem isso o Map só crescia no processo de vida longa do Render.
+    if (tarefas.size >= maxTarefas) {
+      for (const [idAntiga, antiga] of tarefas) {
+        if (tarefas.size < maxTarefas) break;
+        if (!TERMINAIS.has(antiga.estado)) continue;
+        tarefas.delete(idAntiga);
+        if (antiga.idempotencyKey) porIdempotencia.delete(`${antiga.userId}:${antiga.idempotencyKey}`);
+      }
+    }
     tarefas.set(tarefa.id, tarefa);
     if (tarefa.idempotencyKey) porIdempotencia.set(`${userId}:${tarefa.idempotencyKey}`, tarefa.id);
     evento(tarefa, "criada", { passos: passos.length });

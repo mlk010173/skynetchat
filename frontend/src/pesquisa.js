@@ -5,6 +5,8 @@
  * Se um provedor cai, o próximo assume; resultados ficam em cache por 12 min.
  */
 
+import { lancarSeCancelado, sinalComTimeout, dormirCancelavel } from "./conexao.js";
+
 const CACHE = new Map();
 const ttlAtual = () => {
   try {
@@ -21,16 +23,13 @@ const cacheGet = (k) => {
 };
 const cacheSet = (k, v) => CACHE.set(k, { t: Date.now(), v });
 
-async function timed(url, ms) {
-  const ctl = new AbortController();
-  const to = setTimeout(() => ctl.abort(), ms || TIMEOUT);
-  try {
-    const r = await fetch(url, { signal: ctl.signal, mode: 'cors', credentials: 'omit' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return await r.text();
-  } finally {
-    clearTimeout(to);
-  }
+async function timed(url, ms, sinal) {
+  lancarSeCancelado(sinal);
+  const r = await fetch(url, { signal: sinalComTimeout(sinal, ms || TIMEOUT), mode: 'cors', credentials: 'omit' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const texto = await r.text();
+  lancarSeCancelado(sinal); // corpo tardio após cancelar é descartado
+  return texto;
 }
 
 const host = (u) => {
@@ -45,9 +44,17 @@ const fila = [];
 let ativos = 0;
 const MAX_PARALELO = 2;
 
-function naFila(executar) {
+function naFila(executar, sinal) {
   return new Promise((resolve, reject) => {
-    fila.push({ executar, resolve, reject });
+    if (sinal?.aborted) { reject(sinal.reason); return; }
+    const tarefa = { executar, resolve, reject, sinal };
+    const aoAbortar = () => {
+      const i = fila.indexOf(tarefa);
+      if (i >= 0) { fila.splice(i, 1); reject(sinal.reason); } // ainda na fila: nem começa
+    };
+    sinal?.addEventListener("abort", aoAbortar, { once: true });
+    tarefa.desligar = () => sinal?.removeEventListener("abort", aoAbortar);
+    fila.push(tarefa);
     proximo();
   });
 }
@@ -55,25 +62,27 @@ function naFila(executar) {
 function proximo() {
   while (ativos < MAX_PARALELO && fila.length) {
     const tarefa = fila.shift();
+    if (tarefa.sinal?.aborted) { tarefa.desligar?.(); tarefa.reject(tarefa.sinal.reason); continue; }
     ativos++;
     tarefa.executar()
       .then(tarefa.resolve, tarefa.reject)
-      .finally(() => { ativos--; proximo(); });
+      .finally(() => { tarefa.desligar?.(); ativos--; proximo(); });
   }
 }
 
-async function reader(target, tentativa = 1) {
+async function reader(target, tentativa = 1, sinal) {
   return naFila(async () => {
     try {
-      return await timed('https://r.jina.ai/' + target, 15000);
+      return await timed('https://r.jina.ai/' + target, 15000, sinal);
     } catch (e) {
+      lancarSeCancelado(sinal); // cancelado não repete nem vira falha do leitor
       const msg = String(e && e.message || '');
       const podeRepetir = tentativa < 3 && /429|403|50[0-9]|HTTP 4|abort/i.test(msg);
       if (!podeRepetir) throw e;
-      await new Promise((r) => setTimeout(r, 500 * tentativa));
-      return reader(target, tentativa + 1);
+      await dormirCancelavel(500 * tentativa, sinal);
+      return reader(target, tentativa + 1, sinal);
     }
-  });
+  }, sinal);
 }
 
 function decodeDDG(u) {
@@ -118,7 +127,9 @@ function parseEntries(md, decode) {
 const NEWS_DOMAIN = /(g1\.globo|globo\.com|folha\.uol|uol\.com|estadao|oglobo|bbc\.|cnnbrasil|cnn\.com|reuters|apnews|poder360|Metr[oó]poles|veja\.abril|exame|infoMoney|valor\.globo|tecMundo|olharDigital|canaltech|theverge|techcrunch|arstechnica|wired)/i;
 
 /* --------------------------------------------------------------- web */
-async function webRaw(q) {
+async function webRaw(q, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const consulta = clean(q).slice(0, 140);
   const key = 'web:' + consulta.toLowerCase();
   const hit = cacheGet(key);
@@ -126,33 +137,35 @@ async function webRaw(q) {
 
   let out = [];
   try {
-    const md = await reader('https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(consulta));
+    const md = await reader('https://lite.duckduckgo.com/lite/?q=' + encodeURIComponent(consulta), 1, sinal);
     out = parseEntries(md, (u) => decodeDDG(u));
-  } catch (e) {}
+  } catch (e) { lancarSeCancelado(sinal); }
 
   if (out.filter((s) => s.domain && !/duckduckgo/.test(s.domain)).length < 3) {
     try {
-      const md = await reader('https://www.bing.com/search?q=' + encodeURIComponent(consulta));
+      const md = await reader('https://www.bing.com/search?q=' + encodeURIComponent(consulta), 1, sinal);
       const bing = parseEntries(md, (u) => decodeBing(u));
       const seen = new Set(out.map((s) => s.url));
       for (const b of bing) if (!seen.has(b.url) && !/bing\.com/.test(b.domain)) out.push(b);
-    } catch (e) {}
+    } catch (e) { lancarSeCancelado(sinal); }
   }
 
   // Wikipedia entra como reforço confiável (CORS direto, sem proxy)
   try {
-    const w = await wiki(consulta, 3);
+    const w = await wiki(consulta, 3, { signal: sinal });
     const seen = new Set(out.map((s) => s.url));
     for (const it of w) if (!seen.has(it.url)) out.push(it);
-  } catch (e) {}
+  } catch (e) { lancarSeCancelado(sinal); }
 
+  lancarSeCancelado(sinal);
   const seen = new Set();
   const limpo = out.filter((s) => (seen.has(s.url) ? false : seen.add(s.url))).slice(0, 10);
   cacheSet(key, limpo);
   return limpo;
 }
 
-async function wiki(q, limit) {
+async function wiki(q, limit, opcoes = {}) {
+  const sinal = opcoes?.signal;
   const base = 'https://pt.wikipedia.org/w/api.php';
   const u =
     base +
@@ -160,7 +173,7 @@ async function wiki(q, limit) {
     (limit || 3) +
     '&srsearch=' +
     encodeURIComponent(clean(q).slice(0, 120));
-  const j = JSON.parse(await timed(u, 9000));
+  const j = JSON.parse(await timed(u, 9000, sinal));
   return ((j.query && j.query.search) || []).map((s) => ({
     title: s.title,
     url: 'https://pt.wikipedia.org/wiki/' + encodeURIComponent(s.title.replace(/ /g, '_')),
@@ -169,29 +182,34 @@ async function wiki(q, limit) {
   }));
 }
 
-async function resumo(q) {
+async function resumo(q, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const key = 'res:' + clean(q).toLowerCase();
   const hit = cacheGet(key);
   if (hit) return hit;
   try {
-    const busca = await wiki(q, 1);
+    const busca = await wiki(q, 1, { signal: sinal });
     if (!busca.length) return null;
     const title = busca[0].title;
     const u =
       'https://pt.wikipedia.org/w/api.php?action=query&format=json&origin=*&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=' +
       encodeURIComponent(title);
-    const j = JSON.parse(await timed(u, 9000));
+    const j = JSON.parse(await timed(u, 9000, sinal));
     const pages = (j.query && j.query.pages) || {};
     const first = pages[Object.keys(pages)[0]];
     if (!first || !first.extract) return null;
     const out = { titulo: title, texto: clean(first.extract).slice(0, 700), url: busca[0].url };
+    lancarSeCancelado(sinal);
     cacheSet(key, out);
     return out;
-  } catch (e) { return null; }
+  } catch (e) { lancarSeCancelado(sinal); return null; }
 }
 
 /* ----------------------------------------------------------- notícias */
-async function noticias(q) {
+async function noticias(q, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const consulta = clean(q).slice(0, 120);
   const key = 'news:' + consulta.toLowerCase();
   const hit = cacheGet(key);
@@ -204,15 +222,16 @@ async function noticias(q) {
   ];
   for (const t of alvos) {
     try {
-      const md = await reader(t);
+      const md = await reader(t, 1, sinal);
       out = out.concat(parseEntries(md, (u) => decodeDDG(u)));
-    } catch (e) {}
+    } catch (e) { lancarSeCancelado(sinal); }
   }
   if (!out.length) return noticiasFallback(consulta);
 
   const jornal = out.filter((s) => NEWS_DOMAIN.test(s.domain));
   const escolha = (jornal.length >= 3 ? jornal : out).slice(0, 8);
   const vistos = new Set();
+  lancarSeCancelado(sinal);
   const final = escolha.filter((s) => (vistos.has(s.url) ? false : vistos.add(s.url)));
   cacheSet(key, final);
   return final;
@@ -254,7 +273,9 @@ const dur = (s) => {
   return (h ? h + ':' : '') + String(m).padStart(h ? 2 : 1, '0') + ':' + String(r).padStart(2, '0');
 };
 
-async function videos(q) {
+async function videos(q, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const consulta = clean(q).replace(/\b(v[ií]deos?|youtube|assistir|canal)\b/gi, '').trim() || clean(q);
   const key = 'yt:' + consulta.toLowerCase();
   const hit = cacheGet(key);
@@ -263,7 +284,7 @@ async function videos(q) {
   for (const base of PIPED) {
     try {
       const j = JSON.parse(
-        await timed(base + '/search?q=' + encodeURIComponent(consulta) + '&filter=videos', 11000)
+        await timed(base + '/search?q=' + encodeURIComponent(consulta) + '&filter=videos', 11000, sinal)
       );
       const itens = (j.items || [])
         .filter((v) => v.type === 'stream' && v.url)
@@ -284,14 +305,17 @@ async function videos(q) {
           };
         })
         .filter((v) => v.titulo);
+      lancarSeCancelado(sinal); // sem tentar a próxima instância após cancelar
       if (itens.length) { cacheSet(key, itens); return itens; }
-    } catch (e) {}
+    } catch (e) { lancarSeCancelado(sinal); }
   }
   return [];
 }
 
 /* ----------------------------------------------------------- Instagram */
-async function social(q) {
+async function social(q, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const consulta = clean(q)
     .replace(/\b(instagram|insta|reels?|perfis?|perfil|posts?|postagens?|do|da|de|no|na)\b/gi, ' ')
     .replace(/\s+/g, ' ')
@@ -307,9 +331,9 @@ async function social(q) {
   ];
   for (const t of alvos) {
     try {
-      const md = await reader(t);
+      const md = await reader(t, 1, sinal);
       out = out.concat(parseEntries(md, (u) => decodeDDG(u)));
-    } catch (e) {}
+    } catch (e) { lancarSeCancelado(sinal); }
   }
 
   const itens = [];
@@ -344,6 +368,7 @@ async function social(q) {
     }
     if (itens.length >= 6) break;
   }
+  lancarSeCancelado(sinal);
   cacheSet(key, itens);
   return itens;
 }
@@ -365,14 +390,16 @@ const WMO = (code) => {
   return { rotulo: 'trovoadas', icone: 'raio' };
 };
 
-export async function clima(cidade) {
+export async function clima(cidade, opcoes = {}) {
+  const sinal = opcoes?.signal;
+  lancarSeCancelado(sinal);
   const nome = clean(cidade || 'São Paulo').slice(0, 60);
   const key = 'clima:' + nome.toLowerCase();
   const hit = cacheGet(key);
   if (hit) return hit;
   try {
     const g = JSON.parse(
-      await timed('https://geocoding-api.open-meteo.com/v1/search?count=1&language=pt&format=json&name=' + encodeURIComponent(nome), 9000)
+      await timed('https://geocoding-api.open-meteo.com/v1/search?count=1&language=pt&format=json&name=' + encodeURIComponent(nome), 9000, sinal)
     );
     const c = (g.results || [])[0];
     if (!c) return null;
@@ -380,7 +407,7 @@ export async function clima(cidade) {
       'https://api.open-meteo.com/v1/forecast?latitude=' + c.latitude + '&longitude=' + c.longitude +
       '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m' +
       '&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=6';
-    const f = JSON.parse(await timed(u, 9000));
+    const f = JSON.parse(await timed(u, 9000, sinal));
     const atual = f.current || {};
     const cond = WMO(atual.weather_code);
     const dias = ((f.daily && f.daily.time) || []).slice(0, 6).map((t, i) => ({
@@ -400,9 +427,10 @@ export async function clima(cidade) {
       },
       previsao: dias,
     };
+    lancarSeCancelado(sinal);
     cacheSet(key, out);
     return out;
-  } catch (e) { return null; }
+  } catch (e) { lancarSeCancelado(sinal); return null; }
 }
 
 export { webRaw as web, wiki, resumo, noticias, videos, social };

@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import AuthShell from "../components/AuthShell.jsx";
 import { getSession, supabase } from "../lib.js";
 import { MODOS_INTELIGENCIA, lerModoInteligencia, salvarModoInteligencia } from "../inteligencia.js";
+import { gravarLocal } from "../consentimento.js";
 
 /** /settings — preferências reais persistidas no servidor (user_settings). */
 export default function Settings() {
@@ -40,7 +41,7 @@ export default function Settings() {
   function trocarTema(next) {
     setTheme(next);
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("skynet-theme-bg", next);
+    gravarLocal("skynet-theme-bg", next);
     persist({ theme: next });
   }
 

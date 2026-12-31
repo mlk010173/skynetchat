@@ -1,3 +1,5 @@
+import { gravarLocal } from "./consentimento.js";
+import { apagarChaveDoUsuario, chavePorUsuario } from "./dono-local.js";
 // SKYNET · biblioteca de prompts úteis + prompts salvos pelo usuário.
 const CHAVE = "skynet.agente.prompts.v1";
 
@@ -16,7 +18,8 @@ export const PROMPTS_BASE = [
 
 const ler = () => {
   try {
-    const lista = JSON.parse(localStorage.getItem(CHAVE) || "[]");
+    localStorage.removeItem(CHAVE); // legado sem dono: apaga, nunca migra
+    const lista = JSON.parse(localStorage.getItem(chavePorUsuario(CHAVE)) || "[]");
     return Array.isArray(lista) ? lista : [];
   } catch {
     return [];
@@ -25,7 +28,7 @@ const ler = () => {
 
 const gravar = (lista) => {
   try {
-    localStorage.setItem(CHAVE, JSON.stringify(lista.slice(0, 80)));
+    gravarLocal(chavePorUsuario(CHAVE), JSON.stringify(lista.slice(0, 80)));
   } catch {
     /* modo privado */
   }
@@ -49,4 +52,9 @@ export function removerPrompt(id) {
 
 export function todosPrompts() {
   return [...lerPrompts(), ...PROMPTS_BASE];
+}
+
+/** Logout/troca de conta: apaga os dados locais daquele dono (e o legado). */
+export function limparPromptsDoUsuario(dono) {
+  apagarChaveDoUsuario(CHAVE, dono);
 }

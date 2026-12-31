@@ -4,7 +4,7 @@ import PainelCookies, { abrirPreferenciasCookies } from "../components/PainelCoo
 import { DIAS_VALIDADE, exportarMeusDadosJSON } from "../consentimento.js";
 import "../consentimento.css";
 
-const ATUALIZADO_EM = "13 de novembro de 2026";
+const ATUALIZADO_EM = "31 de dezembro de 2026";
 
 function baixar(nome, conteudo) {
   try {
@@ -158,11 +158,11 @@ export default function Privacidade() {
 
         <h2>6. Cookies de terceiros</h2>
         <p>
-          O SKYNETchat não instala pixel de anúncio nem script de analytics por conta própria. Se
-          alguma integração futura fizer isso, ela aparece no inventário com nome, origem e
-          finalidade, e só roda depois que você ligar a categoria correspondente. Chaves que o
-          inventário não reconhece aparecem como terceiro e não identificado, em vez de ficarem
-          escondidas.
+          O SKYNETchat não instala pixel de anúncio. O monitoramento de erros Sentry e o
+          histórico local de performance só funcionam se você ligar a categoria Analíticos;
+          revogar essa categoria para a captura e apaga o histórico local. Sem esse aceite,
+          nenhum erro é enviado ao Sentry e a telemetria do painel fica só na memória da aba.
+          Chaves que o inventário não reconhece aparecem como terceiro e não identificado.
         </p>
 
         <h2>7. Permissões do navegador</h2>
@@ -249,6 +249,9 @@ export default function Privacidade() {
           <button type="button" className="ck-btn ck-pequeno ck-fantasma" onClick={() => abrirPreferenciasCookies("privacidade")}>
             Abrir preferências
           </button>
+          <Link className="ck-link" to="/cookies">
+            Política de cookies
+          </Link>
           <Link className="ck-link" to="/terms">
             Termos de serviço
           </Link>

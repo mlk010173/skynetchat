@@ -17,6 +17,7 @@ const PLACEHOLDERS = [
 import { useAuth } from "../auth.jsx";
 import { api, buscarModelos, buscarTools, getSession, imagemDeResposta, preaquecerAgente, setModelList, streamChatAuto, supabase } from "../lib.js";
 import { responderLocal } from "../fallback.js";
+import { rotuloCota } from "../plano-ui.js";
 import { guardarDossie, lerArquivo, removerDossie, specDoArquivo } from "../historico.js";
 import { resumoComportamento } from "../comportamento.js";
 import { agentGet, askOnce, runTool } from "../lib.js";
@@ -60,9 +61,12 @@ import {
   buscarMensagensConversa, criarControleGeracao, deveRestaurarConversa,
   guardarConversaAtiva, lerConversaAtiva,
 } from "../conversas.js";
-import { aplicarTransicao, destinoRetomada, estadoCartao, podeDecidir } from "../permissao-fluxo.js";
+import { aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, rotuloBotaoDecisao } from "../permissao-fluxo.js";
+import { atualizarMensagemImagem } from "../imagem-estado.js";
+import ImagemGeracao from "../components/ImagemGeracao.jsx";
 import { criarCoalescedor } from "../coalescer.js";
 import { anexosParaEnvio, ehArquivoDeTexto, resumoAnexos } from "../anexos.js";
+import { gravarLocal } from "../consentimento.js";
 import {
   AGENTES, agentePorId, lerAgenteSelecionado, payloadAgente, salvarAgenteSelecionado,
 } from "../agentes.js";
@@ -70,7 +74,6 @@ import {
 // Pesados e fora do caminho inicial: só baixam quando aparecem na tela
 // (banner de cookies, paleta Ctrl+K, player, clima, print ao vivo, zoom).
 // Antes iam todos no chunk inicial do chat (~453KB), mesmo sem uso.
-const BannerCookies = lazy(() => import("../components/BannerCookies.jsx"));
 const Paleta = lazy(() => import("../components/Paleta.jsx"));
 const MediaPlayer = lazy(() => import("../media.jsx"));
 const WidgetChat = lazy(() => import("../widgets/chat-widgets.jsx"));
@@ -167,7 +170,7 @@ export default function Home() {
   });
   const alternarSidebarCompacta = useCallback(() => {
     setSidebarCompacta((v) => {
-      try { localStorage.setItem("skynet-sidebar-compacta", v ? "0" : "1"); } catch { /* sem storage */ }
+      gravarLocal("skynet-sidebar-compacta", v ? "0" : "1");
       return !v;
     });
   }, []);
@@ -206,7 +209,7 @@ export default function Home() {
   const [ph, setPh] = useState(0);
   const [logged, setLogged] = useState(false);
   const navigate = useNavigate();
-  const { usuario: contaAtual, papel: papelConta } = useAuth();
+  const { usuario: contaAtual, papel: papelConta, sair } = useAuth();
   const ehDev = papelConta === "dev";
   // id do usuário atual em ref: o widget precisa ir para a mesma chave que o painel lê
   const usuarioRef = useRef(contaAtual || null);
@@ -231,8 +234,10 @@ export default function Home() {
   const [avancado, setAvancado] = useState({ estado: "ocioso", dados: null, erro: "" });
   const [notaInteligencia, setNotaInteligencia] = useState("");
   const [atrasados, setAtrasados] = useState(0);
-  // Só três modos de inteligência na UI (Automático/Leve/Máximo, aba abaixo
-  // e barra do topo); o legado 4.0/4.5 migra em lerModoInteligencia.
+  // Só três modos de inteligência na UI (Automático/Leve/Máximo), num
+  // seletor único: a aba Inteligência do painel do motor. A barra de
+  // modos duplicada do topo foi removida; o legado 4.0/4.5 migra em
+  // lerModoInteligencia.
   useEffect(() => {
     if (!model) setModel(payloadInteligencia(inteligenciaRef.current, [], null).model);
   }, [model]);
@@ -266,7 +271,7 @@ export default function Home() {
   const alternarTema = useCallback(() => {
     const proximo = document.documentElement.dataset.theme === "white" ? "black" : "white";
     document.documentElement.dataset.theme = proximo;
-    try { localStorage.setItem("skynet-theme-bg", proximo); } catch (e) {}
+    gravarLocal("skynet-theme-bg", proximo);
   }, []);
   const [models, setModels] = useState([]);
   const [toasts, setToasts] = useState([]);
@@ -289,6 +294,13 @@ export default function Home() {
   const [habPacote, setHabPacote] = useState("todos");
   const [plusOpen, setPlusOpen] = useState(false);
   const [limitHit, setLimitHit] = useState(false);
+  const [cotaDia, setCotaDia] = useState(null); // {usado,limite} real do backend (done do chat)
+  useEffect(() => {
+    if (!limitHit) return undefined;
+    const tecla = (e) => { if (e.key === "Escape") setLimitHit(false); };
+    document.addEventListener("keydown", tecla);
+    return () => document.removeEventListener("keydown", tecla);
+  }, [limitHit]);
   const [tools, setTools] = useState([]);
   const [agenteAberto, setAgenteAberto] = useState(null); // "terminal" | "ferramentas" | null
   const [cmd, setCmd] = useState("");
@@ -560,41 +572,88 @@ export default function Home() {
     };
   }, [logged]);
 
-  async function gerarImagem() {
-    if (!imgPrompt || imgPrompt.trim().length < 3 || imgBusy) return;
+  // Pipeline real da imagem mirando a bolha dona (mid), nunca "a última":
+  // skeleton com fase honesta (enviando -> ponte), cancelamento por abort
+  // do fetch em curso e erro com prompt preservado para o retry na bolha.
+  async function executarGeracaoImagem(prompt, mid) {
     const ctl = new AbortController();
     midiaAbortRef.current = ctl;
     setImgBusy(true);
-    setMessages((prev) => [...prev, { role: "user", text: "Criar imagem: " + imgPrompt.trim() }, { role: "assistant", text: "", image: null, imgBusy: true }]);
-    setPlusOpen(false);
+    const inicio = Date.now();
+    const atualizar = (patch) => setMessages((prev) => atualizarMensagemImagem(prev, mid, patch));
+    atualizar({ imagemEstado: "gerando", imagemFase: "enviando", imagemInicio: inicio, imagemErro: null, imagemCodigo: null, imgBusy: true });
     try {
       // nunca chamar o Render direto (ele exige AGENT_TOKEN); usa o backend, que tem fila de provedores
-      let d = await api("imagem", { method: "POST", body: { prompt: imgPrompt.trim() }, signal: ctl.signal }).catch(() => null);
+      let d = await api("imagem", { method: "POST", body: { prompt }, signal: ctl.signal }).catch(() => null);
       if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
       // bloqueado nas Permissões é decisão do dono: não tenta a ponte por trás
       if (d?.codigo === "permissao_bloqueada") {
-        setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: "> " + (d.error || "Geração de imagem bloqueada nas suas Permissões."), imgBusy: false }; return copy; });
-        setImgPrompt(null); setImgBusy(false); return;
+        atualizar({
+          imagemEstado: "erro", imagemCodigo: "permissao_bloqueada", imgBusy: false,
+          imagemErro: d.error || "Geração de imagem bloqueada nas suas Permissões.",
+          text: "> " + (d.error || "Geração de imagem bloqueada nas suas Permissões."),
+        });
+        return;
       }
       if (!d || !d.ok) {
-        const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt: imgPrompt.trim() } }, signal: ctl.signal }).catch(() => null);
+        atualizar({ imagemFase: "ponte" });
+        const ponte = await api("agent", { method: "POST", body: { tool: "imagem", payload: { prompt } }, signal: ctl.signal }).catch(() => null);
         if (ctl.signal.aborted) throw new DOMException("cancelado", "AbortError");
         if (ponte && ponte.ok) d = ponte;
+        else if (ponte && !d) d = ponte;
       }
       const linkImagem = imagemDeResposta(d);
-      setMessages((prev) => {
-        const copy = [...prev];
-        const last = copy[copy.length - 1];
-        if (linkImagem) copy[copy.length - 1] = { ...last, image: linkImagem, text: `Imagem gerada (${d?.provedor || d?.resultado?.provedor || "flux"} · ${d?.modelo || d?.resultado?.modelo || "flux-3"})`, secs: 0, imgBusy: false };
-        else copy[copy.length - 1] = { ...last, text: "> " + (d?.error || d?.erro || d?.resultado?.error || d?.resultado?.erro || "falha ao gerar imagem"), imgBusy: false };
-        return copy;
-      });
+      if (linkImagem) {
+        atualizar({
+          imagemEstado: "pronta", image: linkImagem, imgBusy: false,
+          text: `Imagem gerada (${d?.provedor || d?.resultado?.provedor || "flux"} · ${d?.modelo || d?.resultado?.modelo || "flux-3"})`,
+          secs: Math.max(1, Math.round((Date.now() - inicio) / 1000)),
+        });
+      } else {
+        const erro = d?.error || d?.erro || d?.resultado?.error || d?.resultado?.erro || "Falha ao gerar imagem.";
+        atualizar({ imagemEstado: "erro", imagemErro: erro, text: "> " + erro, imgBusy: false });
+      }
     } catch (e) {
       const cancelada = ctl.signal.aborted || e?.name === "AbortError";
-      setMessages((prev) => { const copy = [...prev]; copy[copy.length - 1] = { ...copy[copy.length - 1], text: cancelada ? "Geração de imagem cancelada." : "> agente indisponível (dormindo no plano free — tente de novo em 1 min)", imgBusy: false, cancelada }; return copy; });
+      atualizar(cancelada
+        ? { imagemEstado: "cancelada", text: "Geração de imagem cancelada.", imgBusy: false, cancelada: true }
+        : {
+          imagemEstado: "erro", imgBusy: false,
+          imagemErro: "Agente indisponível (dormindo no plano free — tente de novo em 1 min).",
+          text: "> agente indisponível (dormindo no plano free — tente de novo em 1 min)",
+        });
+    } finally {
+      // só a geração atual desliga o "gerando": cancelar e já gerar outra
+      // não pode fazer esta apagar o estado da nova
+      if (midiaAbortRef.current === ctl) {
+        midiaAbortRef.current = null;
+        setImgBusy(false);
+      }
     }
+  }
+
+  async function gerarImagem() {
+    if (!imgPrompt || imgPrompt.trim().length < 3 || imgBusy) return;
+    const prompt = imgPrompt.trim();
+    const mid = "img-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    setMessages((prev) => [...prev,
+      { role: "user", text: "Criar imagem: " + prompt },
+      { role: "assistant", mid, text: "", image: null, imgBusy: true, imagemEstado: "gerando", imagemFase: "enviando", imagemPrompt: prompt, imagemInicio: Date.now() },
+    ]);
+    setPlusOpen(false);
     setImgPrompt(null);
-    setImgBusy(false);
+    await executarGeracaoImagem(prompt, mid);
+  }
+
+  // Retry na própria bolha: mesmo prompt, mesma mensagem, sem duplicar o pedido
+  function retentarImagem(message) {
+    if (imgBusy || !message?.mid || !message?.imagemPrompt) return;
+    void executarGeracaoImagem(message.imagemPrompt, message.mid);
+  }
+
+  // Cancelar na bolha aborta o fetch em curso (a ponte nem é tentada depois)
+  function cancelarImagem() {
+    midiaAbortRef.current?.abort();
   }
 
   async function gerarVideo() {
@@ -738,6 +797,15 @@ export default function Home() {
     ]);
     gerenteRef.current = criarGerenciador();
     const geracao = geracaoRef.current.iniciar();
+    // Um AbortController por envio, criado ANTES de pesquisa/navegação:
+    // parar aborta tudo (artefato, fontes, agente, chat) com o mesmo sinal.
+    // Antes o controlador nascia só antes do stream — cancelar durante a
+    // navegação/pesquisa não impedia a entrega tardia.
+    if (!opcoes.continuar || !abortRef.current || abortRef.current.signal.aborted) {
+      abortRef.current?.abort();
+      abortRef.current = new AbortController();
+    }
+    const sinalEnvio = abortRef.current.signal;
     busyRef.current = true;
     setBusy(true);
     canceladoRef.current = false;
@@ -750,9 +818,10 @@ export default function Home() {
     // marca ESTA pesquisa para sempre, e aoPasso/.then descartam o resultado
     // tardio em vez de entregá-lo sobre a mensagem cancelada.
     const tokenPesquisa = { cancelada: false };
+    sinalEnvio.addEventListener("abort", () => { tokenPesquisa.cancelada = true; }, { once: true });
     pesquisaTokenRef.current = tokenPesquisa;
     const aoPasso = (estado) => {
-      if (tokenPesquisa.cancelada) return;
+      if (tokenPesquisa.cancelada || sinalEnvio.aborted) return;
       setMessages((prev) => {
         const idx = prev.findIndex((m) => m.mid === mid);
         if (idx < 0) return prev;
@@ -772,9 +841,9 @@ export default function Home() {
     const sobreOAgente = /\b(o que voc[eê]|voc[eê] (acha|prefere|consegue)|quem [eé] voc[eê]|em \d+ linhas|explique em)\b/i.test(text);
     const valeAPenaPesquisar = lerConfig().autoArtefato !== false && !conversaCurta && !sobreOAgente;
     if (valeAPenaPesquisar) import("../artefatos.jsx")
-      .then((m) => m.montarArtefato(text, { imagens: anexos, aoPasso }))
+      .then((m) => m.montarArtefato(text, { imagens: anexos, aoPasso, signal: sinalEnvio }))
       .then((specs) => {
-        if (tokenPesquisa.cancelada) return; // cancelada: não entrega, não guarda dossiê, não fundamenta
+        if (tokenPesquisa.cancelada || sinalEnvio.aborted) return; // cancelada: não entrega, não guarda dossiê, não fundamenta
         specsPesquisa = specs || null;
         setMessages((prev) => {
           const idx = prev.findIndex((m) => m.mid === mid);
@@ -825,12 +894,12 @@ export default function Home() {
       let lido = null;
       try {
         if (!alvoFinal) {
-          const busca = await api("agent", { method: "POST", body: { tool: "web_pesquisar", payload: { consulta: text.slice(0, 120) } } });
+          const busca = await api("agent", { method: "POST", signal: sinalEnvio, body: { tool: "web_pesquisar", payload: { consulta: text.slice(0, 120) } } });
           const primeiro = (busca?.resultados || [])[0];
           if (primeiro?.url) alvoFinal = primeiro.url;
         }
         if (alvoFinal) {
-          lido = await api("agent", { method: "POST", body: { tool: "abrir", payload: { url: alvoFinal } } });
+          lido = await api("agent", { method: "POST", signal: sinalEnvio, body: { tool: "abrir", payload: { url: alvoFinal } } });
         }
       } catch { /* segue sem navegacao */ }
       const pag = lido?.resultado ?? lido ?? {};
@@ -854,6 +923,24 @@ export default function Home() {
       });
       if (util) conteudo = `${text}\n\nConteudo lido agora de ${alvoFinal}:\n${trecho.slice(0, 2400)}`;
     }
+    if (sinalEnvio.aborted) {
+      // Cancelou durante a navegação: não abre stream novo nem entrega nada.
+      setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid);
+        if (i < 0) return prev;
+        const copy = [...prev];
+        copy[i] = {
+          ...copy[i], cancelada: true, incompleto: true,
+          estadoPesquisa: { ...(copy[i].estadoPesquisa || {}), carregando: false, cancelada: true },
+          artefatos: (copy[i].artefatos || []).map((a) =>
+            a.tipo === "pesquisa" && a.carregando ? { ...a, subtitulo: "cancelada", carregando: false } : a),
+          erroStream: "Você interrompeu esta tarefa.",
+          passos: cancelarPassos(copy[i].passos || []),
+        };
+        return copy;
+      });
+      return false;
+    }
 
     const camada = camadaDeComportamento(
       cfgNow,
@@ -870,7 +957,7 @@ export default function Home() {
     // quando o modelo diz que não tem acesso, mas a pesquisa trouxe fontes reais,
     // a resposta é refeita com base no que foi lido agora (com citação numerada)
     const talvezFundamentar = async () => {
-      if (fundamentou || !specsPesquisa || canceladoRef.current || stream1Ativo) return;
+      if (fundamentou || !specsPesquisa || canceladoRef.current || sinalEnvio.aborted || stream1Ativo) return;
       const noticias = specsPesquisa.find((x) => x.tipo === "noticias");
       const dossie = specsPesquisa.find((x) => x.tipo === "fontes");
       // notícias primeiro (têm data e veículo), depois o dossiê de páginas lidas
@@ -899,6 +986,7 @@ export default function Home() {
       // espera o fim do primeiro stream encerrar o estado de envio, senão o
       // segundo pedido herdaria busy=false e o botão de parar não apareceria
       await new Promise((r) => setTimeout(r, 60));
+      if (sinalEnvio.aborted) return; // cancelou na espera: não fundamenta
       const contexto = itens.map((f, i) => {
         const dominio = (() => { try { return new URL(f.url).hostname.replace(/^www\./, ""); } catch { return ""; } })();
         const trecho = String(f.trecho || f.resumo || "").replace(/\s+/g, " ").slice(0, 600);
@@ -919,7 +1007,7 @@ export default function Home() {
         copy[i] = { ...copy[i], text: copy[i].text + delta };
         return copy;
       }) });
-      await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: abortRef.current?.signal }, {
+      await streamChatAuto({ conversationId: convIdRef.current, content: pedido, model: pref.model, modo: pref.modo, signal: sinalEnvio }, {
         // a resposta fundamentada é uma execução real: sem onAtividade os
         // eventos dela eram descartados e só apareciam (talvez) no replay
         onAtividade: (ev) => setMessages((prev) => {
@@ -933,14 +1021,14 @@ export default function Home() {
           return copy;
         }),
         onDelta: (delta) => coalescedorFund.empurrar(delta),
-        onDone: () => { coalescedorFund.flush(); setMessages((prev) => {
+        onDone: () => { if (sinalEnvio.aborted) return; coalescedorFund.flush(); setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
           const copy = [...prev];
           copy[i] = { ...copy[i], secs: Math.max(1, Math.round((Date.now() - copy[i].started) / 1000)) };
           return copy;
         }); },
-        onError: () => { coalescedorFund.flush(); setMessages((prev) => {
+        onError: () => { if (sinalEnvio.aborted) return; coalescedorFund.flush(); setMessages((prev) => {
           const i = prev.findIndex((m) => m.mid === mid2);
           if (i < 0) return prev;
           const copy = [...prev];
@@ -951,14 +1039,11 @@ export default function Home() {
       if (geracaoRef.current.ehAtual(geracao)) { busyRef.current = false; setBusy(false); }
     };
 
-    if (!opcoes.continuar) {
-      abortRef.current?.abort();
-      abortRef.current = new AbortController();
-    }
     // Deltas coalescidos (50ms): token a token re-renderizava a conversa
     // inteira; agora a tela atualiza no máximo 20x/s e o flush nos fins
     // (done/erro/incompleto/abort) entrega o resto sem perder texto.
     const aplicarDelta = (delta) => {
+      if (sinalEnvio.aborted) return; // delta tardio após cancelar é descartado
       textoResposta += delta;
       setMessages((prev) => {
         const i = prev.findIndex((m) => m.mid === mid);
@@ -975,7 +1060,7 @@ export default function Home() {
     const coalescedor = criarCoalescedor({ intervaloMs: 50, aoEntregar: aplicarDelta });
     await streamChatAuto({
       conversationId: convIdRef.current, content: conteudo, model: pref.model, modo: pref.modo,
-      continuar: opcoes.continuar, signal: abortRef.current?.signal,
+      continuar: opcoes.continuar, signal: sinalEnvio,
       anexos: anexosPayload,
       ferramenta: ferramentaPayload ? { nome: ferramentaPayload.nome, args: ferramentaPayload.args ?? {} } : null,
       agente: agentePayload,
@@ -1228,6 +1313,7 @@ export default function Home() {
       }),
       onDelta: (delta) => coalescedor.empurrar(delta),
       onDone: (info) => {
+        if (info.cota) setCotaDia(info.cota);
         coalescedor.flush();
         if (info.conversationId) definirConvId(info.conversationId);
         stream1Ativo = false;
@@ -1317,6 +1403,7 @@ export default function Home() {
         void replayAtividade(convIdRef.current);
       },
       onError: async (message) => {
+        if (sinalEnvio.aborted) return; // cancelado nunca vira erro/resposta local
         coalescedor.flush();
         const aviso = `> O servidor do chat não respondeu (${String(message || "erro").slice(0, 60)}). Montando a resposta aqui no navegador com as fontes reais…`;
         setMessages((prev) => {
@@ -1349,7 +1436,8 @@ export default function Home() {
           return copy;
         });
         try {
-          const { texto, dossie } = await responderLocal(text);
+          const { texto, dossie } = await responderLocal(text, undefined, { signal: sinalEnvio });
+          if (sinalEnvio.aborted) return;
           const spec = {
             tipo: "fontes",
             titulo: `Dossiê · ${String(text).slice(0, 46)}`,
@@ -1374,6 +1462,7 @@ export default function Home() {
             return copy;
           });
         } catch {
+          if (sinalEnvio.aborted) return; // pesquisa local cancelada: mantém o cancelado
           setMessages((prev) => {
             const copy = [...prev];
             const last = copy[copy.length - 1];
@@ -1745,7 +1834,8 @@ export default function Home() {
       return;
     }
     if (!podeDecidir(perm)) return; // já decidindo/resolvido: duplo clique não repete
-    setMessages((prev) => aplicarTransicao(prev, perm.id, "decidindo"));
+    // feedback imediato no clique: estado + escolha antes de qualquer rede
+    setMessages((prev) => aplicarTransicao(prev, perm.id, "decidindo", null, autorizar ? "autorizar" : "negar"));
     let r;
     try {
       r = await api("permissoes?action=decidir", { method: "POST", body: { id: perm.id, autorizar } });
@@ -1798,10 +1888,9 @@ export default function Home() {
 
   return (
     <div className={`app${sidebarCompacta ? " sidebar-compacta" : ""}`}>
-      <Suspense fallback={null}><BannerCookies /></Suspense>
       <Sidebar
         open={open} onClose={() => setOpen(false)} active={active} onSelect={pick}
-        logged={logged} onLogout={async () => { await supabase.auth.signOut(); definirConvId(null); setMessages([]); setLogged(false); setActive("Novo chat"); say("Sessão encerrada."); }}
+        logged={logged} onLogout={async () => { try { await sair(); } finally { definirConvId(null); setMessages([]); setLogged(false); setActive("Novo chat"); say("Sessão encerrada. Memória local apagada deste navegador."); } }}
         say={say}
         onOpenConv={async (id) => {
           // trocar de conversa gerando: para antes, senão o stream antigo
@@ -1906,7 +1995,7 @@ export default function Home() {
                 onClick={() => {
                   const next = document.documentElement.dataset.theme === "white" ? "black" : "white";
                   document.documentElement.dataset.theme = next;
-                  localStorage.setItem("skynet-theme-bg", next);
+                  gravarLocal("skynet-theme-bg", next);
                   setOpcoesOpen(false);
                 }}
               >
@@ -1936,26 +2025,6 @@ export default function Home() {
         onDragLeave={(e) => { if (e.currentTarget === e.target) setArrastando(false); }}
         onDrop={aoSoltar}
       >
-          <section className="modo-barra" aria-label="Modo de inteligência">
-            <div className="modo-switch" role="group" aria-label="Automático, Leve ou Máximo">
-              {MODOS_INTELIGENCIA.map((m) => (
-                <button
-                  key={m.id} type="button"
-                  className={inteligencia === m.id ? "ativo" : ""}
-                  aria-pressed={inteligencia === m.id}
-                  onClick={() => trocarInteligencia(m.id)}
-                  title={m.desc}
-                >
-                  <b>{m.rotulo}</b>
-                </button>
-              ))}
-            </div>
-            <span className="modo-nota">
-              {inteligencia === "especifico"
-                ? `modelo fixado: ${labelFor(model)} (área avançada)`
-                : MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.desc}
-            </span>
-          </section>
         {carregandoConversa ? (
           <section className="thread" aria-label="Carregando conversa">
             <SkeletonLoader linhas={4} rotulo="Carregando conversa…" />
@@ -1988,7 +2057,7 @@ export default function Home() {
             </div>
             {climaHome.posicao === "depois" ? <ClimaHome /> : null}
             <RestaurarClima />
-            <p className="hero-dica">Enter envia · Shift+Enter quebra linha · tudo roda com o modelo escolhido pelo roteador do servidor</p>
+            <p className="hero-dica">Enter envia · Shift+Enter quebra linha · plano gratuito: até 40 mensagens/dia · SKYNETchat em ALPHA (teste ativo, pode falhar)</p>
           </section>
         ) : (
           <section className="thread">
@@ -2162,6 +2231,13 @@ export default function Home() {
                       );
                     })()}
                     {message.image && <img src={message.image} alt="imagem gerada" className="gen-img" />}
+                    {message.imagemEstado && message.imagemEstado !== "pronta" && (
+                      <ImagemGeracao
+                        message={message}
+                        aoCancelar={cancelarImagem}
+                        aoRetentar={() => retentarImagem(message)}
+                      />
+                    )}
                     {message.video && <video src={message.video} controls playsInline className="gen-video" />}
                     {message.anexos && message.anexos.length > 0 && (
                       <div className="bubble-prints">
@@ -2199,7 +2275,7 @@ export default function Home() {
                     {message.permissao && (() => {
                       const estadoPerm = estadoCartao(message.permissao);
                       return (
-                      <div className="perm-card" data-estado={estadoPerm}>
+                      <div className="perm-card" data-estado={estadoPerm} aria-busy={estadoPerm === "decidindo"}>
                         <div className="perm-card-topo">
                           <strong>{estadoPerm === "autorizado" ? "Autorizado" : estadoPerm === "negado" ? "Pedido negado" : "Autorização necessária"}</strong>
                           <span>{message.permissao.rotulo || message.permissao.ferramenta}</span>
@@ -2208,19 +2284,26 @@ export default function Home() {
                         {estadoPerm === "sem-id" && (
                           <p className="perm-erro" role="alert">Não consegui registrar este pedido no servidor, então não há o que autorizar aqui. Peça de novo no chat.</p>
                         )}
-                        {estadoPerm === "erro" && (
-                          <p className="perm-erro" role="alert">{message.permissao.erroDecisao}</p>
-                        )}
                         {(estadoPerm === "pendente" || estadoPerm === "erro" || estadoPerm === "decidindo") && (
                         <div className="perm-card-acoes">
-                          <button type="button" className="perm-ok" disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, true)}>
-                            {estadoPerm === "decidindo" ? "Registrando…" : "Autorizar e executar"}
+                          <button type="button" className="perm-ok" disabled={estadoPerm === "decidindo"} aria-disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, true)}>
+                            {decisaoEmCurso(message.permissao, true) && <span className="perm-spinner" aria-hidden="true" />}
+                            {rotuloBotaoDecisao(message.permissao, true)}
                           </button>
-                          <button type="button" className="perm-no" disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, false)}>
-                            Negar
+                          <button type="button" className="perm-no" disabled={estadoPerm === "decidindo"} aria-disabled={estadoPerm === "decidindo"} onClick={() => autorizarPermissao(message.permissao, false)}>
+                            {decisaoEmCurso(message.permissao, false) && <span className="perm-spinner" aria-hidden="true" />}
+                            {rotuloBotaoDecisao(message.permissao, false)}
                           </button>
                           <a className="perm-link" href="#/permissoes">Permissões</a>
                         </div>
+                        )}
+                        {estadoPerm === "decidindo" && (
+                          <p className="perm-decidindo" role="status">
+                            {message.permissao.escolha === "negar" ? "Registrando a negação…" : "Registrando a autorização…"}
+                          </p>
+                        )}
+                        {estadoPerm === "erro" && (
+                          <p className="perm-erro" role="alert">{message.permissao.erroDecisao} Toque de novo para tentar.</p>
                         )}
                         {estadoPerm === "autorizado" && <p className="perm-resolvido">Retomando a execução…</p>}
                         {estadoPerm === "negado" && <p className="perm-resolvido">Nada foi executado.</p>}
@@ -2310,7 +2393,7 @@ export default function Home() {
                         aviso={message.midia.aviso}
                       /></Suspense>
                     )}
-                    {message.image && !message.text ? null : (
+                    {(message.image && !message.text) || ["gerando", "erro", "cancelada"].includes(message.imagemEstado) ? null : (
                       separarArtefatos(message.text || "").map((parte, pi) =>
                         parte.tipo === "artefato" ? (
                           <Suspense key={"a" + pi} fallback={null}><Artefato spec={parte.spec} /></Suspense>
@@ -2428,6 +2511,12 @@ export default function Home() {
         <span>{barraAgente.memoria}</span>
         <span className="barra-sep">·</span>
         <span>{barraAgente.arquivo} no arquivo</span>
+        {rotuloCota({ logged, plano: ehDev ? { role: "dev" } : null, cota: cotaDia }) ? (
+          <>
+            <span className="barra-sep">·</span>
+            <span className="barra-cota">{rotuloCota({ logged, plano: ehDev ? { role: "dev" } : null, cota: cotaDia })}</span>
+          </>
+        ) : null}
         <button
           type="button"
           className="barra-densidade"
