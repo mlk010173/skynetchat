@@ -22,6 +22,10 @@ import { ehErroPayloadAusente, resumoErroBanco } from "../_shared/mensagens.ts";
 import {
   criarControlePlanning, criarPersistenciaSegundoPlano, decidirEventoModelo,
 } from "../_shared/atividade-emissor.ts";
+import {
+  APELIDOS_DE_FERRAMENTA, criarEmissorLimpo, FERRAMENTAS_DO_MODELO,
+  lerChamadasDoModelo, limparTextoModelo,
+} from "../_shared/modelo-ferramenta.ts";
 
 // protege contra duplo clique/retry imediato dentro do mesmo isolate (120s)
 const EXECUCOES = new RegistroIdempotencia(120_000, 500);
@@ -103,7 +107,7 @@ interface DetectedTool {
 
 function resumoDoPedido(tool: DetectedTool): string {
   const p = tool.payload as Record<string, unknown> | undefined;
-  const alvo = String(p?.query ?? p?.url ?? p?.prompt ?? p?.expressao ?? p?.cidade ?? "");
+  const alvo = String(p?.consulta ?? p?.query ?? p?.url ?? p?.prompt ?? p?.expressao ?? p?.cidade ?? "");
   return alvo ? `${tool.name === "abrir" ? "abrindo" : "consultando"}: ${alvo.slice(0, 90)}` : "";
 }
 
@@ -143,88 +147,6 @@ function resumirResultado(nome: string, r: unknown): string {
   if (nome === "imagem") return `imagem ${String(d.provedor ?? d.modelo ?? "")}`.slice(0, 80);
   if (nome === "habilidade") return d.ok ? `${d.nome ?? d.skill}: ${String(d.detalhe ?? d.resultado ?? "")}`.slice(0, 160) : String(d.erro ?? "habilidade não encontrada").slice(0, 120);
   return JSON.stringify(d).slice(0, 150);
-}
-
-// ---------------------------------------------------------------------------
-// Chamada de ferramenta no formato do próprio modelo.
-// Alguns modelos pequenos, quando não recebem "tools" no corpo da requisição,
-// escrevem o pedido em XML dentro do texto: <tool_call><tool_name>buscar_web
-// </tool_name><arg_key>consulta</arg_key><arg_value>...</arg_value></tool_call>
-// Isso NÃO pode vazar para a tela e também não pode ser ignorado: aqui a gente
-// lê, executa de verdade e devolve o resultado ao modelo.
-const APELIDOS_DE_FERRAMENTA: Record<string, string> = {
-  buscar_web: "web_pesquisar",
-  buscar_site: "web_pesquisar",
-  web_search: "web_pesquisar",
-  search_web: "web_pesquisar",
-  google_search: "web_pesquisar",
-  pesquisar_web: "web_pesquisar",
-  pesquisar: "web_pesquisar",
-  abrir_url: "abrir",
-  open_url: "abrir",
-  navegar: "abrir",
-  browse: "abrir",
-  gerar_imagem: "imagem",
-  generate_image: "imagem",
-  previsao_tempo: "clima",
-  weather: "clima",
-  tempo_agora: "clima",
-  cotacao: "moeda",
-  exchange_rate: "moeda",
-  calculadora: "calcular",
-};
-
-// Só ferramentas de leitura/geração entram por aqui. Ação sensível continua
-// exigindo o fluxo de permissão normal (detectTools + cartão de autorização).
-const FERRAMENTAS_DO_MODELO = ["web_pesquisar", "abrir", "clima", "hora", "calcular", "moeda", "imagem", "github"];
-
-export function lerChamadasDoModelo(texto: string): { nome: string; args: Record<string, string> }[] {
-  const out: { nome: string; args: Record<string, string> }[] = [];
-  const blocos = String(texto ?? "").match(/<(tool_call|tool_use|function_call)>[\s\S]*?<\/\1>/gi) ?? [];
-  for (const b of blocos) {
-    const nome = (
-      b.match(/<tool_name>([\s\S]*?)<\/tool_name>/i)?.[1] ??
-      b.match(/<(?:tool_call|tool_use|function_call)>\s*([A-Za-z0-9_.-]+)/i)?.[1] ??
-      ""
-    ).trim().toLowerCase();
-    const args: Record<string, string> = {};
-    const re = /<arg_key>([\s\S]*?)<\/arg_key>\s*<arg_value>([\s\S]*?)<\/arg_value>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(b))) args[m[1].trim()] = m[2].trim();
-    if (nome) out.push({ nome, args });
-  }
-  return out;
-}
-
-// Emissor que nunca deixa markup de ferramenta chegar ao usuário.
-// Streama por diferença: acumula o bruto, limpa e emite apenas o que cresceu.
-export function criarEmissorLimpo(emitir: (t: string) => void) {
-  let cru = "";
-  let emitido = "";
-  const limpar = (s: string) => {
-    let t = s;
-    t = t.replace(/<(tool_call|tool_use|function_call)>[\s\S]*?<\/\1>/gi, "");
-    // bloco aberto e ainda não fechado: esconde da abertura até o fim
-    t = t.replace(/<(tool_call|tool_use|function_call)>[\s\S]*$/i, "");
-    t = t.replace(/<\/?(tool_call|tool_use|function_call|tool_name|arg_key|arg_value|arg_name|parameter)\b[^>]*>/gi, "");
-    return t;
-  };
-  return {
-    push(delta: string) {
-      cru += delta;
-      const limpo = limpar(cru);
-      if (limpo.length > emitido.length) {
-        emitir(limpo.slice(emitido.length));
-        emitido = limpo;
-      }
-    },
-    get texto() {
-      return limpar(cru).trim();
-    },
-    get bruto() {
-      return cru;
-    },
-  };
 }
 
 function detectTools(text: string): DetectedTool[] {
@@ -1046,11 +968,17 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       signal: ctrl.signal,
     });
     clearTimeout(timer);
-    if (!res.ok) return { ok: false, error: "pesquisa indisponível agora" };
-    return await res.json().catch(() => ({ ok: false, error: "pesquisa indisponível agora" }));
+    const corpo = await res.json().catch(() => null);
+    if (!res.ok) {
+      // Preserva o motivo real (ex.: "divisão por zero") e nomeia a
+      // ferramenta certa — antes tudo virava "pesquisa indisponível".
+      const motivo = String(corpo?.erro ?? corpo?.error ?? "").slice(0, 160);
+      return { ok: false, error: motivo || `${rotuloFerramenta(tool.name)} indisponível agora` };
+    }
+    return corpo ?? { ok: false, error: `${rotuloFerramenta(tool.name)} indisponível agora` };
   } catch {
     clearTimeout(timer);
-    return { ok: false, error: "pesquisa indisponível agora" };
+    return { ok: false, error: `${rotuloFerramenta(tool.name)} indisponível agora` };
   }
 }
 
@@ -1724,6 +1652,12 @@ Deno.serve(async (req) => {
   // ReadableStream chama o emissor registrado dentro de start() para persistir
   // agent.cancelled. Nada é enfileirado num stream já cancelado.
   let aoCancelarStream: (() => Promise<void> | void) | null = null;
+  // Cliente cancelou/desconectou: a geração para e NADA é persistido como
+  // resposta depois disso. Sem esta flag, o start() continuava em segundo
+  // plano, gravava a resposta completa e o histórico mostrava "cancelado"
+  // com resposta entregue (terminal contraditório, reteste 2026-12-31).
+  let streamCancelado = false;
+  let abortarGeracao: (() => void) | null = null;
 
   // ---- streaming da resposta (SSE) ----
   const stream = new ReadableStream({
@@ -1738,6 +1672,11 @@ Deno.serve(async (req) => {
       // Contrato completo em docs/agent-activity-ui.md.
       let seqAtividade = 0;
       let atividadeFinalizada = false;
+      // Etapas reais que falharam sem recuperação posterior: o terminal
+      // completed carrega a contagem p/ a UI não mostrar "concluído 100%"
+      // (divisão por zero/câmbio). Ferramenta real concluída depois da
+      // falha é recuperação e zera a contagem.
+      let etapasComErroExecucao = 0;
       // agent.planning único por execução (plano/pensando/retomando não
       // duplicam) e persistência registrada via waitUntil: sem isso o
       // isolate podia morrer ao fechar o stream e perder o evento
@@ -1803,6 +1742,8 @@ Deno.serve(async (req) => {
         } catch { return null; }
       };
       aoCancelarStream = () => {
+        streamCancelado = true;
+        try { abortarGeracao?.(); } catch { /* geração já encerrada */ }
         if (atividadeFinalizada) return;
         atividadeFinalizada = true;
         enviaAtividade({
@@ -1905,6 +1846,7 @@ Deno.serve(async (req) => {
             icon: icone, metadata,
           });
         } else if (estado === "concluida" || estado === "concluido") {
+          if (ferramenta !== "conferindo") etapasComErroExecucao = 0; // recuperação real
           enviaAtividade({
             type: `${prefixo}.completed`, status: "completed", title: titulo,
             message: ms !== undefined
@@ -1913,9 +1855,16 @@ Deno.serve(async (req) => {
             icon: icone, metadata,
           });
         } else if (estado === "falhou" || estado === "falha" || o.erro) {
+          // A explicação (o.erro/o.detalhe, ex.: "divisão por zero") tem
+          // que chegar ao feed: antes era descartada e sobrava só
+          // "Falhou", sem motivo, no item e no replay persistido.
+          // "conferindo" falhando é retry de texto, não etapa com erro.
+          const motivo = String(o.erro ?? o.detalhe ?? "").slice(0, 160);
+          if (ferramenta !== "conferindo") etapasComErroExecucao++;
           enviaAtividade({
             type: `${prefixo}.failed`, status: "failed", title: titulo,
-            message: "Falhou", icon: "error", metadata,
+            message: motivo || "Falhou", icon: "error",
+            metadata: { ...metadata, ...(motivo ? { erro: motivo } : {}) },
           });
         }
         // estado desconhecido: nenhum evento inventado
@@ -1939,11 +1888,18 @@ Deno.serve(async (req) => {
             item: { type: "tool_call", name: String(o.ferramenta ?? o.tool ?? "ferramenta") },
           });
         }
-        controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
+        if (!streamCancelado) {
+          try {
+            controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
+          } catch { /* stream fechado */ }
+        }
         atividadeDaEtapa(o);
       };
       const enviaModelo = (modelo: string, tentativas: string[], origem?: string | null) => {
-        controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
+        if (streamCancelado) return;
+        try {
+          controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
+        } catch { /* stream fechado */ }
         // model.fallback só com origem/destino reais e distintos (hedge
         // vencido pelo 1º lançado é selected; sem vencedor/"auto" não
         // emite evento inventado). Ver _shared/atividade-emissor.ts.
@@ -1953,15 +1909,20 @@ Deno.serve(async (req) => {
         }
       };
       const enviaTexto = (d: string) => {
+        if (streamCancelado) return; // cliente foi embora: nada mais sai
         enviaEvento("response.output_text.delta", { delta: d, output_index: 0, content_index: 0 });
-        controller.enqueue(legado ? sse({ delta: d }) : tTexto(d));
+        try { controller.enqueue(legado ? sse({ delta: d }) : tTexto(d)); } catch { /* stream fechado */ }
       };
       const enviaRaciocinio = (t: string) => {
+        if (streamCancelado) return;
         // o provedor entrega um resumo do raciocínio; tratamos como reasoning_summary
         enviaEvento("response.reasoning_summary_text.delta", { delta: t, summary_index: 0 });
-        controller.enqueue(legado ? sse({ raciocinio: t }) : tDados({ tipo: "raciocinio", texto: t }));
+        try {
+          controller.enqueue(legado ? sse({ raciocinio: t }) : tDados({ tipo: "raciocinio", texto: t }));
+        } catch { /* stream fechado */ }
       };
       const enviaErro = (e: string) => {
+        if (streamCancelado) return; // cancelado nunca vira falhou
         if (execucaoCliente) EXECUCOES.liberar(execucaoCliente); // falhou sem resposta: pode reenviar
         metricas.registrar({ operacao: "chat", ok: false, duracaoMs: Date.now() - inicioRequisicao });
         registrarLog({
@@ -1985,6 +1946,7 @@ Deno.serve(async (req) => {
         }
       };
       const enviaFim = (meta: Record<string, unknown>) => {
+        if (streamCancelado) return; // terminal já é agent.cancelled
         if (execucaoCliente) EXECUCOES.concluir(execucaoCliente);
         try {
           // métrica real por mensagem (estimativa de tokens; o provedor não devolve contagem no stream)
@@ -2047,12 +2009,17 @@ Deno.serve(async (req) => {
             });
           } else {
             enviaAtividade({
-              type: "agent.completed", status: "completed", title: "Execução concluída",
-              message: "Resposta concluída", icon: "check",
+              type: "agent.completed", status: "completed",
+              title: etapasComErroExecucao ? "Execução concluída com erro" : "Execução concluída",
+              message: etapasComErroExecucao
+                ? `Resposta concluída · ${etapasComErroExecucao} etapa(s) com erro`
+                : "Resposta concluída",
+              icon: etapasComErroExecucao ? "error" : "check",
               metadata: {
                 modelo: String(meta.model ?? "auto"),
                 tentativas: Array.isArray(meta.tentativas) ? meta.tentativas.length : 0,
                 fallback: Boolean(meta.fallback),
+                etapas_com_erro: etapasComErroExecucao,
               },
             });
           }
@@ -2142,7 +2109,7 @@ Deno.serve(async (req) => {
             titulo: rotuloFerramenta(tool.name),
             estado: "executando",
             detalhe: resumoDoPedido(tool),
-            entrada: JSON.stringify(tool.payload).slice(0, 240),
+            entrada: resumoDoPedido(tool), // texto humano, nunca JSON do payload
           });
           // ---- permissões: livre roda direto, leve pede uma vez por dia, crítico pede sempre ----
           // dev não pede autorização para ações leves, mas comando (terminal) e MCP
@@ -2328,7 +2295,7 @@ Deno.serve(async (req) => {
               titulo: rotuloFerramenta(tool.name),
               estado: "concluida",
               detalhe: tool.name === "web_pesquisar" ? `${fontes.length} fonte(s) encontrada(s)` : "resultado obtido",
-              entrada: JSON.stringify(tool.payload).slice(0, 240),
+              entrada: resumoDoPedido(tool), // texto humano, nunca JSON do payload
               saida: resumirResultado(tool.name, toolResult),
               ms: Date.now() - t0,
               fontes,
@@ -2369,7 +2336,7 @@ Deno.serve(async (req) => {
               titulo: rotuloFerramenta(tool.name),
               estado: "falhou",
               detalhe: motivo || "ferramenta respondeu sem detalhe",
-              entrada: JSON.stringify(tool.payload).slice(0, 240),
+              entrada: resumoDoPedido(tool), // texto humano, nunca JSON do payload
               saida: motivo,
               erro: motivo || `${rotuloFerramenta(tool.name)} falhou`,
               ms: Date.now() - t0,
@@ -2519,6 +2486,14 @@ Deno.serve(async (req) => {
         const vencedor = await new Promise<Lancado | null>((resolver) => {
           const prazoTotal = Date.now() + orcamentoMs();
           const lancados: Lancado[] = [];
+          // cancelamento do cliente aborta todos os candidatos em voo
+          abortarGeracao = () => {
+            for (const l of lancados) {
+              try { l.ctrl.abort(); } catch { /* já abortado */ }
+              l.reader?.cancel().catch(() => {});
+            }
+          };
+          if (streamCancelado) abortarGeracao();
           const timers: ReturnType<typeof setTimeout>[] = [];
           let proximo = 0;
           let ativos = 0;
@@ -2752,7 +2727,7 @@ Deno.serve(async (req) => {
               ferramenta: nome,
               titulo: `Ferramenta pedida pelo modelo: ${nome}`,
               estado: "executando",
-              detalhe: JSON.stringify(p.args).slice(0, 120),
+              detalhe: Object.values(p.args).join(" · ").slice(0, 120),
             });
             try {
               ferramentasDoModelo++;
@@ -2791,10 +2766,12 @@ Deno.serve(async (req) => {
         // achado); cada candidato tem timeout e catch próprios (timeout de
         // um não mata a fila nem o parcial já obtido); saúde é registrada
         // por tentativa, então model_health passa a refletir a verdade.
-        if (!textoValido && !entregaDireta) {
+        if (!textoValido && !entregaDireta && !streamCancelado) {
           const motivo = ferramentasDoModelo
             ? "sintetizando o resultado da ferramenta"
-            : avaliacao.motivo === "so-raciocinio"
+            : avaliacao.motivo === "json-ferramenta"
+              ? "o modelo devolveu a chamada da ferramenta em JSON"
+              : avaliacao.motivo === "so-raciocinio"
               ? "o modelo devolveu apenas raciocínio"
               : avaliacao.motivo === "truncado"
                 ? "a resposta veio truncada"
@@ -2861,8 +2838,10 @@ Deno.serve(async (req) => {
             registrar(svc, vencedor.cand.id, false, Date.now() - vencedor.t0, "sem-texto-apos-ferramenta");
           }
           if (resultado.texto) {
-            full = resultado.texto;
-            textoValido = resultado.motivoFinal === "ok";
+            // fallback também passa pelo filtro: JSON de ação não vaza
+            // nem vira a resposta persistida
+            full = limparTextoModelo(resultado.texto).trim();
+            textoValido = resultado.motivoFinal === "ok" && Boolean(full);
             if (resultado.modelo && resultado.modelo !== usado) {
               const modeloAnterior = usado;
               usado = resultado.modelo;
@@ -2893,6 +2872,13 @@ Deno.serve(async (req) => {
           }
         }
 
+        // Cancelado pelo cliente: desfecho único é agent.cancelled (já
+        // persistido no cancel()). Não grava resposta, não emite fim/erro —
+        // histórico cancelado não aparece depois com resposta completa.
+        if (streamCancelado) {
+          await fecharStream();
+          return;
+        }
         // persiste a resposta completa (com embedding, se houver) — em segundo
         // plano quando possível: o usuário não espera embedding+insert para ver
         // o fim da resposta. Embedding com teto de 1,2s.

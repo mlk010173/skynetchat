@@ -110,5 +110,11 @@ describe("frente A: progresso com erro e JSON bruto", () => {
     expect(textoLegivel({ consulta: "x" })).toBe("");
     expect(textoLegivel("texto normal {com chaves}")).toBe("texto normal {com chaves}");
     expect(textoLegivel(null)).toBe("");
+    // reconciliação Activity UI: aninhado, truncado, cerca e embutido
+    expect(textoLegivel('{"name":"calcular","arguments":{"expressao":"10/0"}}')).toBe("10/0");
+    expect(textoLegivel('{"acao":"buscar","consulta":"último jogo')).toBe("último jogo");
+    expect(textoLegivel('```json\n{"consulta":"dólar hoje"}\n```')).toBe("dólar hoje");
+    expect(textoLegivel('Vou pesquisar {"consulta":"dólar hoje"} agora')).toBe("Vou pesquisar dólar hoje agora");
+    expect(textoLegivel('{"name":"calcular","arguments":{"expressao":"10/0"')).toBe("10/0");
   });
 });

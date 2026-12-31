@@ -60,23 +60,43 @@ const texto = (v) => {
 const CAMPOS_HUMANOS = [
   "titulo", "title", "mensagem", "message", "erro", "error",
   "consulta", "query", "pedido", "detalhe", "resumo", "nome", "url",
+  "expressao", "expr",
 ];
+const humanoDe = (obj) => {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  // nome da ferramenta é o último recurso (ver execucao.js)
+  for (const campo of CAMPOS_HUMANOS) {
+    if (campo === "nome") continue;
+    const humano = texto(obj[campo]);
+    if (humano) return humano;
+  }
+  for (const aninhado of ["payload", "arguments", "args", "parametros"]) {
+    const humano = humanoDe(obj[aninhado]);
+    if (humano) return humano;
+  }
+  return texto(obj.nome);
+};
 const textoLegivel = (v) => {
   const t = texto(v);
   if (!t) return null;
-  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+  const semCerca = t.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const candidato = semCerca !== t ? semCerca : t;
+  if (candidato.startsWith("{") || candidato.startsWith("[")) {
     try {
-      const parsed = JSON.parse(t);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const campo of CAMPOS_HUMANOS) {
-          const humano = texto(parsed[campo]);
-          if (humano) return humano;
-        }
-      }
-      return null;
+      return humanoDe(JSON.parse(candidato));
     } catch {
-      return t; // não era JSON de verdade
+      // JSON truncado/inválido: nunca o fragmento bruto na tela.
+      const m = candidato.match(
+        /"(?:consulta|query|expressao|erro|error|mensagem|message|detalhe|titulo|title|pedido|url)"\s*:\s*"([^"]{1,160})(?:"|$)/,
+      );
+      return m ? m[1] : null;
     }
+  }
+  if (/\{\s*"(?:acao|action|tool|ferramenta|function|name|consulta|expressao)"\s*:/.test(t)) {
+    const limpo = t.replace(/\{[^{}]*\}/g, (bloco) => {
+      try { return humanoDe(JSON.parse(bloco)) ?? ""; } catch { return ""; }
+    }).replace(/\s{2,}/g, " ").trim();
+    return limpo || null;
   }
   return t;
 };
@@ -340,6 +360,29 @@ export function tituloDoTipo(type) {
 const CATEGORIAS_ETAPA = new Set(["tool", "search", "file", "code"]);
 const TERMINAIS_AGENTE_TIPOS = new Set(["agent.completed", "agent.failed", "agent.cancelled"]);
 
+/**
+ * Execução que terminou (agent.completed) mas com etapa em erro sem
+ * recuperação: marca do backend (metadata.etapas_com_erro) ou, em replay
+ * antigo sem a marca, etapa falhada sem outra etapa real concluída
+ * depois dela ("Conferindo a resposta" não é recuperação). Etapa que
+ * falhou e outra ferramenta recuperou = concluído normal.
+ */
+function terminouComErroDe(eventos, itens) {
+  const terminal = [...eventos].reverse()
+    .find((e) => TERMINAIS_AGENTE_TIPOS.has(e.type));
+  if (terminal?.type !== "agent.completed") return false;
+  if (Number(terminal.metadata?.etapas_com_erro) > 0) return true;
+  const etapas = itens.filter((i) => CATEGORIAS_ETAPA.has(i.categoria));
+  const falhadas = etapas.filter((i) => i.status === "failed");
+  if (!falhadas.length) return false;
+  const ultimaFalha = Math.max(...falhadas.map((i) => i.fim ?? i.inicio ?? 0));
+  const recuperou = etapas.some((i) =>
+    i.status === "completed" &&
+    !/conferindo|pedindo a resposta/i.test(i.titulo ?? "") &&
+    (i.fim ?? i.inicio ?? 0) > ultimaFalha);
+  return !recuperou;
+}
+
 // Identidade da etapa para agrupar started/progress/completed/failed.
 function chaveDoEvento(e) {
   const [categoria] = e.type.split(".");
@@ -442,7 +485,7 @@ function atualizarItem(item, e) {
  * itens ainda abertos com o mesmo desfecho; conclusão do agente NÃO fecha
  * item em execução (nunca concluído enquanto executa).
  */
-export function itensFeed(estado) {
+export function itensFeed(estado, { trabalhoExternoRodando = false } = {}) {
   // cronológico sempre (seq/timestamp crescente), mesmo se o estado
   // chegou newest-first de um replay — o feed nunca inverte a ordem
   const eventos = [...(estado && Array.isArray(estado.eventos) ? estado.eventos : [])]
@@ -502,7 +545,11 @@ export function itensFeed(estado) {
     // enquanto houver etapa ativa, o item terminal fica processando
     // (status/progresso já faziam isso; o feed agora também).
     if (finalAgente.type === "agent.completed") {
-      const etapaRodando = itens.some((i) =>
+      // trabalhoExternoRodando: trabalho real fora dos eventos (ex.: a
+      // pesquisa em segundo plano do Home, que vive no artefato da
+      // mensagem e nunca vira evento) — sem isto o terminal se declarava
+      // concluído/100% com o painel "rodando agora" ao lado.
+      const etapaRodando = trabalhoExternoRodando || itens.some((i) =>
         i.chave !== "agent-terminal" && ATIVOS.has(i.status));
       if (etapaRodando) {
         const idx = itens.findIndex((i) => i.chave === "agent-terminal");
@@ -512,7 +559,18 @@ export function itensFeed(estado) {
             status: "running",
             fim: null,
             duracaoMs: null,
-            descricao: "aguardando etapa em execução",
+            descricao: trabalhoExternoRodando ? "aguardando pesquisa em segundo plano" : "aguardando etapa em execução",
+          };
+        }
+      } else if (terminouComErroDe(eventos, itens)) {
+        // Terminou, mas com etapa em erro: o terminal não anuncia
+        // "Execução concluída" como sucesso (divisão por zero/câmbio).
+        const idx = itens.findIndex((i) => i.chave === "agent-terminal");
+        if (idx >= 0) {
+          itens[idx] = {
+            ...itens[idx],
+            titulo: "Execução terminou com erro",
+            descricao: "uma etapa falhou; veja o detalhe acima",
           };
         }
       }
@@ -528,7 +586,7 @@ export function itensFeed(estado) {
  * (final=false). Sem eventos: pending.
  * Retorna { status, tipo, titulo, mensagem, agentId, eventoId, ativo, final }.
  */
-export function statusAtual(estado) {
+export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
   const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
   if (!eventos.length) {
     return {
@@ -536,7 +594,7 @@ export function statusAtual(estado) {
       mensagem: null, agentId: null, eventoId: null, ativo: false, final: false,
     };
   }
-  const itens = itensFeed(estado);
+  const itens = itensFeed(estado, { trabalhoExternoRodando });
   const ultimoEvento = eventos[eventos.length - 1];
   const ativos = itens.filter((i) => ATIVOS.has(i.status));
   // Item instantâneo (model/connection/memory) aberto não é "o que está
@@ -552,6 +610,17 @@ export function statusAtual(estado) {
   // o status: quem manda é a etapa que está rodando de verdade
   if (ativosReais.some((i) => i.chave !== "agent-terminal")) {
     ativosReais = ativosReais.filter((i) => i.chave !== "agent-terminal");
+  }
+  // Terminal completed + pesquisa externa ainda rodando: o status real é
+  // a pesquisa (o item terminal já foi rebaixado a running no feed).
+  if (trabalhoExternoRodando && !ativosReais.some((i) => i.chave !== "agent-terminal") &&
+      eventos.some((e) => e.type === "agent.completed")) {
+    return {
+      status: "running", tipo: "search.started",
+      titulo: "Pesquisa em segundo plano", mensagem: "rodando agora",
+      agentId: ultimoEvento.agent_id, eventoId: ultimoEvento.event_id,
+      ativo: true, final: false,
+    };
   }
   if (ativosReais.length) {
     // Ativo mais recente = o cujo último evento é o mais recente na ordem
@@ -582,10 +651,11 @@ export function statusAtual(estado) {
   const terminal = [...eventos].reverse()
     .find((e) => TERMINAIS_AGENTE_TIPOS.has(e.type));
   const ultimo = terminal ?? ultimoEvento;
+  const terminouComErro = terminouComErroDe(eventos, itens);
   return {
     status: ultimo.status,
     tipo: ultimo.type,
-    titulo: ultimo.title ?? tituloDoTipo(ultimo.type),
+    titulo: terminouComErro ? "Execução terminou com erro" : (ultimo.title ?? tituloDoTipo(ultimo.type)),
     mensagem: ultimo.type === "response.delta" ? null : ultimo.message,
     agentId: ultimo.agent_id,
     eventoId: ultimo.event_id,
@@ -632,14 +702,14 @@ function percentualExplicito(eventos) {
  * `falhou` = alguma etapa falhou (pode ter havido recuperação depois);
  * concluido/cancelado são o desfecho da execução inteira.
  */
-export function progressoAtividade(estado) {
+export function progressoAtividade(estado, { trabalhoExternoRodando = false } = {}) {
   const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
-  const itens = itensFeed(estado);
+  const itens = itensFeed(estado, { trabalhoExternoRodando });
   const etapas = itens.filter((i) => CATEGORIAS_ETAPA.has(i.categoria));
   const feitas = etapas.filter((i) => i.status === "completed").length;
   const finais = etapas.filter((i) => FINAIS.has(i.status)).length;
   const comErro = etapas.filter((i) => i.status === "failed").length;
-  const executando = itens.some((i) => ATIVOS.has(i.status));
+  const executando = trabalhoExternoRodando || itens.some((i) => ATIVOS.has(i.status));
   const falhou = itens.some((i) => i.status === "failed");
   const total = totalConhecido(eventos);
   const explicito = percentualExplicito(eventos);
@@ -649,17 +719,24 @@ export function progressoAtividade(estado) {
   const cancelado = terminal?.type === "agent.cancelled" && !executando;
   const falhouExecucao = terminal?.type === "agent.failed" && !executando;
 
+  const etapasComErro = comErro;
+  // Erro FINAL é o sem recuperação (terminouComErroDe): etapa que falhou
+  // e outra ferramenta recuperou depois conclui normal, 100% verde.
+  const comErroFinal = concluido && terminouComErroDe(eventos, itens);
   let percentual = null;
-  if (concluido) percentual = 100;
+  // Terminou com etapa em erro (ex.: divisão por zero, câmbio): não é
+  // "concluído 100%" — teto 99 e rótulo honesto abaixo.
+  if (concluido && !comErroFinal) percentual = 100;
   else if (total) percentual = Math.min(99, Math.round((finais / total) * 100));
   else if (explicito != null) percentual = Math.min(99, explicito);
-
-  const etapasComErro = etapas.filter((i) => i.status === "failed").length;
+  else if (concluido) percentual = 99;
   const rotulo = !eventos.length
     ? "aguardando o servidor"
-    : concluido
-      ? (etapasComErro
-        ? `concluído · ${etapasComErro} etapa${etapasComErro === 1 ? "" : "s"} com erro`
+    : trabalhoExternoRodando && terminal?.type === "agent.completed"
+      ? "aguardando pesquisa em segundo plano"
+      : concluido
+      ? (comErroFinal
+        ? `terminou com erro · ${etapasComErro} etapa${etapasComErro === 1 ? "" : "s"} com erro`
         : "concluído")
       : cancelado
         ? "cancelado"
@@ -677,6 +754,7 @@ export function progressoAtividade(estado) {
     feitas,
     finais,
     comErro,
+    terminouComErro: comErroFinal,
     total: total ?? etapas.length,
     totalConhecido: total,
     executando,

@@ -321,6 +321,21 @@ describe("patch 2026-12-31: itens instantâneos, cancelamento, paralelismo", () 
     expect(progressoAtividade(estado).percentual).toBe(100);
   });
 
+  it("terminou com etapa em erro: sem 100%, sem 'concluído' (divisão por zero)", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("tool.started", { metadata: { tool: "calcular" }, title: "Calcular" }),
+      ev("tool.failed", { metadata: { tool: "calcular" }, title: "Calcular" }),
+      ev("agent.completed", { title: "Execução concluída" }),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.percentual).not.toBe(100);
+    expect(prog.rotulo).toContain("terminou com erro");
+    expect(statusAtual(estado).titulo).toBe("Execução terminou com erro");
+    expect(itensFeed(estado).find((i) => i.chave === "agent-terminal").titulo)
+      .toBe("Execução terminou com erro");
+  });
+
   it("model.retrying fecha como failed em agent.failed", () => {
     const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
       ev("model.retrying", { status: "retrying" }),
@@ -515,7 +530,7 @@ describe("patch 2026-12-31 (2): terminal não reabre", () => {
     estado = aplicarEvento(estado, {
       event_id: "local-espera", task_id: "t1", conversation_id: "c1",
       type: "agent.waiting", status: "waiting", title: "Aguardando reconexão",
-      timestamp: 1_700_000_100_000,
+      timestamp: 1_800_000_000_000,
     });
     expect(statusAtual(estado).status).toBe("waiting");
     estado = aplicarEvento(estado, ev("agent.completed", { title: "Execução concluída" }));
@@ -680,5 +695,75 @@ describe("frente B: critérios de aceite do reteste", () => {
     expect(prog.cancelado).toBe(true);
     expect(prog.rotulo).toBe("cancelado");
     expect(itensFeed(estado).every((i) => i.status !== "failed")).toBe(true);
+  });
+});
+
+describe("frente B: pesquisa em segundo plano (trabalho externo aos eventos)", () => {
+  const estadoConcluido = () => aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+    ev("agent.started"),
+    ev("response.started"),
+    ev("response.completed"),
+    ev("agent.completed", { title: "Execução concluída" }),
+  ]);
+
+  it("agent.completed + pesquisa background rodando: nada se declara concluído/100%", () => {
+    const estado = estadoConcluido();
+    const opcoes = { trabalhoExternoRodando: true };
+    const prog = progressoAtividade(estado, opcoes);
+    expect(prog.executando).toBe(true);
+    expect(prog.concluido).toBe(false);
+    expect(prog.percentual === null || prog.percentual < 100).toBe(true);
+    expect(prog.rotulo).toBe("aguardando pesquisa em segundo plano");
+    const terminal = itensFeed(estado, opcoes).find((i) => i.chave === "agent-terminal");
+    expect(terminal.status).toBe("running");
+    expect(terminal.descricao).toBe("aguardando pesquisa em segundo plano");
+    const atual = statusAtual(estado, opcoes);
+    expect(atual.status).toBe("running");
+    expect(atual.titulo).toBe("Pesquisa em segundo plano");
+    expect(atual.final).toBe(false);
+  });
+
+  it("pesquisa background terminou: volta a concluído 100% (sem flag, comportamento atual)", () => {
+    const estado = estadoConcluido();
+    expect(progressoAtividade(estado).percentual).toBe(100);
+    expect(progressoAtividade(estado, { trabalhoExternoRodando: false }).concluido).toBe(true);
+    expect(statusAtual(estado).status).toBe("completed");
+  });
+
+  it("pesquisa rodando durante a execução não inventa terminal nem 100%", () => {
+    const estado = aplicarTodos(estadoInicialAtividade(), [ev("agent.started")]);
+    const prog = progressoAtividade(estado, { trabalhoExternoRodando: true });
+    expect(prog.executando).toBe(true);
+    expect(prog.concluido).toBe(false);
+    expect(prog.percentual).not.toBe(100);
+    expect(statusAtual(estado, { trabalhoExternoRodando: true }).final).toBe(false);
+  });
+});
+
+describe("reconciliação Activity UI: erro recuperado conclui normal", () => {
+  it("etapa falhou e outra ferramenta recuperou depois: 100% concluído", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("search.started", { metadata: { tool: "web_pesquisar" }, title: "Pesquisa" }),
+      ev("search.failed", { metadata: { tool: "web_pesquisar" }, title: "Pesquisa" }),
+      ev("tool.started", { metadata: { tool: "calcular" }, title: "Calcular" }),
+      ev("tool.completed", { metadata: { tool: "calcular" }, title: "Calcular" }),
+      ev("agent.completed", { title: "Execução concluída", metadata: { etapas_com_erro: 0 } }),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.percentual).toBe(100);
+    expect(prog.terminouComErro).toBe(false);
+    expect(prog.rotulo).toBe("concluído");
+  });
+
+  it("metadata etapas_com_erro>0 marca terminou com erro mesmo sem etapa no feed", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("agent.completed", { title: "Execução concluída com erro", metadata: { etapas_com_erro: 1 } }),
+    ]);
+    const prog = progressoAtividade(estado);
+    expect(prog.percentual).not.toBe(100);
+    expect(prog.terminouComErro).toBe(true);
+    expect(statusAtual(estado).titulo).toBe("Execução terminou com erro");
   });
 });

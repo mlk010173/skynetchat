@@ -47,25 +47,53 @@ const ESTADOS_CONCLUIDOS = new Set(["concluida", "concluido"]);
 const CAMPOS_HUMANOS = [
   "consulta", "query", "q", "pedido", "url", "titulo", "title",
   "mensagem", "message", "erro", "error", "detalhe", "resumo",
-  "nome", "name", "cmd", "comando", "texto", "text",
+  "nome", "name", "cmd", "comando", "texto", "text", "expressao", "expr",
 ];
+const humanoDe = (obj) => {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "";
+  // nome/name da ferramenta é o último recurso: o argumento humano
+  // (consulta/expressao, inclusive aninhado) descreve melhor a etapa.
+  for (const campo of CAMPOS_HUMANOS) {
+    if (campo === "nome" || campo === "name") continue;
+    const v = obj[campo];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  for (const aninhado of ["payload", "arguments", "args", "parametros"]) {
+    const v = humanoDe(obj[aninhado]);
+    if (v) return v;
+  }
+  for (const campo of ["nome", "name"]) {
+    const v = obj[campo];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return "";
+};
 export function textoLegivel(valor) {
   if (typeof valor !== "string") return "";
   const t = valor.trim();
   if (!t) return "";
-  if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) {
+  // Cerca de código ```json ... ``` em volta do JSON de ação também some.
+  const semCerca = t.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const candidato = semCerca !== t ? semCerca : t;
+  if (candidato.startsWith("{") || candidato.startsWith("[")) {
     try {
-      const parsed = JSON.parse(t);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const campo of CAMPOS_HUMANOS) {
-          const v = parsed[campo];
-          if (typeof v === "string" && v.trim()) return v.trim();
-        }
-      }
-      return ""; // JSON sem campo humano: não exibir
+      return humanoDe(JSON.parse(candidato)); // sem campo humano: não exibir
     } catch {
-      return t; // não era JSON de verdade (ex.: código/texto com chaves)
+      // JSON truncado/inválido (ex.: entrada cortada em 240 chars no
+      // backend): nunca devolver o fragmento bruto; só um campo humano
+      // reconhecível, senão nada.
+      const m = candidato.match(
+        /"(?:consulta|query|expressao|erro|error|mensagem|message|detalhe|titulo|title|pedido|url)"\s*:\s*"([^"]{1,160})(?:"|$)/,
+      );
+      return m ? m[1] : "";
     }
+  }
+  // JSON de ação embutido em texto ("Vou pesquisar {\"consulta\":…}"):
+  // troca o bloco pelo campo humano (ou remove) e mantém o resto.
+  if (/\{\s*"(?:acao|action|tool|ferramenta|function|name|consulta|expressao)"\s*:/.test(t)) {
+    return t.replace(/\{[^{}]*\}/g, (bloco) => {
+      try { return humanoDe(JSON.parse(bloco)); } catch { return ""; }
+    }).replace(/\s{2,}/g, " ").trim();
   }
   return t;
 }
