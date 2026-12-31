@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <title>SKYNETchat</title>
+    <script>
+      // GitHub Pages não tem rewrite SPA: /skynetchat/admin cai aqui.
+      // O app usa HashRouter, então converte o caminho para rota hash na raiz.
+      (function () {
+        var partes = location.pathname.split("/").filter(Boolean);
+        // em project pages o primeiro segmento é o nome do repo (base do site)
+        var base = location.hostname.endsWith("github.io") && partes.length ? "/" + partes[0] + "/" : "/";
+        var resto = partes.slice(base === "/" ? 0 : 1).join("/");
+        location.replace(base + (resto ? "#/" + resto : "") + location.search);
+      })();
+    </script>
+  </head>
+  <body>
+    <p style="font-family: system-ui, sans-serif; padding: 24px; text-align: center">
+      Redirecionando para o SKYNETchat…
+    </p>
+  </body>
+</html>
