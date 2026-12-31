@@ -173,7 +173,13 @@ export async function decidir(dono: string, pedidoId: string, autorizar: boolean
     .maybeSingle();
   if (!pedido) return { ok: false, erro: "pedido não encontrado" };
   if (pedido.estado !== "pendente") {
-    return { ok: pedido.estado === "autorizado", estado: pedido.estado };
+    // já decidido: dizer o estado real em vez de um erro genérico no cartão
+    const erro = pedido.estado === "negado"
+      ? "Este pedido já foi negado. Peça de novo no chat se quiser tentar outra vez."
+      : pedido.estado === "usado"
+        ? "Esta autorização já foi usada. Peça de novo no chat."
+        : undefined;
+    return { ok: pedido.estado === "autorizado", estado: pedido.estado, ...(erro ? { erro } : {}) };
   }
   await db
     .from("acc_pedidos")
@@ -303,4 +309,94 @@ export async function pedidoParaContinuar(
 export async function marcarContinuado(id: string) {
   if (!id) return;
   await svc().from("acc_pedidos").update({ continuado_em: new Date().toISOString() }).eq("id", id);
+}
+
+// ---------------------------------------------------------------------------
+// MATRIZ POR MODO (backend manda; o frontend só exibe)
+// ---------------------------------------------------------------------------
+
+export type ModoConta = "novato" | "cliente" | "pro" | "adm";
+
+/**
+ * Modo efetivo da conta para permissões do agente.
+ * - novato: sem login (chat anônimo com limite por IP; não autoriza nada)
+ * - cliente: logado free (40 msg/dia; avançadas fechadas)
+ * - pro: tier pro (400 msg/dia; avançadas liberadas com autorização)
+ * - adm: role admin/dev (leve vira livre; crítico continua pedindo sempre)
+ */
+export function modoDaConta(opts: { logado: boolean; papel?: string; tier?: string }): ModoConta {
+  if (!opts.logado) return "novato";
+  if (opts.papel === "dev" || opts.tier === "admin") return "adm";
+  if (opts.tier === "pro") return "pro";
+  return "cliente";
+}
+
+export function matrizDoModo(modo: ModoConta): { modo: ModoConta; rotulo: string; regras: string[] } {
+  const comum = [
+    "Ferramenta livre (pesquisa, clima, cálculo, memória) roda direto.",
+    "Ferramenta leve (imagem, widget, arquivo) pede autorização 1x por dia no chat; o clique direto no botão conta como essa autorização.",
+    "Ferramenta crítica (terminal, deploy, sandbox, MCP) pede autorização a cada execução do agente.",
+    "Bloqueado nesta página nunca executa — nem pelo chat, nem pelo botão direto.",
+  ];
+  if (modo === "adm") {
+    return { modo, rotulo: "ADM/dev", regras: [
+      "Sem limite diário de mensagens.",
+      "Ferramenta leve roda direto, sem pedir (só para ADM/dev).",
+      "Ferramenta crítica continua pedindo autorização sempre, mesmo para ADM.",
+      "Terminal, infra e deploy liberados (com a autorização acima).",
+      ...comum.slice(3),
+    ] };
+  }
+  if (modo === "pro") {
+    return { modo, rotulo: "Cliente PRO", regras: [
+      "Até 400 mensagens por dia.",
+      "Terminal, infra e deploy liberados, sempre com autorização (infra: 1x por dia).",
+      ...comum,
+    ] };
+  }
+  if (modo === "cliente") {
+    return { modo, rotulo: "Cliente (gratuito)", regras: [
+      "Até 40 mensagens por dia.",
+      "Terminal, infra e deploy são recursos avançados fechados no plano gratuito.",
+      ...comum,
+    ] };
+  }
+  return { modo, rotulo: "Novato (sem login)", regras: [
+    "Chat anônimo com limite por IP.",
+    "Não autoriza ferramenta leve/crítica: precisa entrar na conta.",
+    "Terminal, infra e deploy fechados.",
+    "Imagem pelo botão direto funciona com quota por IP; pelo chat, pede login.",
+  ] };
+}
+
+/**
+ * A ferramenta está BLOQUEADA para algum dos ids do dono?
+ * (login por código usa accounts.id; e-mail usa o uid do Auth — a política
+ * pode ter sido gravada sob qualquer um dos dois, vale a mais restritiva.)
+ */
+export async function ferramentaBloqueada(donos: string[], ferramenta: string): Promise<boolean> {
+  if (!(ferramenta in PADROES)) return false;
+  for (const dono of donos.filter(Boolean)) {
+    if ((await politicaDa(dono, ferramenta)) === "bloqueado") return true;
+  }
+  return false;
+}
+
+/**
+ * Clique direto do usuário numa ferramenta leve = a autorização do dia.
+ * Registra aprovado_em para o chat não pedir de novo nas próximas 24h.
+ * Não sobrescreve política diferente de "leve" (bloqueado/crítico/livre
+ * escolhidos pelo dono continuam valendo).
+ */
+export async function registrarAprovacaoLeve(dono: string, ferramenta: string): Promise<void> {
+  if (!dono || PADROES[ferramenta] !== "leve") return;
+  const atual = await politicaDa(dono, ferramenta);
+  if (atual !== "leve") return; // livre já aprovado hoje ou política própria
+  await svc().from("acc_permissoes").upsert({
+    dono,
+    ferramenta,
+    politica: "leve",
+    aprovado_em: new Date().toISOString(),
+    atualizado_em: new Date().toISOString(),
+  }, { onConflict: "dono,ferramenta" });
 }

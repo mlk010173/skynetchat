@@ -5,7 +5,9 @@
 // GET  /sandbox               -> { ok, arquivos, cwd, uso }
 // POST /sandbox?action=limpar -> apaga tudo da conta
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { acessoAvancado, resolverIdentidade } from "../_shared/identidade.ts";
+import { negacaoAvancado } from "../_shared/plano.ts";
+import { ipDe, liberar } from "../_shared/limite.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -24,28 +26,21 @@ const db = () =>
     auth: { persistSession: false },
   });
 
-/** Identidade: sessão por código, JWT do Supabase ou chamada interna com service role. */
-async function dono(req: Request): Promise<string | null> {
-  const conta = await contaDaSessao(req);
-  if (conta?.id) return conta.id;
-  const auth = (req.headers.get("Authorization") ?? "").trim();
-  if (!auth.startsWith("Bearer ") || auth.length < 30) return null;
-  const token = auth.slice(7);
-
-  // 1) usuário logado (JWT do Supabase Auth)
-  const { data } = await svc().auth.getUser(token);
-  if (data?.user?.id) return data.user.id;
-
-  // 2) chamada interna (chat -> sandbox): o token precisa ser de service role de verdade.
-  // Em vez de comparar string com o env (a chave do projeto pode ser rotacionada),
-  // provamos o poder da chave chamando a Admin API: só service role consegue.
-  const cliente = createClient(Deno.env.get("SUPABASE_URL")!, token, { auth: { persistSession: false } });
-  const { error } = await cliente.auth.admin.listUsers({ page: 1, perPage: 1 });
-  if (!error) {
-    const cabecalho = (req.headers.get("x-conta-id") ?? "").trim();
-    if (cabecalho) return cabecalho;
-  }
-  return null;
+/**
+ * Identidade + chave da pasta. O plano vem do resolverIdentidade (sessão por
+ * código, JWT ou interna service role + x-conta-id, sempre com tier/role da
+ * conta). A chave da pasta preserva o comportamento antigo: sessão/interna
+ * usam accounts.id; JWT usa o uid do Auth (arquivos antigos não somem).
+ */
+async function dono(req: Request): Promise<{ conta: string; tier: string; liberado: boolean } | null> {
+  const ident = await resolverIdentidade(req).catch(() => null);
+  if (!ident) return null;
+  const viaSessao = Boolean(req.headers.get("x-session")) ||
+    /^Bearer\s+[0-9a-f]{64}$/i.test(req.headers.get("authorization") ?? "");
+  const conta = viaSessao || ident.interno
+    ? (ident.contaId ?? ident.id)
+    : (ident.authUserId ?? ident.contaId ?? ident.id);
+  return { conta, tier: ident.tier, liberado: acessoAvancado(ident) };
 }
 
 /** Normaliza um caminho dentro da pasta virtual. Nunca sai da raiz. */
@@ -290,8 +285,12 @@ async function executar(conta: string, cwdInicial: string, linhaBruta: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  const conta = await dono(req);
-  if (!conta) return json({ ok: false, error: "Entre na sua conta para usar o sandbox." }, 401);
+  const donoDaChamada = await dono(req);
+  if (!donoDaChamada) return json({ ok: false, error: "Entre na sua conta para usar o sandbox." }, 401);
+  // Codex fechado para free (cota 0): listar/limpar/executar, tudo 403 antes
+  // de ler ou gravar qualquer arquivo da pasta.
+  if (!donoDaChamada.liberado) return json(negacaoAvancado("codex", donoDaChamada.tier), 403);
+  const conta = donoDaChamada.conta;
 
   const url = new URL(req.url);
   const acao = url.searchParams.get("action") ?? (req.method === "GET" ? "listar" : "exec");
@@ -313,6 +312,9 @@ Deno.serve(async (req) => {
     return json({ ok: true, limpo: true });
   }
 
+  if (!(await liberar(`sandbox:${conta}:${ipDe(req)}`, 60, "minute"))) {
+    return json({ ok: false, error: "muitas execuções em pouco tempo", retry_after: 60 }, 429);
+  }
   let corpo: { cmd?: string; cwd?: string } = {};
   try {
     corpo = await req.json();

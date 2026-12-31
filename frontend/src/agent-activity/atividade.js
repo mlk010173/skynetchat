@@ -584,7 +584,10 @@ export function itensFeed(estado, { trabalhoExternoRodando = false } = {}) {
  * (running/waiting/retrying); sem nada ativo, vale o terminal do agente
  * (completed/failed/cancelled) ou, sem ele, o último evento como etapa
  * (final=false). Sem eventos: pending.
- * Retorna { status, tipo, titulo, mensagem, agentId, eventoId, ativo, final }.
+ * Retorna { status, tipo, titulo, mensagem, agentId, eventoId, ativo, final,
+ * icone, categoria, inicio } — icone/categoria/inicio (timestamp ms ou
+ * null) vêm do item/evento real que manda no status, para o ícone
+ * animado e o horário do DynamicStatusText; sem evento, null.
  */
 export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
   const eventos = estado && Array.isArray(estado.eventos) ? estado.eventos : [];
@@ -592,6 +595,7 @@ export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
     return {
       status: "pending", tipo: null, titulo: "Aguardando início",
       mensagem: null, agentId: null, eventoId: null, ativo: false, final: false,
+      icone: null, categoria: null, inicio: null,
     };
   }
   const itens = itensFeed(estado, { trabalhoExternoRodando });
@@ -620,6 +624,7 @@ export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
       titulo: "Pesquisa em segundo plano", mensagem: "rodando agora",
       agentId: ultimoEvento.agent_id, eventoId: ultimoEvento.event_id,
       ativo: true, final: false,
+      icone: "search", categoria: "search", inicio: null,
     };
   }
   if (ativosReais.length) {
@@ -640,6 +645,9 @@ export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
       eventoId: atual.eventos[atual.eventos.length - 1],
       ativo: true,
       final: false,
+      icone: atual.icone ?? null,
+      categoria: atual.categoria ?? null,
+      inicio: atual.inicio ?? null,
     };
   }
   // Sem nada ativo, o desfecho é o terminal DO AGENTE, quando existe —
@@ -661,6 +669,9 @@ export function statusAtual(estado, { trabalhoExternoRodando = false } = {}) {
     eventoId: ultimo.event_id,
     ativo: false,
     final: Boolean(terminal),
+    icone: ultimo.icon ?? null,
+    categoria: String(ultimo.type ?? "").split(".")[0] || null,
+    inicio: ultimo.timestamp ?? null,
   };
 }
 

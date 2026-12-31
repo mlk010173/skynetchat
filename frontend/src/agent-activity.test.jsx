@@ -133,6 +133,36 @@ describe("peças individuais", () => {
   });
 });
 
+describe("frente c: ícone animado, cor semântica e horário no status", () => {
+  it("executando: ícone da operação, classe semântica e horário do evento real", () => {
+    const estado = estadoCom([
+      ev("agent.started"),
+      ev("search.started", { title: "Pesquisando fontes", metadata: { tool: "web" } }),
+    ]);
+    const html = renderToStaticMarkup(<DynamicStatusText estado={estado} />);
+    expect(html).toContain("aa-status aa-running");
+    expect(html).toContain("aa-status-icone");
+    expect(html).toContain("aa-status-hora");
+    expect(html).toMatch(/datetime=/i);
+    expect(html).toContain("aa-thinking");
+  });
+
+  it("falha: classe semântica de erro e sem indicador de pensando", () => {
+    const estado = estadoCom([ev("agent.started"), ev("agent.failed", { message: "sem conexão" })]);
+    const html = renderToStaticMarkup(<DynamicStatusText estado={estado} />);
+    expect(html).toContain("aa-status aa-failed");
+    expect(html).toContain("aa-status-icone");
+    expect(html).not.toContain("aa-thinking");
+  });
+
+  it("status sem timestamp real não inventa horário", () => {
+    const html = renderToStaticMarkup(
+      <DynamicStatusText status={{ status: "running", titulo: "Trabalhando", ativo: true, final: false }} />,
+    );
+    expect(html).not.toContain("aa-status-hora");
+  });
+});
+
 describe("Toasts", () => {
   it("empilha com tipos, role de alerta no erro e botão de fechar rotulado", () => {
     let toasts = adicionarToast([], { id: "1", tipo: "success", titulo: "Salvo", agora: 0 });

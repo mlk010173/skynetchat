@@ -1,0 +1,50 @@
+/* EstadoVazio (§14) — usa os tokens --sk-* existentes, com fallback escuro. */
+.estado-vazio {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--sk-fg-2, #a8aeb4);
+}
+.estado-vazio-compacto {
+  padding: 16px 12px;
+}
+.estado-vazio-icone {
+  display: inline-flex;
+  color: var(--sk-fg-3, #8d939a);
+  margin-bottom: 2px;
+}
+.estado-vazio-titulo {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--sk-fg, #f2f3f5);
+}
+.estado-vazio-descricao {
+  margin: 0;
+  max-width: 42ch;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.estado-vazio-acao {
+  margin-top: 8px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--sk-acc-line, rgba(196, 22, 28, 0.45));
+  background: var(--sk-acc-soft, rgba(196, 22, 28, 0.12));
+  color: var(--sk-fg, #f2f3f5);
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: none;
+}
+.estado-vazio-acao:focus-visible {
+  outline: 2px solid var(--sk-acc, #c4161c);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .estado-vazio-acao {
+    transition: none;
+  }
+}

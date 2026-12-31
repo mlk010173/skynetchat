@@ -17,6 +17,13 @@ import {
   turnstileAtivo,
   turnstileValidar,
 } from "../_shared/firebase.ts";
+import {
+  decidirTrocaEmail,
+  formatarCodigo12,
+  respostaMudancaAdmin,
+  rotacaoPendente,
+  validarMudancaAdmin,
+} from "../_shared/recuperacao-adm.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -133,13 +140,17 @@ async function contaDaRequisicao(
   if (!user?.id) return null;
   const { data: existente } = await svc.from("accounts").select("*").eq("auth_user_id", user.id).maybeSingle();
   if (existente) return existente.blocked ? null : existente;
-  const codigoNovo = novoCodigo();
+  // Conta nova vinculada ao JWT: adota o código que já entra pelo
+  // auth-code (se houver) em vez de inventar outro — os dois cofres
+  // (accounts/auth_codes) nascem sincronizados e nenhum login quebra.
+  const codigoLogin = await decifrarCodigoLogin(svc, user.id);
+  const codigoNovo = codigoLogin ?? normaliza(novoCodigo());
   const { data: criada, error: erroInsert } = await svc.from("accounts")
     .insert({
       auth_user_id: user.id,
       tier: "free",
-      code_enc: await cifrar(normaliza(codigoNovo)),
-      code_hint: normaliza(codigoNovo).slice(-4),
+      code_enc: await cifrar(codigoNovo),
+      code_hint: codigoNovo.slice(-4),
       recovery_email_verified: false,
     })
     .select("*").single();
@@ -147,16 +158,25 @@ async function contaDaRequisicao(
     const { data: corrida } = await svc.from("accounts").select("*").eq("auth_user_id", user.id).maybeSingle();
     return corrida && !corrida.blocked ? corrida : null;
   }
+  if (criada && !codigoLogin) {
+    // Sem código prévio (ex.: cadastro e-mail/senha): espelha o novo em
+    // auth_codes para ele também entrar pela tela de código. Fail-soft:
+    // se falhar, a conta segue válida e a recuperação sincroniza depois.
+    await sincronizarCodigoLogin(svc, criada, codigoNovo).catch(() => false);
+  }
   return criada ?? null;
 }
 
-const publico = (c: Record<string, unknown>) => ({
+const publico = (c: Record<string, unknown>, pendingRecoveryEmail: string | null = null) => ({
   id: c.id,
   tier: c.tier,
   role: (c.role as string) ?? "user",
   nickname: (c.nickname as string) ?? null,
   recoveryEmail: c.recovery_email ?? null,
   recoveryEmailVerified: c.recovery_email_verified === true,
+  // E-mail novo aguardando o código de 8 dígitos: o atual continua
+  // valendo (verificado ou não) até a confirmação trocar de verdade.
+  pendingRecoveryEmail,
   codeHint: c.code_hint ?? null,
   createdAt: c.created_at,
 });
@@ -226,14 +246,20 @@ async function enviarEmail(
   }
 }
 
-function corpoRecuperacao(codigo: string, email: string) {
+function corpoRecuperacao(codigo: string, email: string, recuperacao = false) {
   return [
     "Seu código de acesso ao SKYNETchat",
     "",
     codigo,
     "",
     `Use este código para entrar na conta ligada a ${email}.`,
-    "Guarde com cuidado: quem tiver o código entra na conta.",
+    ...(recuperacao
+      ? [
+        "Atenção: este código vale para UMA entrada. Ao entrar com ele,",
+        "ele deixa de valer e um código novo é gerado, mostrado na tela",
+        "e enviado para este e-mail. Guarde o código novo.",
+      ]
+      : ["Guarde com cuidado: quem tiver o código entra na conta."]),
     "",
     "Se não foi você que pediu, ignore esta mensagem.",
     "",
@@ -256,15 +282,121 @@ async function sincronizarCodigoLogin(svc: ReturnType<typeof db>, conta: Record<
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, enc.encode(codigo12)));
   const out = new Uint8Array(iv.length + ct.length); out.set(iv); out.set(ct, iv.length);
   const codeEnc = btoa(String.fromCharCode(...out));
-  const { data: existente } = await svc.from("auth_codes").select("id,email").eq("user_id", uid).maybeSingle();
+  const { data: existente } = await svc.from("auth_codes").select("id,email,recovery_email").eq("user_id", uid).maybeSingle();
   let email = existente?.email as string | undefined;
   if (!email) { const { data } = await svc.auth.admin.getUserById(uid); email = data?.user?.email ?? undefined; }
   if (!email) return false;
-  const dados = { user_id: uid, email, code_hash: bcrypt.hashSync(codigo12, 10), code_lookup: lookup, code_enc: codeEnc, recovery_email: conta.recovery_email ?? null };
+  const dados = { user_id: uid, email, code_hash: bcrypt.hashSync(codigo12, 10), code_lookup: lookup, code_enc: codeEnc, recovery_email: conta.recovery_email ?? existente?.recovery_email ?? null };
   const { error } = existente
     ? await svc.from("auth_codes").update(dados).eq("id", existente.id)
     : await svc.from("auth_codes").insert(dados);
   return !error;
+}
+
+/** Código que hoje entra pelo auth-code (cofre auth_codes), se houver. */
+async function decifrarCodigoLogin(svc: ReturnType<typeof db>, authUserId: string): Promise<string | null> {
+  const pepper = Deno.env.get("AUTH_CODE_PEPPER") ?? "";
+  if (!pepper || !authUserId) return null;
+  try {
+    const { data: row } = await svc.from("auth_codes").select("code_enc").eq("user_id", authUserId).maybeSingle();
+    if (!row?.code_enc) return null;
+    const raw = Uint8Array.from(atob(String(row.code_enc)), (c) => c.charCodeAt(0));
+    const key = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(pepper).slice(0, 32), "AES-GCM", false, ["decrypt"],
+    );
+    const claro = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, key, raw.slice(12));
+    const codigo = normaliza(new TextDecoder().decode(claro));
+    return codigo.length === 12 ? codigo : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Troca o código da conta nos DOIS cofres (accounts + auth_codes).
+ * Ordem: auth_codes primeiro (é o login da tela); se accounts falhar,
+ * desfaz auth_codes de volta ao código antigo. Qualquer falha retorna
+ * null com o código antigo ainda valendo — nunca deixa a conta trancada
+ * nem os cofres divergindo em silêncio. Também limpa a rotação pendente
+ * (código novo gerado por outro caminho supersede a recuperação).
+ */
+async function trocarCodigo(svc: ReturnType<typeof db>, conta: Record<string, any>): Promise<string | null> {
+  let codigoAntigo: string | null = null;
+  try { codigoAntigo = normaliza(await decifrar(String(conta.code_enc))); } catch { /* sem antigo legível */ }
+  for (let tentativa = 0; tentativa < 3; tentativa++) {
+    const novo = normaliza(novoCodigo());
+    if (novo === codigoAntigo) continue;
+    if (!(await sincronizarCodigoLogin(svc, conta, novo))) continue;
+    const dadosConta: Record<string, unknown> = {
+      code_enc: await cifrar(novo),
+      code_hint: novo.slice(-4),
+      code_recovery_pending_at: null,
+      updated_at: new Date().toISOString(),
+    };
+    let { data: alt, error } = await svc.from("accounts").update(dadosConta).eq("id", conta.id).select("id");
+    if (error && /code_recovery_pending_at/.test(error.message)) {
+      // Migration 20261231060000 ainda não aplicada: troca sem a coluna
+      // nova em vez de quebrar o new-code que já funcionava.
+      delete dadosConta.code_recovery_pending_at;
+      ({ data: alt, error } = await svc.from("accounts").update(dadosConta).eq("id", conta.id).select("id"));
+    }
+    if (!error && alt?.length) return formatarCodigo12(novo);
+    // accounts não trocou: volta auth_codes ao código antigo (se legível).
+    if (codigoAntigo) await sincronizarCodigoLogin(svc, conta, codigoAntigo).catch(() => false);
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Rotação pós-uso: se um e-mail de recuperação foi enviado e este é o
+ * primeiro login desde então, reivindica a pendência (claim atômico —
+ * só um login rotaciona) e troca o código. Retorna o código NOVO
+ * formatado, ou null se não havia pendência / a troca falhou (nesse
+ * caso a pendência é restaurada e o login segue com o código usado:
+ * rotação nunca quebra o login).
+ */
+async function rotacionarSeRecuperacaoPendente(
+  svc: ReturnType<typeof db>, conta: Record<string, any>,
+): Promise<string | null> {
+  if (!rotacaoPendente(conta.code_recovery_pending_at)) return null;
+  let reivindicado: string | null = null;
+  try {
+    const { data, error } = await svc.rpc("reivindicar_rotacao_recuperacao", { p_account_id: conta.id });
+    if (error || !data) return null; // sem migration/outro login já rotacionou
+    reivindicado = String(data);
+  } catch {
+    return null;
+  }
+  const novo = await trocarCodigo(svc, conta).catch(() => null);
+  if (novo) return novo;
+  await svc.from("accounts")
+    .update({ code_recovery_pending_at: reivindicado })
+    .eq("id", conta.id).is("code_recovery_pending_at", null)
+    .then(() => {}, () => {});
+  return null;
+}
+
+/** Avisa o código novo no e-mail verificado (respaldo se a tela fechar). */
+async function avisarCodigoNovo(svc: ReturnType<typeof db>, conta: Record<string, any>, codigoFormatado: string) {
+  if (!conta.recovery_email || conta.recovery_email_verified !== true) return;
+  await enviarEmail(svc, {
+    accountId: conta.id,
+    to: conta.recovery_email,
+    subject: "Novo código de acesso ao SKYNETchat",
+    body: [
+      "Você entrou com o código de recuperação, então ele deixou de valer.",
+      "",
+      "Seu código novo de acesso ao SKYNETchat",
+      "",
+      codigoFormatado,
+      "",
+      "Guarde com cuidado: quem tiver o código entra na conta.",
+      "",
+      "SKYNETchat · E2E | AES-256 | ZERO-TRUST",
+    ].join("\n"),
+    kind: "new_code",
+  }).catch(() => null);
 }
 
 // ---------- ações ----------
@@ -289,7 +421,12 @@ Deno.serve(async (req) => {
     if (acao === "session" && req.method === "GET") {
       const conta = await contaDaRequisicao(svc, req);
       if (!conta) return json({ error: "unauthorized" }, 401);
-      return json({ ok: true, user: publico(conta) });
+      const { data: pendente } = await svc.from("recovery_email_verifications")
+        .select("email, expires_at").eq("account_id", conta.id).is("consumed_at", null)
+        .order("created_at", { ascending: false }).limit(1).maybeSingle();
+      const pendingEmail = pendente && Date.parse(String(pendente.expires_at)) > Date.now()
+        ? String(pendente.email) : null;
+      return json({ ok: true, user: publico(conta, pendingEmail) });
     }
 
     // ---- sair ----
@@ -360,6 +497,16 @@ Deno.serve(async (req) => {
       }
       if (!alvo) return json({ ok: false, error: "Código não encontrado. Confira os 12 dígitos." }, 404);
 
+      // Código que veio por e-mail de recuperação morre neste uso: gera
+      // um novo sincronizado (accounts+auth_codes) e devolve na resposta
+      // (+ respaldo por e-mail). Falha na rotação NÃO bloqueia o login.
+      const codigoRotacionado = await rotacionarSeRecuperacaoPendente(svc, alvo as Record<string, any>);
+      if (codigoRotacionado) {
+        await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", alvo.id);
+        await avisarCodigoNovo(svc, alvo as Record<string, any>, codigoRotacionado);
+        alvo = { ...alvo, code_hint: normaliza(codigoRotacionado).slice(-4), code_recovery_pending_at: null };
+      }
+
       const sess = novoToken();
       await svc.from("acc_sessions").insert({
         token: sess,
@@ -382,7 +529,14 @@ Deno.serve(async (req) => {
         await svc.from("accounts").update({ role: "admin" }).eq("id", alvo.id);
         final = { ...alvo, role: "admin" };
       }
-      return json({ ok: true, user: publico(final), session: sess });
+      return json({
+        ok: true,
+        user: publico(final),
+        session: sess,
+        ...(codigoRotacionado
+          ? { codeRotated: true, newCode: codigoRotacionado, aviso: "O código de recuperação deixou de valer. Guarde o código novo." }
+          : {}),
+      });
     }
 
     // ---- recuperação: pede o código por e-mail ----
@@ -398,16 +552,44 @@ Deno.serve(async (req) => {
       // resposta neutra: não conta se o e-mail existe
       if (!conta || conta.recovery_email_verified !== true) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
 
-      const codigo = await decifrar(String(conta.code_enc));
-      if (!(await sincronizarCodigoLogin(svc, conta, codigo))) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
-      const formatado = `${codigo.slice(0, 4)}-${codigo.slice(4, 8)}-${codigo.slice(8, 12)}`;
+      // Código a enviar = o que realmente entra hoje. Se auth_codes tem
+      // um código (login da tela), ele manda e accounts é alinhado a ele;
+      // senão vale o de accounts, espelhado em auth_codes. Pedir a
+      // recuperação NÃO troca o código: ele só morre ao ser usado
+      // (rotação pós-uso no login), então e-mail que não chega ou pedido
+      // de terceiro não tranca nem derruba o dono.
+      let codigo = conta.auth_user_id ? await decifrarCodigoLogin(svc, String(conta.auth_user_id)) : null;
+      if (codigo) {
+        const atualAccounts = normaliza(await decifrar(String(conta.code_enc)).catch(() => ""));
+        if (atualAccounts !== codigo) {
+          await svc.from("accounts").update({
+            code_enc: await cifrar(codigo),
+            code_hint: codigo.slice(-4),
+            updated_at: new Date().toISOString(),
+          }).eq("id", conta.id);
+        }
+      } else {
+        codigo = normaliza(await decifrar(String(conta.code_enc)));
+        if (!(await sincronizarCodigoLogin(svc, conta, codigo))) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
+      }
+      const pendenteDesde = new Date().toISOString();
+      const { error: erroPendente } = await svc.from("accounts")
+        .update({ code_recovery_pending_at: pendenteDesde }).eq("id", conta.id);
       const envio = await enviarEmail(svc, {
         accountId: conta.id,
         to: email,
         subject: "Seu código de acesso ao SKYNETchat",
-        body: corpoRecuperacao(formatado, email),
+        body: corpoRecuperacao(formatarCodigo12(codigo), email, true),
         kind: "recovery",
       });
+      if (!envio.enviado && !erroPendente) {
+        // E-mail não saiu: desfaz a pendência para o próximo login normal
+        // não rotacionar à toa. (Se o desfazer falhar, a rotação mostra o
+        // código novo na tela + e-mail — inconveniente, nunca tranca.)
+        await svc.from("accounts").update({ code_recovery_pending_at: null })
+          .eq("id", conta.id).eq("code_recovery_pending_at", pendenteDesde)
+          .then(() => {}, () => {});
+      }
       return json({
         ok: true,
         aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes.",
@@ -425,12 +607,29 @@ Deno.serve(async (req) => {
       if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email)) {
         return json({ ok: false, error: "E-mail inválido." }, 400);
       }
-      const { error: updateError } = await svc.from("accounts").update({
-        recovery_email: email,
-        recovery_email_verified: false,
-        updated_at: new Date().toISOString(),
-      }).eq("id", conta.id);
-      if (updateError) return json({ ok: false, error: "Não foi possível salvar o e-mail." }, 500);
+      // Troca segura: o e-mail atual (verificado ou não) NÃO é tocado
+      // aqui. O novo fica só como pendente até o código de 8 dígitos
+      // confirmar — aí a RPC troca e verifica de uma vez. Erro de
+      // digitação ou código nunca confirmado não derruba a recuperação.
+      const decisao = decidirTrocaEmail({
+        emailAtual: conta.recovery_email,
+        emailAtualVerificado: conta.recovery_email_verified === true,
+        emailNovo: email,
+      });
+      if (decisao.acao === "ja_verificado") {
+        return json({
+          ok: true,
+          alreadyVerified: true,
+          verificationRequired: false,
+          currentEmail: email,
+          currentVerified: true,
+          aviso: "Este e-mail já é o seu e-mail de recuperação verificado.",
+        });
+      }
+      const { data: emUso } = await svc.from("accounts").select("id")
+        .eq("recovery_email", email).eq("recovery_email_verified", true)
+        .neq("id", conta.id).limit(1).maybeSingle();
+      if (emUso) return json({ ok: false, error: "Não foi possível usar este e-mail." }, 409);
 
       const codigo = novoCodigoVerificacao();
       const codeHash = await hashCodigoVerificacao(conta.id, email, codigo);
@@ -462,8 +661,13 @@ Deno.serve(async (req) => {
       return json({
         ok: true,
         verificationRequired: true,
+        pendingEmail: email,
+        currentEmail: conta.recovery_email ?? null,
+        currentVerified: conta.recovery_email_verified === true,
         expiresInSeconds: 900,
-        aviso: envio.enviado ? "Código enviado. Verifique sua caixa de entrada." : "Solicitação registrada; a entrega do e-mail pode estar pendente.",
+        aviso: envio.enviado
+          ? "Código enviado ao e-mail novo. O e-mail atual continua valendo até você confirmar."
+          : "Solicitação registrada; a entrega do e-mail pode estar pendente. O e-mail atual continua valendo.",
       });
     }
 
@@ -473,7 +677,15 @@ Deno.serve(async (req) => {
       if (!(await liberarVerificacaoEstrita(svc, "recovery-email-confirm:" + conta.id, 10, "hour"))) {
         return respostaLimite(CORS);
       }
-      const email = String(conta.recovery_email ?? "").trim().toLowerCase();
+      // O e-mail a confirmar é o PENDENTE (corpo ou linha de verificação),
+      // nunca o atual: accounts só muda dentro da RPC, após o código conferir.
+      let email = String(corpo.email ?? "").trim().toLowerCase();
+      if (!email) {
+        const { data: pendente } = await svc.from("recovery_email_verifications")
+          .select("email").eq("account_id", conta.id).is("consumed_at", null)
+          .order("created_at", { ascending: false }).limit(1).maybeSingle();
+        email = String(pendente?.email ?? "").trim().toLowerCase();
+      }
       const codigo = normaliza(String(corpo.code ?? corpo.codigo ?? ""));
       if (!email || codigo.length !== 8) {
         return json({ ok: false, error: "Informe o código de 8 dígitos enviado ao e-mail." }, 400);
@@ -485,9 +697,10 @@ Deno.serve(async (req) => {
         p_code_hash: codeHash,
       });
       if (error) return json({ ok: false, error: "Não foi possível confirmar o código." }, 500);
-      if (status === "verified") return json({ ok: true, verified: true });
+      if (status === "verified") return json({ ok: true, verified: true, email });
       if (status === "expired") return json({ ok: false, error: "Código expirado. Solicite outro." }, 410);
       if (status === "locked") return json({ ok: false, error: "Limite de tentativas atingido. Solicite outro código." }, 429);
+      if (status === "email_in_use") return json({ ok: false, error: "Não foi possível usar este e-mail." }, 409);
       if (status === "email_changed") return json({ ok: false, error: "O e-mail foi alterado. Solicite um novo código." }, 409);
       return json({ ok: false, error: "Código inválido ou inexistente." }, 400);
     }
@@ -499,13 +712,8 @@ Deno.serve(async (req) => {
       if (!conta.recovery_email || conta.recovery_email_verified !== true) {
         return json({ ok: false, error: "Verifique seu e-mail de recuperação antes de gerar um novo código." }, 403);
       }
-      const codigo = novoCodigo();
-      if (!(await sincronizarCodigoLogin(svc, conta, normaliza(codigo)))) return json({ ok: false, error: "Não foi possível gerar um novo código agora. O código atual continua válido." }, 500);
-      await svc.from("accounts").update({
-        code_enc: await cifrar(normaliza(codigo)),
-        code_hint: normaliza(codigo).slice(-4),
-        updated_at: new Date().toISOString(),
-      }).eq("id", conta.id);
+      const codigo = await trocarCodigo(svc, conta);
+      if (!codigo) return json({ ok: false, error: "Não foi possível gerar um novo código agora. O código atual continua válido." }, 500);
       await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", conta.id);
       const envio = await enviarEmail(svc, {
         accountId: conta.id,
@@ -585,7 +793,7 @@ Deno.serve(async (req) => {
 
       if (acao === "admin-contas" && req.method === "GET") {
         const { data: contas } = await svc.from("accounts")
-          .select("id, tier, role, nickname, recovery_email, created_at, last_seen, visits, code_hint")
+          .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, code_hint")
           .order("created_at", { ascending: false }).limit(200);
         const dia = new Date().toISOString().slice(0, 10);
         const { data: uso } = await svc.from("acc_uso").select("account_id, mensagens").eq("dia", dia);
@@ -595,6 +803,7 @@ Deno.serve(async (req) => {
         const mapa = new Map((uso ?? []).map((u: { account_id: string; mensagens: number }) => [u.account_id, u.mensagens]));
         return json({
           ok: true,
+          eu: conta.id,
           hoje: dia,
           emails_hoje: emailsHoje ?? 0,
           contas: (contas ?? []).map((c: Record<string, unknown>) => ({
@@ -606,38 +815,90 @@ Deno.serve(async (req) => {
         });
       }
 
-      if (acao === "admin-set-tier") {
+      // tier/role: mudança + auditoria na MESMA transação (RPC
+      // admin_aplicar_mudanca, migration 20261231060000). Sem a RPC
+      // (migration pendente) responde 503 — nunca muda sem auditar.
+      if (acao === "admin-set-tier" || acao === "admin-set-role") {
+        const campo = acao === "admin-set-tier" ? "tier" : "role";
         const id = String(corpo.accountId ?? corpo.id ?? "");
-        const tier = String(corpo.tier ?? "").toLowerCase();
-        if (!id || !["free", "pro"].includes(tier)) return json({ ok: false, error: "Informe conta e plano (free ou pro)." }, 400);
-        const { data: alt } = await svc.from("accounts").update({ tier }).eq("id", id).select("id");
-        if (!alt?.length) return json({ ok: false, error: "Conta não encontrada." }, 404);
-        return json({ ok: true, id, tier });
+        const valor = String((campo === "tier" ? corpo.tier : corpo.role) ?? "").trim().toLowerCase();
+        const { data: alvo } = id
+          ? await svc.from("accounts").select("id, tier, role").eq("id", id).maybeSingle()
+          : { data: null };
+        const { count: totalAdmins } = await svc.from("accounts")
+          .select("id", { count: "exact", head: true }).eq("role", "admin");
+        const regra = validarMudancaAdmin({
+          atorId: String(conta.id), atorRole: conta.role,
+          alvoId: id, alvoRole: alvo?.role ?? null,
+          campo, valor, totalAdmins: totalAdmins ?? undefined,
+        });
+        if (!regra.ok) return json({ ok: false, error: regra.erro, codigo: regra.codigo }, regra.status);
+        if (!alvo) return json({ ok: false, error: "Conta não encontrada." }, 404);
+        const { data: resultado, error } = await svc.rpc("admin_aplicar_mudanca", {
+          p_actor_id: conta.id, p_target_id: id, p_field: campo, p_value: valor,
+        });
+        if (error || !resultado) {
+          return json({ ok: false, error: "Auditoria indisponível (migration 20261231060000 pendente?). Nada foi alterado." }, 503);
+        }
+        const status = String((resultado as Record<string, unknown>).status ?? "");
+        const resposta = respostaMudancaAdmin(status);
+        if (resposta.http !== 200) return json({ ok: false, error: resposta.erro, codigo: status }, resposta.http);
+        return json({
+          ok: true,
+          id,
+          [campo]: valor,
+          from: (resultado as Record<string, unknown>).from ?? null,
+          to: (resultado as Record<string, unknown>).to ?? valor,
+          unchanged: status === "unchanged",
+          auditId: (resultado as Record<string, unknown>).audit_id ?? null,
+        });
       }
 
-      if (acao === "admin-set-role") {
-        const id = String(corpo.accountId ?? corpo.id ?? "");
-        const role = String(corpo.role ?? "").toLowerCase();
-        if (!id || !["user", "admin", "dev"].includes(role)) return json({ ok: false, error: "Papel inválido." }, 400);
-        if (id === conta.id && role !== "admin") return json({ ok: false, error: "Você não pode rebaixar a si mesmo." }, 400);
-        const { data: alt } = await svc.from("accounts").update({ role }).eq("id", id).select("id");
-        if (!alt?.length) return json({ ok: false, error: "Conta não encontrada." }, 404);
-        return json({ ok: true, id, role });
+      if (acao === "admin-auditoria" && req.method === "GET") {
+        const { data: linhas, error } = await svc.from("admin_audit_log")
+          .select("id, actor_account_id, target_account_id, action, field, from_value, to_value, created_at")
+          .order("created_at", { ascending: false }).limit(100);
+        if (error) return json({ ok: false, error: "Auditoria indisponível (migration 20261231060000 pendente?)." }, 503);
+        const ids = [...new Set((linhas ?? []).flatMap((l: Record<string, unknown>) =>
+          [l.actor_account_id, l.target_account_id].filter(Boolean).map(String)))];
+        const { data: envolvidos } = ids.length
+          ? await svc.from("accounts").select("id, nickname, recovery_email, code_hint").in("id", ids)
+          : { data: [] };
+        const rotulo = new Map((envolvidos ?? []).map((c: Record<string, unknown>) => [
+          String(c.id),
+          String(c.nickname || c.recovery_email || (c.code_hint ? `código …${c.code_hint}` : String(c.id).slice(0, 8))),
+        ]));
+        return json({
+          ok: true,
+          auditoria: (linhas ?? []).map((l: Record<string, unknown>) => ({
+            id: l.id,
+            quem: l.actor_account_id ? (rotulo.get(String(l.actor_account_id)) ?? String(l.actor_account_id).slice(0, 8)) : "—",
+            quemId: l.actor_account_id,
+            alvo: l.target_account_id ? (rotulo.get(String(l.target_account_id)) ?? String(l.target_account_id).slice(0, 8)) : "—",
+            alvoId: l.target_account_id,
+            acao: l.action,
+            campo: l.field,
+            de: l.from_value,
+            para: l.to_value,
+            quando: l.created_at,
+          })),
+        });
       }
 
       if (acao === "admin-novo-codigo") {
         const id = String(corpo.accountId ?? corpo.id ?? "");
         const { data: alvo } = await svc.from("accounts").select("*").eq("id", id).maybeSingle();
         if (!alvo) return json({ ok: false, error: "Conta não encontrada." }, 404);
-        const codigo = novoCodigo();
-        await sincronizarCodigoLogin(svc, alvo, normaliza(codigo));
-        await svc.from("accounts").update({
-          code_enc: await cifrar(normaliza(codigo)),
-          code_hint: normaliza(codigo).slice(-4),
-          updated_at: new Date().toISOString(),
-        }).eq("id", id);
+        const codigo = await trocarCodigo(svc, alvo);
+        if (!codigo) return json({ ok: false, error: "Não foi possível gerar um novo código agora. O código atual continua válido." }, 500);
         await svc.from("acc_sessions").update({ revoked: true }).eq("account_id", id);
-        return json({ ok: true, codigo });
+        const { data: audit } = await svc.from("admin_audit_log").insert({
+          actor_account_id: conta.id, target_account_id: id,
+          action: "novo_codigo", field: "code",
+          from_value: alvo.code_hint ? `…${alvo.code_hint}` : null,
+          to_value: `…${normaliza(codigo).slice(-4)}`,
+        }).select("id").maybeSingle().then((r) => r, () => ({ data: null }));
+        return json({ ok: true, codigo, auditId: audit?.id ?? null });
       }
 
       if (acao === "admin-fila" && req.method === "GET") {

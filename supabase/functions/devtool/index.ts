@@ -4,7 +4,7 @@
 // Ações: json, base64, hash, uuid, regex, diff, jwt, epoch, url, stats, case, cron, cores, bytes
 // Auth: sessão por código (x-session), JWT do Supabase Auth ou chamada interna
 // (service role + x-conta-id) do próprio chat.
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { resolverIdentidade } from "../_shared/identidade.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -31,18 +31,13 @@ const ACOES: Record<string, string> = {
   bytes: "converte tamanhos (1.5 GB em MB) e durações",
 };
 
+// Devtool é utilitário puro (json/base64/hash/…): não executa código nem
+// navegador, então continua para qualquer conta logada, inclusive free —
+// o fechamento PRO/dev/admin é do Computador/Codex (_shared/plano.ts).
+// A identidade é a do resolverIdentidade: o caminho antigo aceitava qualquer
+// Bearer + x-conta-id porque listUsers com a service key sempre passava.
 async function autorizado(req: Request): Promise<boolean> {
-  const conta = await contaDaSessao(req).catch(() => null);
-  if (conta?.id) return true;
-  const auth = (req.headers.get("Authorization") ?? "").trim();
-  if (!auth.startsWith("Bearer ") || auth.length < 30) return false;
-  const db = svc();
-  const { data } = await db.auth.getUser(auth.slice(7));
-  if (data?.user?.id) return true;
-  const interno = (req.headers.get("x-conta-id") ?? "").trim();
-  if (!interno) return false;
-  const { error } = await db.auth.admin.listUsers({ page: 1, perPage: 1 });
-  return !error;
+  return Boolean(await resolverIdentidade(req).catch(() => null));
 }
 
 async function sha(algo: "SHA-1" | "SHA-256" | "SHA-512", texto: string): Promise<string> {

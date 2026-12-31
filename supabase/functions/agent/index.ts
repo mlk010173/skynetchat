@@ -4,11 +4,13 @@
 // TODAS as ferramentas exigem autenticação (sessão x-session do login por
 // código, JWT do Supabase Auth ou chamada interna com service role) — as
 // "livres" também: memoria_*, perguntar, imagem e abrir mexem em dados do
-// dono ou gastam cota/chave. "terminal" exige ainda tier PRO (pro/admin).
+// dono ou gastam cota/chave. "terminal" (Codex) exige ainda plano liberado: PRO/dev/admin; free tem cota 0 (_shared/plano.ts).
 // A identidade do payload (email) é SEMPRE sobrescrita pela autenticada,
 // para ninguém ler/gravar memória de outra conta informando o e-mail dela.
-import { corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { acessoAvancado, corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
+import { negacaoAvancado } from "../_shared/plano.ts";
 import { AVISO_CONTEUDO_EXTERNO, contratoDa, validarPayload } from "../_shared/tool-engine.ts";
+import { ferramentaBloqueada, registrarAprovacaoLeve, ROTULOS } from "../_shared/permissoes.ts";
 
 const CORS = corsAutenticado("POST, OPTIONS");
 
@@ -63,8 +65,24 @@ Deno.serve(async (req) => {
   if (!ident) {
     return json({ ok: false, error: "Faça login para usar as ferramentas do agente." }, 401);
   }
-  if (TOOLS_PRO.has(tool) && !ident.pro) {
-    return json({ ok: false, error: "Terminal disponível só para usuários do plano PRO." }, 403);
+  if (TOOLS_PRO.has(tool) && !acessoAvancado(ident)) {
+    return json(negacaoAvancado("codex", ident.tier), 403);
+  }
+
+  // Permissões do dono valem também no clique direto: "bloqueado" nunca
+  // executa (antes o botão Criar imagem passava por cima da página de
+  // Permissões). Leve/crítico: o clique direto É a decisão do usuário
+  // daquela execução; leve ainda registra a aprovação do dia p/ o chat.
+  if (!ident.interno) {
+    const donos = [ident.id, ident.authUserId ?? "", ident.contaId ?? ""];
+    if (await ferramentaBloqueada(donos, tool).catch(() => false)) {
+      return json({
+        ok: false,
+        codigo: "permissao_bloqueada",
+        error: `${ROTULOS[tool] ?? tool} está bloqueado nas suas Permissões. Libere em Permissões para usar.`,
+      }, 403);
+    }
+    void registrarAprovacaoLeve(ident.id, tool).catch(() => {});
   }
 
   const payloadBruto = (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload))
@@ -93,6 +111,7 @@ Deno.serve(async (req) => {
         "Authorization": `Bearer ${token}`,
         "X-Skynet-User": ident.id,
         "X-Skynet-Tier": ident.tier,
+        "X-Skynet-Role": ident.role,
       },
       body: corpo,
       signal: AbortSignal.timeout(contratoDa(tool)?.timeoutMs ?? TIMEOUT_PADRAO_MS),

@@ -1,11 +1,14 @@
 // Renderização rica das respostas: transforma o texto em blocos visuais.
-// Suporta imagem, galeria, vídeo (YouTube/Vimeo/MP4), áudio, código, links e destaque.
-import { useMemo, useState } from "react";
+// Suporta markdown completo (títulos, tabelas, citações, listas/checklist,
+// separador, fórmula), imagem, galeria, vídeo (YouTube/Vimeo/MP4), áudio,
+// código e artefatos HTML/SVG. O parsing é o de markdown-blocos.js (puro,
+// sem HTML cru: texto sempre vira texto, sem caminho de XSS).
+import { memo, useMemo, useState } from "react";
 import { ArtefatoFrame } from "./artefato.jsx";
 import { CitationReference } from "./components/Streaming.jsx";
+import { CORES, parseBlocos, parseInline, tabelaParaCsv, textoPuro } from "./markdown-blocos.js";
+import { embedDeMidia } from "./media.jsx";
 
-const RE_CODIGO = /```([a-z0-9+#-]*)\n?([\s\S]*?)```/gi;
-const RE_IMG_MD = /!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/gi;
 const RE_URL = /(https?:\/\/[^\s<>"')]+)/gi;
 
 const ehImagem = (u) => /\.(png|jpe?g|gif|webp|avif|svg)(\?|$)/i.test(u) || /^data:image\//i.test(u);
@@ -20,39 +23,15 @@ const vimeo = (u) => {
   return m ? `https://player.vimeo.com/video/${m[1]}` : null;
 };
 
-/** Negrito, itálico e código inline, sem HTML cru. */
-function inline(texto, chaveBase, fontes = []) {
-  const partes = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|\[\d{1,2}\])/g;
-  let ultimo = 0;
-  let m;
-  let i = 0;
-  while ((m = re.exec(texto))) {
-    if (m.index > ultimo) partes.push(texto.slice(ultimo, m.index));
-    const t = m[0];
-    if (t.startsWith("**")) partes.push(<strong key={`${chaveBase}-b${i}`}>{t.slice(2, -2)}</strong>);
-    else if (t.startsWith("`")) partes.push(<code key={`${chaveBase}-c${i}`} className="inline-code">{t.slice(1, -1)}</code>);
-    else if (/^\[\d+\]$/.test(t)) {
-      const n = Number(t.slice(1, -1));
-      const fonte = fontes.find((f) => Number(f.indice) === n);
-      partes.push(<CitationReference key={`${chaveBase}-cit${i}`} indice={n} fonte={fonte} />);
-    }
-    else partes.push(<em key={`${chaveBase}-i${i}`}>{t.slice(1, -1)}</em>);
-    ultimo = m.index + t.length;
-    i += 1;
-  }
-  if (ultimo < texto.length) partes.push(texto.slice(ultimo));
-  return partes;
-}
-
-/** Linha com links clicáveis (imagem solta vira figura). */
-function linhaComLinks(texto, chave, fontes = []) {
+/** Texto puro com URLs soltas clicáveis (imagem/vídeo/áudio soltos viram mídia). */
+function textoComUrls(texto, chave) {
   const partes = [];
   let ultimo = 0;
   let m;
   let i = 0;
+  RE_URL.lastIndex = 0;
   while ((m = RE_URL.exec(texto))) {
-    if (m.index > ultimo) partes.push(...inline(texto.slice(ultimo, m.index), `${chave}-t${i}`, fontes));
+    if (m.index > ultimo) partes.push(texto.slice(ultimo, m.index));
     const url = m[1];
     if (ehImagem(url)) {
       partes.push(<img key={`${chave}-img${i}`} src={url} alt="" className="rich-img" loading="lazy" />);
@@ -68,8 +47,39 @@ function linhaComLinks(texto, chave, fontes = []) {
     ultimo = m.index + url.length;
     i += 1;
   }
-  if (ultimo < texto.length) partes.push(...inline(texto.slice(ultimo), `${chave}-tf`, fontes));
+  if (ultimo < texto.length) partes.push(texto.slice(ultimo));
   return partes;
+}
+
+/** Nós inline de markdown-blocos.js -> React. */
+function renderNos(nos, chave, fontes = []) {
+  return (nos ?? []).map((n, i) => {
+    const k = `${chave}-${i}`;
+    switch (n.tipo) {
+      case "texto": return <span key={k}>{textoComUrls(n.valor, k)}</span>;
+      case "codigo": return <code key={k} className="inline-code">{n.valor}</code>;
+      case "formula": return <code key={k} className="inline-code rich-formula">{n.valor}</code>;
+      case "negrito": return <strong key={k}>{renderNos(n.filhos, k, fontes)}</strong>;
+      case "italico": return <em key={k}>{renderNos(n.filhos, k, fontes)}</em>;
+      case "sublinhado": return <u key={k}>{renderNos(n.filhos, k, fontes)}</u>;
+      case "tachado": return <del key={k}>{renderNos(n.filhos, k, fontes)}</del>;
+      case "destaque": return <mark key={k} className="rich-destaque">{renderNos(n.filhos, k, fontes)}</mark>;
+      case "cor": return <span key={k} style={{ color: CORES[n.cor] }}>{renderNos(n.filhos, k, fontes)}</span>;
+      case "link":
+        return (
+          <a key={k} href={n.url} target="_blank" rel="noopener noreferrer" className="rich-link">
+            {renderNos(n.filhos, k, fontes)}
+          </a>
+        );
+      case "imagem": return <img key={k} src={n.url} alt={n.alt || ""} className="rich-img" loading="lazy" />;
+      case "mencao": return <span key={k} className="rich-mencao">@{n.nome}</span>;
+      case "citacao": {
+        const fonte = fontes.find((f) => Number(f.indice) === n.indice);
+        return <CitationReference key={k} indice={n.indice} fonte={fonte} />;
+      }
+      default: return <span key={k}>{textoPuro([n])}</span>;
+    }
+  });
 }
 
 const LINGUAGENS_DE_INTERFACE = ["html", "htm", "svg", "xhtml"];
@@ -97,12 +107,59 @@ function BlocoCodigo({ linguagem, codigo }) {
   );
 }
 
+const ALINHO = { esquerda: "left", centro: "center", direita: "right" };
+
+/** Tabela markdown responsiva (rola na horizontal no mobile) + copiar CSV. */
+function BlocoTabela({ cabecalho, alinhar, linhas, fontes }) {
+  const [copiado, setCopiado] = useState(false);
+  const celula = (texto, chave) => renderNos(parseInline(texto), chave, fontes);
+  return (
+    <div className="rich-tabela-bloco">
+      <div className="rich-tabela-top">
+        <span>tabela</span>
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(tabelaParaCsv(cabecalho, linhas));
+              setCopiado(true); setTimeout(() => setCopiado(false), 1500);
+            } catch { /* ignorado */ }
+          }}
+        >{copiado ? "copiado" : "copiar CSV"}</button>
+      </div>
+      <div className="rich-tabela-wrap">
+        <table className="rich-tabela">
+          <thead>
+            <tr>{cabecalho.map((c, i) => <th key={i} style={{ textAlign: ALINHO[alinhar?.[i]] }}>{celula(c, `th${i}`)}</th>)}</tr>
+          </thead>
+          <tbody>
+            {linhas.map((linha, i) => (
+              <tr key={i}>{linha.map((c, j) => <td key={j} style={{ textAlign: ALINHO[alinhar?.[j]] }}>{celula(c, `td${i}-${j}`)}</td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function urlsDosNos(nos) {
+  const urls = [];
+  for (const n of nos ?? []) {
+    if (n.tipo === "link") urls.push(n.url);
+    if (n.tipo === "texto") urls.push(...(n.valor.match(RE_URL) || []));
+    if (n.filhos) urls.push(...urlsDosNos(n.filhos));
+  }
+  RE_URL.lastIndex = 0;
+  return urls;
+}
+
 /**
  * Converte o texto em nós. `vivo` anima o cursor no fim enquanto o stream corre.
  */
-import { embedDeMidia } from "./media.jsx";
-
-export default function RichText({ texto = "", vivo = false, fontes = [] }) {
+// memo: durante o stream só a última mensagem muda; as anteriores não
+// re-renderizam a cada delta (comparação por texto/fontes, não por pai).
+function RichText({ texto = "", vivo = false, fontes = [] }) {
   // fallback: se o modelo devolver um documento HTML solto (sem cerca), vira artefato também
   const textoOriginal = String(texto || "");
   const htmlCru = (() => {
@@ -113,101 +170,69 @@ export default function RichText({ texto = "", vivo = false, fontes = [] }) {
     if (/```\s*(html|htm|svg)/i.test(bruto)) return "";
     return m[1];
   })();
-  const textoVisivel = htmlCru ? String(texto).replace(htmlCru, "").trim() : texto;
-  const blocos = useMemo(() => {
-    // quando o documento HTML virou artefato, ele sai do texto (nunca mostramos HTML cru)
-    const texto = htmlCru ? "" : textoOriginal;
-    const saida = [];
-    let cursor = 0;
-    let chave = 0;
-    RE_CODIGO.lastIndex = 0;
-    let m;
-    const empurrarTexto = (trecho) => {
-      if (!trecho) return;
-      // imagem em markdown ![alt](url)
-      const pedacos = [];
-      let ultimo = 0;
-      let mi;
-      RE_IMG_MD.lastIndex = 0;
-      while ((mi = RE_IMG_MD.exec(trecho))) {
-        if (mi.index > ultimo) pedacos.push({ tipo: "texto", valor: trecho.slice(ultimo, mi.index) });
-        pedacos.push({ tipo: "figura", alt: mi[1], url: mi[2] });
-        ultimo = mi.index + mi[0].length;
-      }
-      if (ultimo < trecho.length) pedacos.push({ tipo: "texto", valor: trecho.slice(ultimo) });
-      for (const p of pedacos) {
-        if (p.tipo === "texto") {
-          for (const paragrafo of p.valor.split(/\n{2,}/)) {
-            const limpo = paragrafo.replace(/^\n+|\n+$/g, "");
-            if (!limpo.trim()) continue;
-            const ehItem = /^\s*[-*•]\s+/m.test(limpo);
-            const ehNum = /^\s*\d+[.)]\s+/m.test(limpo);
-            if (ehItem || ehNum) {
-              const itens = limpo.split("\n").filter((l) => l.trim());
-              saida.push({
-                tipo: "lista",
-                ordenada: ehNum,
-                itens: itens.map((l) => l.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, "")),
-                chave: chave++,
-              });
-            } else {
-              saida.push({ tipo: "paragrafo", valor: limpo, chave: chave++ });
-            }
-          }
-        } else {
-          saida.push({ ...p, chave: chave++ });
-        }
-      }
-    };
-    while ((m = RE_CODIGO.exec(texto))) {
-      empurrarTexto(texto.slice(cursor, m.index));
-      saida.push({ tipo: "codigo", linguagem: m[1], codigo: m[2].replace(/\n$/, ""), chave: chave++ });
-      cursor = m.index + m[0].length;
-    }
-    empurrarTexto(texto.slice(cursor));
-    return saida;
-  }, [texto, textoOriginal, htmlCru]);
+  const blocos = useMemo(
+    () => (htmlCru ? [] : parseBlocos(textoOriginal)),
+    [textoOriginal, htmlCru],
+  );
 
-  const embedDeMidiaSeguro = (url) => {
+  const embedDe = (url) => {
     try {
-      return embedDeMidia(url) || "";
+      return youtube(url) || vimeo(url) || embedDeMidia(url) || "";
     } catch {
-      return "";
+      return youtube(url) || vimeo(url) || "";
     }
   };
 
-  const embedDe = (url) => youtube(url) || vimeo(url) || embedDeMidiaSeguro(url);
-
-  return (
-    <div className={`rich${vivo ? " vivo" : ""}`}>
-      {htmlCru ? <ArtefatoFrame html={htmlCru} /> : null}
-      {blocos.map((b) => {
-        if (b.tipo === "codigo") return <BlocoCodigo key={b.chave} linguagem={b.linguagem} codigo={b.codigo} />;
-        if (b.tipo === "figura") {
-          return (
-            <figure key={b.chave} className="rich-figura">
-              <a href={b.url} target="_blank" rel="noopener noreferrer"><img src={b.url} alt={b.alt || ""} loading="lazy" /></a>
-              {b.alt ? <figcaption>{b.alt}</figcaption> : null}
-            </figure>
-          );
-        }
-        if (b.tipo === "lista") {
-          const Tag = b.ordenada ? "ol" : "ul";
-          return (
-            <Tag key={b.chave} className="rich-lista">
-              {b.itens.map((item, i) => <li key={i}>{linhaComLinks(item, `l${b.chave}-${i}`, fontes)}</li>)}
-            </Tag>
-          );
-        }
-        // parágrafo: vídeo do YouTube/Vimeo vira player, mesmo citado no meio do texto
-        const urls = b.valor.match(RE_URL) || [];
-        const players = [...new Set(urls.map(embedDe).filter(Boolean))];
-        const soVideo = players.length === 1 && b.valor.replace(RE_URL, "").trim().length < 4;
+  const renderBloco = (b, chave) => {
+    switch (b.tipo) {
+      case "codigo":
+        return <BlocoCodigo key={chave} linguagem={b.linguagem} codigo={b.codigo} />;
+      case "figura":
         return (
-          <div key={b.chave} className="rich-bloco">
-            {!soVideo && (
-              <p className="rich-p">{linhaComLinks(b.valor, `p${b.chave}`, fontes)}</p>
-            )}
+          <figure key={chave} className="rich-figura">
+            <a href={b.url} target="_blank" rel="noopener noreferrer"><img src={b.url} alt={b.alt || ""} loading="lazy" /></a>
+            {b.alt ? <figcaption>{b.alt}</figcaption> : null}
+          </figure>
+        );
+      case "titulo": {
+        const Tag = `h${Math.min(6, b.nivel + 1)}`;
+        return <Tag key={chave} className="rich-titulo">{renderNos(b.filhos, chave, fontes)}</Tag>;
+      }
+      case "separador":
+        return <hr key={chave} className="rich-separador" />;
+      case "formula":
+        return <pre key={chave} className="rich-formula-bloco"><code>{b.valor}</code></pre>;
+      case "citacao":
+        return (
+          <blockquote key={chave} className="rich-citacao">
+            {b.filhos.map((filho, i) => renderBloco(filho, `${chave}-q${i}`))}
+          </blockquote>
+        );
+      case "tabela":
+        return <BlocoTabela key={chave} cabecalho={b.cabecalho} alinhar={b.alinhar} linhas={b.linhas} fontes={fontes} />;
+      case "lista": {
+        const Tag = b.itens[0]?.ordenada ? "ol" : "ul";
+        return (
+          <Tag key={chave} className="rich-lista">
+            {b.itens.map((item, i) => (
+              <li key={i} style={item.nivel ? { marginLeft: item.nivel * 18 } : undefined}>
+                {item.marcado !== null && item.marcado !== undefined
+                  ? <input type="checkbox" checked={item.marcado} disabled readOnly aria-label={item.marcado ? "feito" : "pendente"} />
+                  : null}
+                {renderNos(item.filhos, `${chave}-l${i}`, fontes)}
+              </li>
+            ))}
+          </Tag>
+        );
+      }
+      default: {
+        // parágrafo: vídeo do YouTube/Vimeo vira player, mesmo citado no meio do texto
+        const players = [...new Set(urlsDosNos(b.filhos).map(embedDe).filter(Boolean))];
+        const soVideo = players.length === 1 && textoPuro(b.filhos).replace(RE_URL, "").trim().length < 4;
+        RE_URL.lastIndex = 0;
+        return (
+          <div key={chave} className="rich-bloco">
+            {!soVideo && <p className="rich-p">{renderNos(b.filhos, chave, fontes)}</p>}
             {players.map((src, i) => (
               <div key={`emb${i}`} className="rich-embed">
                 <iframe src={src} title="vídeo" allow="accelerometer; autoplay; clipboard-write; encrypted-media; picture-in-picture" allowFullScreen loading="lazy" />
@@ -215,8 +240,17 @@ export default function RichText({ texto = "", vivo = false, fontes = [] }) {
             ))}
           </div>
         );
-      })}
+      }
+    }
+  };
+
+  return (
+    <div className={`rich${vivo ? " vivo" : ""}`}>
+      {htmlCru ? <ArtefatoFrame html={htmlCru} /> : null}
+      {blocos.map((b, i) => renderBloco(b, `b${i}`))}
       {vivo && <span className="caret" aria-hidden="true" />}
     </div>
   );
 }
+
+export default memo(RichText);

@@ -315,7 +315,7 @@ export default function ClimaGoogle({ config, onConfig, compacto = false, onMini
       <section className="wx wx-erro" role="alert">
         <b>Clima indisponível</b>
         <p>{erro}</p>
-        <button type="button" className="wx-btn" onClick={() => { setEstado("carregando"); carregar(true); }}>Tentar de novo</button>
+        <button type="button" className="wx-btn" disabled={atualizando} onClick={() => { setEstado("carregando"); carregar(true); }}>{atualizando ? "Tentando de novo…" : "Tentar de novo"}</button>
       </section>
     );
   }

@@ -191,3 +191,22 @@ export function resumirModelosAvancado(respostaModels, respostaStatus) {
     verificadoEm: respostaStatus?.verificado_em ?? null,
   };
 }
+
+/**
+ * Resumo honesto de fallback para a tela: só existe quando o servidor
+ * informou o modelo usado E (houve mais de uma tentativa OU o usado difere
+ * de um pedido específico). Pedido "auto"/"melhor" não é modelo, então
+ * trocar dele para um id real não é fallback. Tentativas vêm do evento
+ * "modelo" como "id" ou "id!" (falhou). Sem dado do servidor: null.
+ */
+export function resumoFallback({ modeloPedido, modeloUsado, tentativas } = {}) {
+  const usado = String(modeloUsado ?? "").trim();
+  if (!usado || usado === "auto" || usado === "melhor") return null;
+  const lista = (Array.isArray(tentativas) ? tentativas : [])
+    .map((t) => String(t ?? "").trim()).filter(Boolean);
+  const falharam = lista.filter((t) => t.endsWith("!")).map((t) => t.slice(0, -1));
+  const pedido = String(modeloPedido ?? "").trim();
+  const trocouDoPedido = pedido && pedido !== "auto" && pedido !== "melhor" && pedido !== usado;
+  if (!falharam.length && lista.length <= 1 && !trocouDoPedido) return null;
+  return { usado, falharam, total: Math.max(lista.length, falharam.length + 1) };
+}

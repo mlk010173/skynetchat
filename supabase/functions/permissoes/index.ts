@@ -3,8 +3,8 @@
 // POST /permissoes?action=politica      -> { ferramenta, politica } grava a escolha do usuário
 // POST /permissoes?action=decidir       -> { id, autorizar } autoriza ou nega um pedido
 // POST /permissoes?action=reset         -> volta tudo ao padrão
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
-import { decidir, painel, PADROES } from "../_shared/permissoes.ts";
+import { contaDaSessao, contaPorAuthUserId, svc } from "../_shared/sessao.ts";
+import { decidir, matrizDoModo, modoDaConta, painel, PADROES } from "../_shared/permissoes.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const CORS = {
@@ -47,7 +47,18 @@ Deno.serve(async (req) => {
 
   if (req.method === "GET" || acao === "listar") {
     const dados = await painel(dono);
-    return json({ ok: true, conta: conta?.nickname ?? null, ...dados });
+    // matriz honesta do modo atual (backend manda; a página só exibe)
+    let tier = conta?.tier ?? "free";
+    let papel = conta?.role === "admin" ? "dev" : "user";
+    if (!conta) {
+      const donoConta = await contaPorAuthUserId(dono).catch(() => null);
+      if (donoConta) {
+        tier = donoConta.role === "admin" ? "admin" : donoConta.tier;
+        if (donoConta.role === "admin") papel = "dev";
+      }
+    }
+    const matriz = matrizDoModo(modoDaConta({ logado: true, papel, tier }));
+    return json({ ok: true, conta: conta?.nickname ?? null, tier, papel, matriz, ...dados });
   }
 
   if (req.method !== "POST") return json({ ok: false, error: "Método não suportado." }, 405);

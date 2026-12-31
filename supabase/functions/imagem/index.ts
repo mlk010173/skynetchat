@@ -10,6 +10,8 @@
 // (grátis) em vez de 503 — a chave NVIDIA só é usada com quota confirmada.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corpoImagemNvidia, dimensoesFlux2, MODELOS_IMAGEM, prepararPrompt } from "../_shared/midia-geracao.ts";
+import { resolverIdentidade } from "../_shared/identidade.ts";
+import { ferramentaBloqueada, registrarAprovacaoLeve } from "../_shared/permissoes.ts";
 
 const K = Deno.env.get("OPENAI_API_KEY") ?? "";
 const SUPA_URL = Deno.env.get("SUPABASE_URL") ?? "";
@@ -119,6 +121,22 @@ Deno.serve(async (req) => {
   }
   const prompt = String(body.prompt ?? body.p ?? "").trim().slice(0, 1200);
   if (!prompt) return json(400, { ok: false, error: "prompt obrigatorio" });
+
+  // Permissões do dono: logado que bloqueou "imagem" não gera nem pelo
+  // botão direto. Anônimo (novato) segue com a quota por IP, como antes.
+  // O clique direto conta como a autorização leve do dia para o chat.
+  const ident = await resolverIdentidade(req).catch(() => null);
+  if (ident && !ident.interno) {
+    const donos = [ident.id, ident.authUserId ?? "", ident.contaId ?? ""];
+    if (await ferramentaBloqueada(donos, "imagem").catch(() => false)) {
+      return json(403, {
+        ok: false,
+        codigo: "permissao_bloqueada",
+        error: "Gerar imagem está bloqueado nas suas Permissões. Libere em Permissões para usar.",
+      });
+    }
+    void registrarAprovacaoLeve(ident.id, "imagem").catch(() => {});
+  }
 
   const nomeModelo = String(body.modelo ?? body.model ?? MODELO_PADRAO);
   const qual = MODELOS[nomeModelo] ?? MODELOS[MODELO_PADRAO];

@@ -12,6 +12,7 @@ import { criarComputador, ACOES_DISPONIVEIS as ACOES_COMPUTADOR, executarAcao } 
 import { criarToolRegistry } from "./engine/tool-registry.mjs";
 import { AGENTES, selecionarAgente, planejarTarefa } from "./engine/agents.mjs";
 import { criarTaskEngine } from "./engine/task-engine.mjs";
+import { negacaoAvancado, planoDosHeaders, recursoDaFerramenta } from "./plano.mjs";
 
 const run = promisify(execFile);
 const PORT = process.env.PORT ?? 10000;
@@ -733,6 +734,8 @@ async function lerCorpo(req) {
  * usuário e o tier são checados antes, na edge agent/permissoes).
  */
 export async function executarFerramenta(nome, args = {}, ctx = {}) {
+  const recurso = recursoDaFerramenta(nome);
+  if (recurso && ctx?.plano && !ctx.plano.pode) return negacaoAvancado(recurso, ctx.plano.tier);
   const r = await toolRegistry.executar(nome, args ?? {}, {
     userId: "agent-token", permissao: "ADMIN", aprovado: true, ...ctx,
   });
@@ -752,7 +755,16 @@ function contextoDaRequisicao(req) {
     permissao: "ADMIN",
     aprovado: true,
     execucaoId: req?.execucaoId,
+    plano: planoDosHeaders(req?.headers ?? {}),
   };
+}
+
+/** 403 se o plano repassado pela edge é free e a ferramenta é Computador/Codex. */
+function recusarPlano(req, res, recurso) {
+  const plano = planoDosHeaders(req?.headers ?? {});
+  if (!recurso || plano.pode) return false;
+  json(res, 403, negacaoAvancado(recurso, plano.tier));
+  return true;
 }
 
 export const handler = async (req, res) => {
@@ -781,6 +793,7 @@ export const handler = async (req, res) => {
   // ---- SKYNET COMPUTER / LIVE WORKSPACE (/compute/iniciar, /compute/tela, ...) ----
   if (url.pathname === "/compute" || url.pathname.startsWith("/compute/")) {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
+    if (recusarPlano(req, res, "computador")) return;
     if (url.pathname === "/compute" && req.method !== "POST") {
       return json(res, 200, { ok: true, acoes: ACOES_COMPUTADOR });
     }
@@ -806,6 +819,7 @@ export const handler = async (req, res) => {
 
   if (url.pathname === "/tools/terminal" && req.method === "POST") {
     if (!agenteAutorizado(req)) return json(res, 401, { ok: false, erro: "nao autorizado" });
+    if (recusarPlano(req, res, "codex")) return;
     const dados = await lerCorpo(req);
     if (!dados) return json(res, 400, { ok: false, erro: "JSON invalido" });
     return json(res, 200, await executarFerramenta("terminal", dados, contextoDaRequisicao(req)));
@@ -887,6 +901,7 @@ export const handler = async (req, res) => {
     }
     const mTool = url.pathname.match(/^\/engine\/tools\/([a-z0-9_]+)$/);
     if (mTool && req.method === "POST") {
+      if (recusarPlano(req, res, recursoDaFerramenta(mTool[1]))) return;
       const b = (await lerCorpo(req)) ?? {};
       // Execução direta estruturada: sensível exige aprovado:true explícito
       // do chamador interno (a aprovação do usuário vem da edge/permissoes).
@@ -899,6 +914,9 @@ export const handler = async (req, res) => {
     }
     if (url.pathname === "/engine/tasks" && req.method === "POST") {
       const b = (await lerCorpo(req)) ?? {};
+      const passoAvancado = (Array.isArray(b.passos) ? b.passos : [])
+        .map((p) => recursoDaFerramenta(p?.toolId)).find(Boolean);
+      if (recusarPlano(req, res, passoAvancado ?? null)) return;
       const criada = taskEngine.criarTarefa({
         userId: b.userId ?? ctx.userId, titulo: b.titulo, passos: b.passos,
         idempotencyKey: b.idempotencyKey, maxTentativas: b.maxTentativas,

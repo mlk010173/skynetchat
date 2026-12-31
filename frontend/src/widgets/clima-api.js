@@ -114,17 +114,43 @@ export function limparCache() {
 
 export { TTL_MS, CHAVE_CACHE, CHAVE_PREFS };
 
-/** fetch com timeout real (AbortController). */
-async function pegar(url, ms = TIMEOUT_MS) {
+/** fetch com timeout real (AbortController) e UMA repeticao em falha
+ * transitoria (rede/timeout/429/5xx). 4xx nao repete: repetir nao muda.
+ * A causa final vai no erro (err.causa / err.tentativas) para a UI ser
+ * honesta em vez de um "indisponivel" generico. */
+async function pegarUmaVez(url, ms) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   try {
     const r = await fetch(url, { signal: ctrl.signal, headers: { accept: "application/json" } });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (!r.ok) {
+      const e = new Error(`HTTP ${r.status}`);
+      e.status = r.status;
+      throw e;
+    }
     return await r.json();
   } finally {
     clearTimeout(t);
   }
+}
+
+async function pegar(url, ms = TIMEOUT_MS) {
+  let ultimo = null;
+  for (let tentativa = 1; tentativa <= 2; tentativa++) {
+    try {
+      return await pegarUmaVez(url, ms);
+    } catch (e) {
+      ultimo = e;
+      const transitoria = e?.name === "AbortError" || e?.status === 429 || (e?.status >= 500) || e?.status === undefined;
+      if (tentativa === 2 || !transitoria) {
+        e.tentativas = tentativa;
+        e.causa = e?.name === "AbortError" ? "tempo esgotado" : String(e?.message ?? e);
+        throw e;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+  throw ultimo;
 }
 
 /* --------------------------------------------------- preferências (local) */
@@ -673,10 +699,13 @@ export async function carregarClima({ lat, lon, unidade = "C", forcar = false, l
         tipo: "rede",
       };
     }
+    const causa = previsao.reason?.causa || previsao.reason?.message || "rede ou bloqueio do navegador";
+    const tentativas = previsao.reason?.tentativas ?? 1;
     return {
       ok: false,
-      erro: "não consegui falar com o serviço de clima (rede ou bloqueio do navegador)",
+      erro: `não consegui falar com o serviço de clima após ${tentativas} tentativa${tentativas > 1 ? "s" : ""} (${causa}). Tente de novo em instantes.`,
       tipo: "rede",
+      tentativas,
       unidade: un,
     };
   }

@@ -8,7 +8,7 @@ const ATALHOS = ["help", "ls", "tree", "du", "date", "curl https://example.com"]
 export default function Sandbox() {
   const { autenticado } = useAuth();
   const [linhas, setLinhas] = useState([
-    { tipo: "sys", texto: "Terminal isolado do SKYNET. Cada conta tem a própria pasta, nada roda na máquina do servidor." },
+    { tipo: "sys", texto: "Terminal isolado do SKYNET (Codex, PRO/dev/admin — o plano free não inclui). Cada conta tem a própria pasta, nada roda na máquina do servidor." },
     { tipo: "sys", texto: 'Digite "help" para ver os comandos. Enter executa, ↑ repete o anterior.' },
   ]);
   const [cmd, setCmd] = useState("");

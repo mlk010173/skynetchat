@@ -25,9 +25,9 @@ const items = [
   { label: "Histórico de conversas", desc: "Revise chats anteriores salvos", icon: IconHistory },
   { label: "Imagens", desc: "Gere imagens sob demanda com IA", icon: IconImage },
   { label: "Prompts", desc: "Diretrizes e prompts estruturados", icon: IconChat },
-  { label: "Computador", tag: "REAL", desc: "Navegador real com tela ao vivo", icon: IconServer },
-  { label: "Inspecionar", tag: "REAL", desc: "DOM, console, rede e desempenho da página", icon: IconCode },
-  { label: "Codex", tag: "REAL", desc: "Terminal e sandbox seguro", icon: IconCode },
+  { label: "Computador", tag: "PRO", desc: "Navegador real com tela ao vivo (PRO/dev/admin; free não inclui)", icon: IconServer },
+  { label: "Inspecionar", tag: "PRO", desc: "DOM, console, rede e desempenho da página (PRO/dev/admin)", icon: IconCode },
+  { label: "Codex", tag: "PRO", desc: "Terminal e sandbox (PRO/dev/admin; free não inclui)", icon: IconCode },
   { label: "Widgets", tag: "MODULAR", desc: "Painel extensível de widgets", icon: IconSpark },
   { label: "Ferramentas do Agente", desc: "Teste ao vivo das capacidades do modelo", icon: IconBrain },
   { label: "CRM", desc: "Contatos, pipeline e atividades", icon: IconUsers },
@@ -45,7 +45,7 @@ const items = [
 ];
 
 /** Drawer lateral: interface do site real com backend próprio. */
-export default function Sidebar({ open, onClose, active, onSelect, logged, onLogout, say, onOpenConv, onDeleteConv, draftFill }) {
+export default function Sidebar({ open, onClose, active, onSelect, logged, onLogout, say, onOpenConv, onDeleteConv, draftFill, compacta = false, onAlternarCompacta }) {
   const navigate = useNavigate();
   const [view, setView] = useState("menu");
   const [supMsg, setSupMsg] = useState("");
@@ -58,6 +58,18 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
     try { return JSON.parse(localStorage.getItem("skynet-menu-fechados") || "[]"); } catch { return []; }
   });
   const gaveta = useRef(null);
+  // >=1080px a sidebar e rail fixo visivel (sistema.css); tratá-la como
+  // drawer fechado deixava o rail visivel porem inert/aria-hidden.
+  const [desktop, setDesktop] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(min-width: 1080px)").matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1080px)");
+    const aoMudar = (e) => setDesktop(e.matches);
+    mq.addEventListener("change", aoMudar);
+    return () => mq.removeEventListener("change", aoMudar);
+  }, []);
+  const modal = open && !desktop;
   const quemAbriu = useRef(null);
   const alternarGrupo = (t) => setFechados((atual) => {
     const novo = atual.includes(t) ? atual.filter((x) => x !== t) : [...atual, t];
@@ -67,7 +79,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
 
   // acessibilidade do drawer: Esc fecha, foco entra ao abrir, Tab fica preso, foco volta ao fechar
   useEffect(() => {
-    if (!open) return undefined;
+    if (!modal) return undefined;
     quemAbriu.current = document.activeElement;
     const el = gaveta.current;
     const alvos = () => [...(el?.querySelectorAll('button:not([disabled]), a[href], input, textarea, [tabindex]:not([tabindex="-1"])') ?? [])].filter((n) => n.offsetParent !== null);
@@ -87,7 +99,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
       document.removeEventListener("keydown", tecla);
       quemAbriu.current?.focus?.();
     };
-  }, [open, onClose]);
+  }, [modal, onClose]);
   const [convs, setConvs] = useState([]);
   const [buscaConv, setBuscaConv] = useState("");
   const [histEstado, setHistEstado] = useState("ocioso"); // ocioso|carregando|erro
@@ -374,13 +386,25 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
 
   return (
     <>
-      <div className={`scrim ${open ? "show" : ""}`} onClick={onClose} />
-      <aside ref={gaveta} className={`drawer ${open ? "open" : ""}`} aria-hidden={!open} {...(open ? { role: "dialog", "aria-modal": "true", "aria-label": "Menu principal" } : { inert: "" })}>
+      <div className={`scrim ${modal ? "show" : ""}`} onClick={onClose} />
+      <aside id="skynet-sidebar" ref={gaveta} className={`drawer ${open ? "open" : ""} ${compacta && view === "menu" ? "compacta" : ""}`} aria-hidden={!open && !desktop} {...(modal ? { role: "dialog", "aria-modal": "true", "aria-label": "Menu principal" } : !open && !desktop ? { inert: "" } : { "aria-label": "Menu principal" })}>
         <div className="drawer-head">
           <div className="brand">
             <img src={`${import.meta.env.BASE_URL}skynet-logo-vermelha.png`} alt="" className="brand-logo" />
             <span>SKYNETchat</span>
           </div>
+          {onAlternarCompacta && (
+            <button
+              type="button"
+              className="icon-btn muted dl-recolher"
+              onClick={onAlternarCompacta}
+              aria-pressed={compacta}
+              aria-label={compacta ? "Expandir menu" : "Recolher menu"}
+              title={compacta ? "Expandir menu" : "Recolher menu"}
+            >
+              <span aria-hidden="true">{compacta ? "»" : "«"}</span>
+            </button>
+          )}
           <button type="button" className="icon-btn muted" onClick={onClose} aria-label="Fechar menu">
             <IconClose />
           </button>
@@ -403,6 +427,9 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
             <button
               type="button"
               className="dl-cta"
+              aria-label="Novo chat"
+              title="Novo chat"
+              data-rotulo="Novo chat"
               onClick={() => { onSelect("Novo chat"); onClose(); }}
             >
               <IconEdit width={18} height={18} />
@@ -437,6 +464,9 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                       key={label}
                       type="button"
                       className={`drawer-item ${active === label ? "active" : ""}`}
+                      aria-label={label}
+                      title={label}
+                      data-rotulo={label}
                       onClick={() => abrirItem(label)}
                     >
                       <Icon className="di-icon" />
@@ -939,30 +969,30 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
           {logged ? (
             <>
               <p className="account-line">Conta ativa · código ou e-mail e senha</p>
-              <Link to="/account" className="drawer-item plain" onClick={onClose}>
+              <Link to="/account" className="drawer-item plain" aria-label="Acessar perfil" data-rotulo="Acessar perfil" onClick={onClose}>
                 <IconUser className="di-icon" />
                 <span className="di-title">Acessar perfil</span>
               </Link>
-              <Link to="/dashboard" className="drawer-item plain" onClick={onClose}>
+              <Link to="/dashboard" className="drawer-item plain" aria-label="Meu painel" data-rotulo="Meu painel" onClick={onClose}>
                 <IconGlobe className="di-icon" />
                 <span className="di-title">Meu painel</span>
               </Link>
-              <Link to="/widgets" className="drawer-item plain" onClick={onClose}>
+              <Link to="/widgets" className="drawer-item plain" aria-label="Widgets" data-rotulo="Widgets" onClick={onClose}>
                 <IconZap className="di-icon" />
                 <span className="di-title">Widgets</span>
               </Link>
-              <button type="button" className="drawer-item plain" onClick={() => { onClose(); onLogout(); }}>
+              <button type="button" className="drawer-item plain" aria-label="Sair da conta" data-rotulo="Sair da conta" onClick={() => { onClose(); onLogout(); }}>
                 <IconClose className="di-icon" />
                 <span className="di-title">Sair da conta</span>
               </button>
             </>
           ) : (
             <>
-              <Link to="/widgets" className="drawer-item plain" onClick={onClose}>
+              <Link to="/widgets" className="drawer-item plain" aria-label="Widgets" data-rotulo="Widgets" onClick={onClose}>
                 <IconZap className="di-icon" />
                 <span className="di-title">Widgets</span>
               </Link>
-              <Link to="/login" className="drawer-item plain" onClick={onClose}>
+              <Link to="/login" className="drawer-item plain" aria-label="Fazer login / Criar conta" data-rotulo="Fazer login / Criar conta" onClick={onClose}>
                 <IconUser className="di-icon" />
                 <span className="di-title">Fazer login / Criar conta</span>
               </Link>

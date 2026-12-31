@@ -66,6 +66,13 @@ export function parseInline(texto) {
       i += m[0].length;
       continue;
     }
+    // imagem inline ![alt](url) — antes do link, senão vira "!" + link
+    if ((m = resto.match(/^!\[([^\]\n]{0,300})\]\((https?:\/\/[^)\s]{1,2000})\)/))) {
+      despejar();
+      saida.push({ tipo: "imagem", alt: m[1], url: m[2] });
+      i += m[0].length;
+      continue;
+    }
     // link [texto](url)
     if ((m = resto.match(/^\[([^\]\n]{1,300})\]\(([^)\s]{1,2000})\)/))) {
       const url = urlSegura(m[2]);
@@ -368,6 +375,7 @@ export function textoPuro(nos) {
     if (n.tipo === "texto" || n.tipo === "codigo" || n.tipo === "formula") return n.valor;
     if (n.tipo === "mencao") return `@${n.nome}`;
     if (n.tipo === "citacao") return `[${n.indice}]`;
+    if (n.tipo === "imagem") return n.alt || "";
     return textoPuro(n.filhos);
   }).join("");
 }
