@@ -153,3 +153,35 @@ describe("Toasts", () => {
     expect(renderToStaticMarkup(<Toasts toasts={toasts} />)).not.toContain("aa-toast-fechar");
   });
 });
+
+describe("patch 2026-12-31: acessibilidade", () => {
+  it("status dinâmico expõe uma única região live (thinking decorativo)", () => {
+    const estado = estadoCom([ev("agent.started"), ev("agent.thinking")]);
+    const html = renderToStaticMarkup(<DynamicStatusText estado={estado} />);
+    expect(html.match(/role="status"/g)).toHaveLength(1);
+    expect(html).toContain('aria-hidden="true"');
+  });
+
+  it("botão do feed sem aria-label escondendo título/resumo, com aria-controls", () => {
+    const estado = estadoCom([
+      ev("tool.started", { metadata: { tool: "web" } }),
+      ev("tool.completed", { metadata: { tool: "web" } }),
+    ]);
+    const html = renderToStaticMarkup(<ActivityFeed estado={estado} />);
+    expect(html).not.toContain('aria-label="Expandir atividades"');
+    expect(html).toContain("aria-controls=");
+    expect(html).toContain("Atividades");
+    expect(html).toContain("1 etapa");
+  });
+
+  it("toast warning é status/polite; só error é alert/assertive", () => {
+    const aviso = renderToStaticMarkup(
+      <Toasts toasts={adicionarToast([], { tipo: "warning", titulo: "atenção", agora: 0 })} />);
+    expect(aviso).toContain('role="status"');
+    expect(aviso).not.toContain('role="alert"');
+    const erro = renderToStaticMarkup(
+      <Toasts toasts={adicionarToast([], { tipo: "error", titulo: "falhou", agora: 0 })} />);
+    expect(erro).toContain('role="alert"');
+    expect(erro).toContain('aria-live="assertive"');
+  });
+});

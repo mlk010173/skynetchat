@@ -2,7 +2,14 @@
    Cores por significado: laranja processando, azul aguardando/info,
    verde concluído, vermelho erro, cinza inativo/cancelado. */
 
-.aa-manager {
+.aa-manager,
+.aa-toasts,
+.aa-skeleton,
+.aa-thinking,
+.aa-badge,
+.aa-status,
+.aa-progresso,
+.aa-feed {
   --aa-processing: #f97316;
   --aa-waiting: #3b82f6;
   --aa-info: #3b82f6;
@@ -14,6 +21,8 @@
   --aa-border: rgba(127, 127, 127, 0.22);
   --aa-text: inherit;
   --aa-muted: rgba(127, 127, 127, 0.95);
+}
+.aa-manager {
   display: flex;
   flex-direction: column;
   gap: 8px;

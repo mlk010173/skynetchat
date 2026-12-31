@@ -307,3 +307,60 @@ describe("toasts", () => {
     expect(toasts[0].tipo).toBe("success");
   });
 });
+
+describe("patch 2026-12-31: itens instantâneos, cancelamento, paralelismo", () => {
+  it("model.selected running fecha em agent.completed; progresso 100", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("agent.started"),
+      ev("model.selected", { status: "running" }),
+      ev("agent.completed"),
+    ]);
+    const modelo = itensFeed(estado).find((i) => i.categoria === "model");
+    expect(modelo.status).toBe("completed");
+    expect(statusAtual(estado).status).toBe("completed");
+    expect(progressoAtividade(estado).percentual).toBe(100);
+  });
+
+  it("model.retrying fecha como failed em agent.failed", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("model.retrying", { status: "retrying" }),
+      ev("agent.failed"),
+    ]);
+    expect(itensFeed(estado).find((i) => i.categoria === "model").status).toBe("failed");
+  });
+
+  it("ferramenta em execução NÃO fecha em agent.completed", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("tool.started", { metadata: { tool: "web_pesquisar" } }),
+      ev("agent.completed"),
+    ]);
+    expect(itensFeed(estado).find((i) => i.categoria === "tool").status).toBe("running");
+  });
+
+  it("agent.cancelled com status failed normaliza para cancelled", () => {
+    const r = validarEvento({ event_id: "x1", type: "agent.cancelled", status: "failed" });
+    expect(r.evento.status).toBe("cancelled");
+  });
+
+  it("terminal duplicado da mesma tarefa (event_id diferente) é deduplicado", () => {
+    let estado = estadoInicialAtividade({ conversationId: "c1", taskId: "t1" });
+    estado = aplicarEvento(estado, ev("agent.cancelled", { status: "cancelled" }));
+    const depois = aplicarEvento(estado, ev("agent.cancelled", { status: "failed" }));
+    expect(depois).toBe(estado);
+    estado = aplicarEvento(estado, ev("agent.completed"));
+    expect(aplicarEvento(estado, ev("agent.completed"))).toBe(estado);
+  });
+
+  it("chamadas paralelas da mesma ferramenta com tool_call_id viram 2 itens", () => {
+    const estado = aplicarTodos(estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }), [
+      ev("tool.started", { metadata: { tool: "web_pesquisar", tool_call_id: "call-a" } }),
+      ev("tool.started", { metadata: { tool: "web_pesquisar", tool_call_id: "call-b" } }),
+      ev("tool.completed", { metadata: { tool: "web_pesquisar", tool_call_id: "call-b" } }),
+      ev("tool.completed", { metadata: { tool: "web_pesquisar", tool_call_id: "call-a" } }),
+    ]);
+    const ferramentas = itensFeed(estado).filter((i) => i.categoria === "tool");
+    expect(ferramentas).toHaveLength(2);
+    expect(ferramentas.every((i) => i.status === "completed")).toBe(true);
+    expect(ferramentas[0].duracaoMs).toBeGreaterThan(ferramentas[1].duracaoMs);
+  });
+});

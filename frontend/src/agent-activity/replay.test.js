@@ -156,3 +156,11 @@ describe("associarHistoricoMensagens", () => {
     expect(associarHistoricoMensagens([], [linha()], { conversationId: "c1" })).toEqual([]);
   });
 });
+
+describe("patch 2026-12-31: cancelamento no replay", () => {
+  it("linha agent.cancelled/failed vira evento cancelled", () => {
+    const e = linhaParaEvento(linha({ event_type: "agent.cancelled", status: "failed" }));
+    expect(e.type).toBe("agent.cancelled");
+    expect(e.status).toBe("cancelled");
+  });
+});

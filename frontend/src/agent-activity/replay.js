@@ -34,7 +34,7 @@ export function linhaParaEvento(linha) {
     conversation_id: linha.conversation_id ?? null,
     agent_id: linha.agent_id ?? null,
     type: linha.event_type ?? linha.type,
-    status: linha.status,
+    status: (linha.event_type ?? linha.type) === "agent.cancelled" ? "cancelled" : linha.status,
     title: linha.title ?? null,
     message: linha.message ?? null,
     icon: linha.icon ?? null,

@@ -1776,7 +1776,7 @@ Deno.serve(async (req) => {
         if (atividadeFinalizada) return;
         atividadeFinalizada = true;
         enviaAtividade({
-          type: "agent.cancelled", status: "failed", title: "Execução cancelada",
+          type: "agent.cancelled", status: "cancelled", title: "Execução cancelada",
           message: "O cliente encerrou o stream", icon: "error", enviar: false,
         });
       };
@@ -1788,6 +1788,27 @@ Deno.serve(async (req) => {
         if (nome === "memoria") return { prefixo: "tool", icone: "memory" };
         return { prefixo: "tool", icone: "tool" };
       };
+      // tool_call_id único por chamada: executando abre id, terminal fecha o
+      // mais antigo da mesma ferramenta (FIFO) — chamadas paralelas da mesma
+      // ferramenta não se misturam no feed. Id vindo do chamador tem prioridade.
+      const chamadasAbertas = new Map<string, string[]>();
+      const idDaChamada = (ferramenta: string, estado: string, o: Record<string, unknown>): string | undefined => {
+        const doChamador = typeof o.tool_call_id === "string" && o.tool_call_id ? o.tool_call_id : undefined;
+        if (doChamador) return doChamador;
+        const fila = chamadasAbertas.get(ferramenta) ?? [];
+        if (estado === "executando") {
+          const id = crypto.randomUUID();
+          fila.push(id);
+          chamadasAbertas.set(ferramenta, fila);
+          return id;
+        }
+        if (["concluida", "concluido", "falhou", "falha"].includes(estado) || o.erro) {
+          const id = fila.shift();
+          chamadasAbertas.set(ferramenta, fila);
+          return id;
+        }
+        return fila[0];
+      };
       // Espelha uma etapa real (enviaEtapa) como evento de atividade.
       const atividadeDaEtapa = (o: Record<string, unknown>) => {
         const ferramenta = String(o.ferramenta ?? o.tool ?? "ferramenta");
@@ -1795,8 +1816,10 @@ Deno.serve(async (req) => {
         const estado = String(o.estado ?? o.status ?? "");
         const ms = typeof o.ms === "number" ? Math.round(o.ms) : undefined;
         const fontes = Array.isArray(o.fontes) ? o.fontes.length : undefined;
+        const toolCallId = idDaChamada(ferramenta, estado, o);
         const metadata: Record<string, unknown> = {
           ferramenta,
+          ...(toolCallId ? { tool_call_id: toolCallId } : {}),
           ...(ms !== undefined ? { ms } : {}),
           ...(fontes !== undefined ? { fontes } : {}),
         };

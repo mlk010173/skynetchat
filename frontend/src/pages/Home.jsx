@@ -832,6 +832,8 @@ export default function Home() {
           atividadeEventos: copy[i].atividadeEventos
             ? aplicarEventoAtividade(copy[i].atividadeEventos, {
               event_id: `local-cancel-${mid}-${Date.now()}`,
+              task_id: copy[i].atividadeEventos.taskId ?? null,
+              conversation_id: copy[i].atividadeEventos.conversationId ?? convIdRef.current ?? null,
               type: "agent.cancelled", status: "cancelled",
               title: "Tarefa cancelada", message: "Você interrompeu esta tarefa.",
               icon: "stop", timestamp: new Date().toISOString(),
