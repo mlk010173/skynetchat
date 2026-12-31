@@ -20,6 +20,20 @@ const SUPA_URL = process.env.SUPABASE_URL ?? "";
 const SUPA_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? process.env.SUPABASE_ANON_KEY ?? "";
 const memoriaOk = () => Boolean(SUPA_URL && SUPA_KEY);
 
+// Sentry (monitoramento de erros): ativa só com SENTRY_DSN no ambiente.
+// Import dinâmico para o agente seguir rodando sem a dependência instalada
+// (a suite do CI roda sem npm install) e sem quebrar se o SDK faltar.
+if (process.env.SENTRY_DSN) {
+  import("@sentry/node")
+    .then((Sentry) => Sentry.init({
+      dsn: process.env.SENTRY_DSN,
+      environment: process.env.SENTRY_ENVIRONMENT ?? "production",
+      tracesSampleRate: 0.1,
+      sendDefaultPii: false,
+    }))
+    .catch((e) => console.warn("sentry: SDK indisponivel (" + (e?.message ?? e) + ")"));
+}
+
 // SKYNET COMPUTER montado no mesmo processo: /compute/<acao> exige o mesmo token
 // do agente. O navegador (Chromium) só sobe quando alguém chama "iniciar".
 const computador = criarComputador({ autorizado: agenteAutorizado, prefixo: "/compute", instalarSinais: true });
