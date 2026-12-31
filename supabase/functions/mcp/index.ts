@@ -163,10 +163,15 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
   if (nome === "skynet_status" || nome === "skynet_imagem" || nome === "skynet_print" || nome === "skynet_midia") {
     const base = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/+$/, "");
     const anon = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-    const chamar = async (fn: string, body?: unknown) => {
+    const chamar = async (fn: string, body?: unknown, interno = false) => {
+      // Imagem exige identidade e quota por conta: o MCP já autenticou a
+      // API key, então chama como interno em nome da conta dona da chave.
+      const servico = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
       const r = await fetch(`${base}/functions/v1/${fn}`, {
         method: body ? "POST" : "GET",
-        headers: { apikey: anon, authorization: `Bearer ${anon}`, "content-type": "application/json" },
+        headers: interno && servico
+          ? { apikey: servico, authorization: `Bearer ${servico}`, "x-conta-id": accountId, "content-type": "application/json" }
+          : { apikey: anon, authorization: `Bearer ${anon}`, "content-type": "application/json" },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(60000),
       });
@@ -179,7 +184,7 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
     if (nome === "skynet_imagem") {
       const prompt = String(args?.prompt ?? "").trim();
       if (!prompt) return falha("Faltou o campo 'prompt'.");
-      const d = await chamar("imagem", { prompt });
+      const d = await chamar("imagem", { prompt }, true);
       const link = d?.data_url ?? d?.url ?? d?.imagem ?? "";
       if (!d?.ok || !link) return falha(String(d?.erro ?? d?.error ?? "não foi possível gerar a imagem"));
       return resultado(`Imagem gerada por ${d?.provedor ?? "?"} (${d?.modelo ?? ""}). Link: ${link.slice(0, 120)}`, { url: link, provedor: d?.provedor });
