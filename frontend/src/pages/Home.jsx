@@ -1762,7 +1762,7 @@ export default function Home() {
               </button>
               <Link to="/account?tab=assinatura" className="m-sheet-item destaque" onClick={() => setOpcoesOpen(false)}>
                 <span>Assinar PRO</span>
-                <small>sem limites diários</small>
+                <small>até 400 mensagens por dia</small>
               </Link>
               {logged && (
                 <button type="button" className="m-sheet-item" onClick={() => { setOpcoesOpen(false); abrirSino(); }}>
@@ -2223,7 +2223,7 @@ export default function Home() {
           <div className="limit-card">
             <h3>Seu limite diário acabou</h3>
             <p>Continue exatamente de onde parou. Sem cortes. Sem limites. Do jeito que você quer.</p>
-            <Link to="/account?tab=assinatura" className="limit-cta" onClick={() => setLimitHit(false)}>Continuar sem limites →</Link>
+            <Link to="/account?tab=assinatura" className="limit-cta" onClick={() => setLimitHit(false)}>Ver plano PRO →</Link>
             <button type="button" className="limit-alt" onClick={() => setLimitHit(false)}>Já tenho acesso</button>
           </div>
         </div>

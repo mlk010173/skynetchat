@@ -14,7 +14,7 @@ export default function Account() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
 
-  useEffect(() => { if (params.get("tab")) setTab(params.get("tab")); }, [params]);
+  useEffect(() => { const t=params.get("tab"); if (["conta","seguranca","api","assinatura"].includes(t)) setTab(t); }, [params]);
   const [guest, setGuest] = useState(false);
   const [nick, setNick] = useState("");
   const [nickBusy, setNickBusy] = useState(false);
@@ -45,7 +45,7 @@ export default function Account() {
 
   useEffect(() => {
     getSession().then((s) => {
-      if (s?.user) { setUser(s.user); setNick(String(s.user.user_metadata?.nickname ?? "")); }
+      if (s?.user) { setUser(s.user); setNick(String(s.user.user_metadata?.nickname ?? s.user.user_metadata?.nome ?? "")); }
       else setGuest(true);
     });
   }, []);
@@ -188,8 +188,8 @@ export default function Account() {
 
         <div className="pro-head">
           <div className="pro-badge">{user ? (user.email ? user.email[0].toUpperCase() : "S") : "?"}</div>
-          <h2>Conta FREE</h2>
-          <small>Plano gratuito</small>
+          <h2>Minha conta</h2>
+          <small>Plano e limites reais no painel</small>
         </div>
 
         <div className="pro-tabs" role="tablist">
@@ -235,7 +235,7 @@ export default function Account() {
             {user && <label className="code-label">EMAIL DE RECUPERAÇÃO</label>}
             {user && (
               <div className="nick-box">
-                <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="email@exemplo.com" aria-label="Email de recuperação" autoComplete="email" />
+                <input value={email} onChange={(e) => setEmail(e.target.value)} type="email" inputMode="email" autoComplete="email" placeholder="email@exemplo.com" aria-label="Email de recuperação" autoComplete="email" />
                 <small>Recebe o código de verificação e o seu código de acesso.</small>
                 <button type="button" className="pro-btn" onClick={salvarEmail} disabled={busy}>{busy ? "ENVIANDO…" : "SALVAR E ENVIAR CÓDIGO"}</button>
               </div>
@@ -381,7 +381,7 @@ export default function Account() {
               <small>Desbloqueie todo o potencial</small>
             </div>
             <ul className="pro-list">
-              <li><span className="check">✓</span> Mensagens ilimitadas</li>
+              <li><span className="check">✓</span> Até 400 mensagens por dia</li>
               <li><span className="check">✓</span> Geração de imagens com IA</li>
               <li><span className="check">✓</span> 4.5 MAX com pesquisa profunda</li>
               <li><span className="check">✓</span> Memória da IA</li>
