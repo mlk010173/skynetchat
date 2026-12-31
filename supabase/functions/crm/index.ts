@@ -3,6 +3,7 @@
 // POST /crm?acao=contato|negocio|atividade|etapa|concluir|excluir
 // Auth: sessão do login por código (x-session) ou JWT do Supabase Auth.
 import { contaDaSessao, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -105,6 +106,9 @@ async function painel(db: ReturnType<typeof svc>, id: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
   const id = await dono(req);
   if (!id) return json({ ok: false, error: "Entre na sua conta para usar o CRM." }, 401);
   const db = svc();

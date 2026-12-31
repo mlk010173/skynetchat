@@ -13,6 +13,8 @@ export type Midia = {
   aviso?: string;
 };
 
+import { lancarSeCancelado, sinalComTimeout } from "./cancelamento.ts";
+
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
 export function provedorDaUrl(url: string): string {
@@ -59,11 +61,11 @@ export function linkDeMidia(itens: Array<{ url?: string; titulo?: string }>, pro
 }
 
 /** Busca no YouTube sem chave de API: lê a página de resultados. */
-async function buscarYouTube(consulta: string): Promise<{ url: string; titulo: string } | null> {
+async function buscarYouTube(consulta: string, sinal?: AbortSignal | null): Promise<{ url: string; titulo: string } | null> {
   try {
     const r = await fetch(
       `https://www.youtube.com/results?search_query=${encodeURIComponent(consulta)}&hl=pt&gl=BR&sp=EgIQAQ%253D%253D`,
-      { headers: { "user-agent": UA, "accept-language": "pt-BR,pt;q=0.9" }, signal: AbortSignal.timeout(12000) },
+      { headers: { "user-agent": UA, "accept-language": "pt-BR,pt;q=0.9" }, signal: sinalComTimeout(sinal, 12000) },
     );
     const html = await r.text();
     const ids = [...html.matchAll(/"videoId":"([\w-]{11})"/g)].map((m) => m[1]);
@@ -75,27 +77,29 @@ async function buscarYouTube(consulta: string): Promise<{ url: string; titulo: s
     const titulo = trecho.match(/"text":"([^"]{3,140})"/)?.[1] ?? consulta;
     return { url: `https://www.youtube.com/watch?v=${id}`, titulo };
   } catch {
+    lancarSeCancelado(sinal); // sem cair para o próximo provedor após cancelar
     return null;
   }
 }
 
 /** Busca no Spotify via open.spotify.com (a página devolve links de faixas). */
-async function buscarSpotify(consulta: string): Promise<{ url: string; titulo: string } | null> {
+async function buscarSpotify(consulta: string, sinal?: AbortSignal | null): Promise<{ url: string; titulo: string } | null> {
   try {
     const r = await fetch(
       `https://open.spotify.com/search/${encodeURIComponent(consulta)}`,
-      { headers: { "user-agent": UA, "accept-language": "pt-BR,pt;q=0.9" }, signal: AbortSignal.timeout(12000) },
+      { headers: { "user-agent": UA, "accept-language": "pt-BR,pt;q=0.9" }, signal: sinalComTimeout(sinal, 12000) },
     );
     const html = await r.text();
     const m = html.match(/open\.spotify\.com\/(track|album|playlist)\/([a-zA-Z0-9]{16,})/);
     if (!m) return null;
     return { url: `https://open.spotify.com/${m[1]}/${m[2]}`, titulo: consulta };
   } catch {
+    lancarSeCancelado(sinal); // sem cair para o próximo provedor após cancelar
     return null;
   }
 }
 
-export async function resolverMidia(pedido: PedidoMidia): Promise<Midia> {
+export async function resolverMidia(pedido: PedidoMidia, sinal?: AbortSignal | null): Promise<Midia> {
   const url = String(pedido.url ?? "").trim();
   const consulta = String(pedido.consulta ?? "").trim();
   let provedor = String(pedido.provedor ?? "").toLowerCase();
@@ -125,12 +129,12 @@ export async function resolverMidia(pedido: PedidoMidia): Promise<Midia> {
 
   // 2. Spotify primeiro quando pedido, caindo para YouTube se não achar faixa
   if (provedor === "spotify") {
-    const achado = await buscarSpotify(termo);
+    const achado = await buscarSpotify(termo, sinal);
     if (achado) {
       const emb = embedding("spotify", achado.url);
       if (emb) return { ok: true, provedor: "spotify", url: achado.url, embed: emb, titulo: achado.titulo || termo };
     }
-    const yt = await buscarYouTube(termo);
+    const yt = await buscarYouTube(termo, sinal);
     if (yt) {
       return {
         ok: true, provedor: "youtube", url: yt.url, embed: embedding("youtube", yt.url), titulo: yt.titulo,
@@ -147,7 +151,7 @@ export async function resolverMidia(pedido: PedidoMidia): Promise<Midia> {
   }
 
   // 4. YouTube (padrão)
-  const yt = await buscarYouTube(termo);
+  const yt = await buscarYouTube(termo, sinal);
   if (yt) return { ok: true, provedor: "youtube", url: yt.url, embed: embedding("youtube", yt.url), titulo: yt.titulo };
   return { ok: false, provedor: "youtube", busca: termo, mensagem: "Não consegui achar esse vídeo agora. Tente outro termo." };
 }

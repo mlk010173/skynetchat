@@ -9,6 +9,7 @@ import { autorizar, json, registrar, contadorDeChamadas } from "../_shared/apike
 import { liberar, respostaLimite } from "../_shared/limite.ts";
 import { svc } from "../_shared/sessao.ts";
 import { perguntar } from "../_shared/chat.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const t0 = () => performance.now();
 
@@ -22,6 +23,9 @@ let cacheSaude: { em: number; dados: unknown[] } | null = null;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return json({ ok: true });
+
+  const bloqueioManut = await guardManutencao(req, { escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
   const inicio = t0();
   const caminho = new URL(req.url).pathname.replace(/^\/api\/?/, "/");
   const autor = await autorizar(req);

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>SKYNETchat — manutenção</title>
+<style>
+ body{font-family:system-ui,sans-serif;background:#0b0b0f;color:#f2f2f5;display:grid;place-items:center;min-height:100vh;margin:0;padding:24px;box-sizing:border-box}
+ main{max-width:520px;text-align:center} h1{font-size:28px} p{line-height:1.55;color:#c9c9d4}
+ button{background:#e5484d;color:#fff;border:0;border-radius:10px;padding:12px 20px;font-size:16px;cursor:pointer}
+ a{color:#ff8589}
+</style>
+</head>
+<body>
+<main role="alertdialog" aria-labelledby="titulo">
+ <h1 id="titulo">Manutenção em andamento</h1>
+ <p id="mensagem">Verificando o estado real do servidor…</p>
+ <p id="previsao"></p>
+ <p id="estado" role="status" aria-live="polite"></p>
+ <button id="verificar" type="button">Verificar novamente</button>
+ <p><a href="./">Voltar ao SKYNETchat</a></p>
+</main>
+<script>
+// Página estática de contingência (bundle quebrado/app fora do ar).
+// Contrato único GET /functions/v1/manutencao, cache no-store.
+// Anti-XSS: tudo do servidor entra via textContent, nunca innerHTML.
+// Sem previsão do servidor = "não informada" (ETA nunca inventado).
+var API = "https://rkgwhhtenfozdwzpvxjj.supabase.co/functions/v1/manutencao";
+var ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA"; // chave anon pública (RLS protege), igual ao bundle
+function fmt(iso){ var d=new Date(iso); return isNaN(d)?null:d.toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}); }
+async function verificar(){
+  var estado=document.getElementById("estado");
+  estado.textContent="Verificando…";
+  try{
+    var r=await fetch(API,{headers:{apikey:ANON,accept:"application/json"},cache:"no-store"});
+    var c=await r.json();
+    if(!c || c.medido!==true || !c.modo){
+      document.getElementById("mensagem").textContent="Estado do servidor não medido/indisponível agora. Tente de novo em instantes.";
+      document.getElementById("previsao").textContent="";
+    } else if(c.modo==="normal"){
+      document.getElementById("titulo").textContent="Serviço normal";
+      document.getElementById("mensagem").textContent="A manutenção acabou. Você já pode voltar ao SKYNETchat.";
+      document.getElementById("previsao").textContent="";
+    } else {
+      document.getElementById("mensagem").textContent=c.mensagem||"O SKYNETchat está em manutenção agora. Suas conversas e dados continuam guardados.";
+      var p=c.previsao_retorno?fmt(c.previsao_retorno):null;
+      document.getElementById("previsao").textContent=p?("Previsão de retorno informada pelo servidor: "+p+"."):"Previsão de retorno: não informada pelo servidor.";
+    }
+    estado.textContent="Última verificação às "+new Date().toLocaleTimeString("pt-BR")+". Nova verificação automática em 30s.";
+  }catch(e){
+    estado.textContent="Não foi possível alcançar o servidor. Nova verificação automática em 30s.";
+  }
+}
+document.getElementById("verificar").addEventListener("click",verificar);
+verificar(); setInterval(verificar,30000);
+</script>
+</body>
+</html>

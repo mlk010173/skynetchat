@@ -1,4 +1,5 @@
 // Clima com dados estruturados (Open-Meteo, sem chave) para gráfico interativo.
+import { lancarSeCancelado, sinalComTimeout } from "./cancelamento.ts";
 export type Hora = { hora: string; temp: number; chuva: number; vento: number };
 export type Clima = {
   ok: boolean;
@@ -19,12 +20,12 @@ const TEMPO: Record<number, string> = {
   80: "pancadas fracas", 81: "pancadas", 82: "pancadas fortes", 95: "trovoada", 96: "trovoada com granizo", 99: "trovoada forte",
 };
 
-export async function buscarClima(cidade: string): Promise<Clima> {
+export async function buscarClima(cidade: string, sinal?: AbortSignal | null): Promise<Clima> {
   const nome = String(cidade || "").trim() || "São Paulo";
   try {
     const geo = await fetch(
       `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(nome)}&count=1&language=pt&format=json`,
-      { signal: AbortSignal.timeout(12000) },
+      { signal: sinalComTimeout(sinal, 12000) },
     ).then((r) => r.json());
     const lugar = geo?.results?.[0];
     if (!lugar) return { ok: false, erro: `não encontrei a cidade "${nome}"` };
@@ -34,7 +35,7 @@ export async function buscarClima(cidade: string): Promise<Clima> {
       "&hourly=temperature_2m,precipitation_probability,wind_speed_10m" +
       "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset" +
       "&timezone=auto&forecast_days=5";
-    const d = await fetch(url, { signal: AbortSignal.timeout(15000) }).then((r) => r.json());
+    const d = await fetch(url, { signal: sinalComTimeout(sinal, 15000) }).then((r) => r.json());
     if (!d?.current) return { ok: false, erro: "o serviço de clima não respondeu com dados" };
 
     const agora = d.current;
@@ -84,6 +85,7 @@ export async function buscarClima(cidade: string): Promise<Clima> {
       fonte: "Open-Meteo",
     };
   } catch (e) {
+    lancarSeCancelado(sinal); // cancelado propaga, não vira "clima falhou"
     return { ok: false, erro: String(e).slice(0, 120) };
   }
 }

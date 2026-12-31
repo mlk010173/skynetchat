@@ -210,8 +210,14 @@ export async function health(svc: any): Promise<Map<string, HealthRow>> {
   saudeEmVoo = (async () => {
     const mapa = new Map<string, HealthRow>();
     try {
+      // Sem ORDER BY, o LIMIT cortava linhas arbitrárias se a tabela
+      // passasse de 200 modelos (histórico de ids aposentados): as mais
+      // recentes são as que decidem a fila de agora. consec_fail fica fora
+      // do select de propósito: a coluna só existe depois da migration
+      // 20261231120000 e pedi-la antes derrubaria a leitura inteira.
       const { data } = await svc.from("model_health")
         .select("model_id, ok, fail, avg_ms, cooldown_until, last_error, updated_at")
+        .order("updated_at", { ascending: false })
         .limit(200);
       for (const row of data ?? []) mapa.set(row.model_id, row as HealthRow);
     } catch { /* tabela ausente: todos começam saudáveis */ }
@@ -224,6 +230,37 @@ export async function health(svc: any): Promise<Map<string, HealthRow>> {
 function emCooldown(h: HealthRow | undefined): boolean {
   if (!h?.cooldown_until) return false;
   return new Date(h.cooldown_until).getTime() > Date.now();
+}
+
+/**
+ * Saúde EFETIVA para decidir a fila (puro, testável):
+ * - os contadores ok/fail são cumulativos para sempre; sem decaimento, um
+ *   modelo que foi ótimo há um mês (e morreu) abria a fila, e um que falhou
+ *   muito no começo nunca se recuperava na taxa. As amostras decaem com
+ *   meia-vida de 7 dias desde `updated_at`: saúde velha volta a ser
+ *   "desconhecida" e o modelo é reexplorado em vez de condenado/coroado.
+ * - a taxa é bayesiana (prior 0,85 com peso 10): 1/1 não vira 100% nem
+ *   0/1 vira 0% — pouca amostra não enterra nem coroa ninguém.
+ * - a latência velha mistura de volta para o padrão de 2500ms pelo mesmo
+ *   fator: avg_ms de mês passado não é a latência de hoje.
+ * Linha sem `updated_at` válido (legado/mock) é tratada como fresca.
+ */
+export const SAUDE_MEIA_VIDA_MS = 7 * 24 * 3600 * 1000;
+export function saudeEfetiva(
+  h: HealthRow | undefined,
+  agora: number = Date.now(),
+): { amostras: number; taxa: number; latenciaMs: number; frescor: number } {
+  const ok = Math.max(0, h?.ok ?? 0);
+  const fail = Math.max(0, h?.fail ?? 0);
+  const total = ok + fail;
+  const atualizado = h?.updated_at ? new Date(h.updated_at).getTime() : NaN;
+  const idade = Number.isFinite(atualizado) ? Math.max(0, agora - atualizado) : 0;
+  const frescor = Math.pow(0.5, idade / SAUDE_MEIA_VIDA_MS);
+  const amostras = total * frescor;
+  const taxa = (ok * frescor + 8.5) / (amostras + 10);
+  const medida = h?.avg_ms && h.avg_ms > 0 ? h.avg_ms : 2500;
+  const latenciaMs = medida * frescor + 2500 * (1 - frescor);
+  return { amostras, taxa, latenciaMs, frescor };
 }
 
 /**
@@ -262,8 +299,10 @@ export const ehReserva = (id: string) => RESERVA.test(id.toLowerCase());
  */
 export function ehReservaAgora(m: ModelInfo, h: HealthRow | undefined): boolean {
   if (!ehReserva(m.id)) return false;
-  const total = (h?.ok ?? 0) + (h?.fail ?? 0);
-  if (total >= 20 && (h!.ok / total) >= 0.8 && !emCooldown(h)) return false;
+  // Reabilitação exige histórico RECENTE: amostras efetivas (com decaimento)
+  // e taxa bayesiana — sucesso de mês passado não tira ninguém da reserva.
+  const ef = saudeEfetiva(h);
+  if (ef.amostras >= 20 && ef.taxa >= 0.8 && !emCooldown(h)) return false;
   return true;
 }
 function preferencia(id: string): number {
@@ -273,19 +312,19 @@ function preferencia(id: string): number {
 }
 
 function pontuacao(m: ModelInfo, h: HealthRow | undefined): number {
-  const ok = h?.ok ?? 0;
-  const fail = h?.fail ?? 0;
-  const total = ok + fail;
-  const taxa = total === 0 ? 0.85 : ok / total; // sem histórico: otimista, mas não perfeito
-  const latencia = h?.avg_ms && h.avg_ms > 0 ? h.avg_ms : 2500;
-  const penalLatencia = Math.min(latencia / 1000, 30) * 1.6;
-  const penalPrioridade = m.priority * 0.8;
+  const ef = saudeEfetiva(h);
+  const penalLatencia = Math.min(ef.latenciaMs / 1000, 30) * 1.6;
+  // priority é desempate, não sentença: provedores extras entram com
+  // priority 100+ e a penalidade sem teto (-80) os enterrava atrás até de
+  // reserva morta — a rede de segurança de outro provedor nunca era
+  // alcançada no fallback. Teto em 20 mantém a ordem declarada sem isso.
+  const penalPrioridade = Math.min(Math.max(m.priority, 0), 20) * 0.8;
   // A taxa já entra como 100*taxa; a antiga penalFalha=(1-taxa)*60 punia a
   // mesma falha uma segunda vez e enterrava modelo bom com poucas amostras.
-  // O prior de preferência decai com o nº de amostras (10 amostras = metade
-  // do peso, 90 = 1/10): saúde medida manda, o prior só desempata o começo.
-  const pesoPrior = 10 / (10 + total);
-  return 100 * taxa - penalLatencia - penalPrioridade + preferencia(m.id) * pesoPrior;
+  // O prior de preferência decai com as amostras EFETIVAS (10 = metade do
+  // peso, 90 = 1/10): saúde medida e recente manda, o prior desempata.
+  const pesoPrior = 10 / (10 + ef.amostras);
+  return 100 * ef.taxa - penalLatencia - penalPrioridade + preferencia(m.id) * pesoPrior;
 }
 
 /**
@@ -398,18 +437,89 @@ export async function pickChain(
   // EXPLORAÇÃO: modelos sem histórico nunca entram na conta se só a nota decidir
   // (os já medidos sempre ganham). Reservamos a última vaga para um deles, em rodízio,
   // para que a base de saúde cresça e o roteador descubra modelos novos e bons.
-  const semHistorico = todos.filter((m) => !h.get(m.id) && !ehReserva(m.id));
-  if (semHistorico.length && filaFinal.length > 1) {
-    const semente = Math.abs(Number(pedidoLimpo.length) * 7 + new Date().getUTCMinutes()) % semHistorico.length;
-    const escolhido = semHistorico[semente];
-    const jaTem = filaFinal.some((m) => m.id === escolhido.id);
-    if (!jaTem && filaFinal[0].id !== escolhido.id) filaFinal[filaFinal.length - 1] = escolhido;
+  // Correções: histórico velho (amostras efetivas < 1 após o decaimento)
+  // também é explorável — antes só quem nunca tinha linha entrava, e modelo
+  // aposentado/reativado nunca era remedido; nunca quem está em cooldown;
+  // nunca com fila curta (<3 a última vaga É a rede de segurança); e
+  // sorteio de verdade — a semente por minuto mandava TODOS os pedidos do
+  // mesmo minuto para o mesmo desconhecido.
+  const semHistorico = todos.filter(
+    (m) => saudeEfetiva(h.get(m.id)).amostras < 1 && !ehReserva(m.id) &&
+      !emCooldown(h.get(m.id)) && !filaFinal.some((f) => f.id === m.id),
+  );
+  if (semHistorico.length && filaFinal.length >= 3) {
+    const escolhido = semHistorico[Math.floor(Math.random() * semHistorico.length)];
+    filaFinal[filaFinal.length - 1] = escolhido;
   }
 
   return { fila: filaFinal, pedido: pedido ?? "auto", auto, modo, ...(semCompativel ? { semCompativel } : {}) };
 }
 
 // ------------------------------------------------------------------ registro
+/**
+ * Próxima linha de saúde a partir da atual (puro; a RPC
+ * `registrar_saude_modelo` da migration 20261231120000 faz a MESMA conta
+ * atomicamente no banco — este caminho é o fallback pré-migration).
+ * - latência: EWMA com alfa = 1/min(ok,10) (média de verdade no começo,
+ *   alfa 0,1 depois). O (antiga+nova)/2 anterior dava peso 50% à última
+ *   amostra para sempre: um pico isolado dobrava a "latência" do modelo e
+ *   derrubava a nota dele na fila seguinte.
+ * - ms inválido/zero em sucesso NÃO zera a média (latência desconhecida
+ *   não é latência zero); ms é limitado a 120s (timeout de conferência).
+ * - falha não mexe na média: avg_ms é latência de quem RESPONDEU. Misturar
+ *   tempo-até-falhar punia modelo que falha rápido duas vezes.
+ */
+export function calcularRegistroSaude(
+  row: HealthRow | null,
+  modelId: string,
+  sucesso: boolean,
+  ms: number,
+  erro?: string,
+  agora: number = Date.now(),
+): Record<string, unknown> {
+  const ok = (row?.ok ?? 0) + (sucesso ? 1 : 0);
+  const fail = (row?.fail ?? 0) + (sucesso ? 0 : 1); // cumulativo: alimenta a taxa (com decaimento na leitura)
+  const mediaAntiga = row?.avg_ms ?? 0;
+  const msValido = Number.isFinite(ms) && ms > 0 ? Math.min(Math.round(ms), 120_000) : 0;
+  let avg = mediaAntiga || 0;
+  if (sucesso && msValido > 0) {
+    if (!mediaAntiga) avg = msValido;
+    else {
+      const alfa = 1 / Math.min(Math.max(ok, 1), 10);
+      avg = Math.round(mediaAntiga * (1 - alfa) + msValido * alfa);
+    }
+  }
+
+  // Falhas CONSECUTIVAS decidem o cooldown (antes era o fail cumulativo, que
+  // nunca resetava: modelo com 3 falhas na vida ficava 10min de castigo por
+  // qualquer tropeço novo). Sucesso zera o contador.
+  // A coluna consec_fail é opcional: se ela não existir no banco, o contador
+  // viaja embutido no fim de last_error ("... [consec=2]") e some no sucesso,
+  // quando last_error volta a null. A migration cria a coluna e dispensa isso.
+  const temColunaConsec = !!row && "consec_fail" in row;
+  const consecAnterior = temColunaConsec
+    ? Number(row?.consec_fail ?? 0)
+    : Number(/\[consec=(\d+)\]$/.exec(row?.last_error ?? "")?.[1] ?? 0);
+  const consec = sucesso ? 0 : consecAnterior + 1;
+
+  let cooldown: string | null = null;
+  if (!sucesso) {
+    const janela = COOLDOWN_CONSEC_MS[Math.min(consec, COOLDOWN_CONSEC_MS.length) - 1];
+    cooldown = new Date(agora + janela).toISOString();
+  }
+
+  return {
+    model_id: modelId,
+    ok,
+    fail,
+    avg_ms: avg,
+    cooldown_until: cooldown,
+    last_error: sucesso ? null : `${(erro ?? "erro").slice(0, 180)} [consec=${consec}]`,
+    updated_at: new Date(agora).toISOString(),
+    ...(temColunaConsec ? { consec_fail: consec } : {}),
+  };
+}
+
 export async function registrar(
   svc: any,
   modelId: string,
@@ -418,41 +528,35 @@ export async function registrar(
   erro?: string,
 ): Promise<void> {
   try {
-    const { data } = await svc.from("model_health").select("*").eq("model_id", modelId).maybeSingle();
-    const row = data as HealthRow | null;
-    const ok = (row?.ok ?? 0) + (sucesso ? 1 : 0);
-    const fail = (row?.fail ?? 0) + (sucesso ? 0 : 1); // cumulativo: alimenta a taxa de sucesso
-    const mediaAntiga = row?.avg_ms ?? 0;
-    const avg = sucesso ? Math.round(mediaAntiga ? (mediaAntiga + ms) / 2 : ms) : (mediaAntiga || 0);
-
-    // Falhas CONSECUTIVAS decidem o cooldown (antes era o fail cumulativo, que
-    // nunca resetava: modelo com 3 falhas na vida ficava 10min de castigo por
-    // qualquer tropeço novo). Sucesso zera o contador.
-    // A coluna consec_fail é opcional: se ela não existir no banco, o contador
-    // viaja embutido no fim de last_error ("... [consec=2]") e some no sucesso,
-    // quando last_error volta a null. Criar a coluna dispensa o embutido.
-    const temColunaConsec = !!row && "consec_fail" in row;
-    const consecAnterior = temColunaConsec
-      ? Number(row?.consec_fail ?? 0)
-      : Number(/\[consec=(\d+)\]$/.exec(row?.last_error ?? "")?.[1] ?? 0);
-    const consec = sucesso ? 0 : consecAnterior + 1;
-
-    let cooldown: string | null = null;
-    if (!sucesso) {
-      const janela = COOLDOWN_CONSEC_MS[Math.min(consec, COOLDOWN_CONSEC_MS.length) - 1];
-      cooldown = new Date(Date.now() + janela).toISOString();
+    // Caminho atômico (migration 20261231120000): um UPDATE só no banco.
+    // O ler-modificar-escrever abaixo perde contagem sob concorrência —
+    // duas respostas simultâneas liam a mesma linha e a segunda escrita
+    // apagava o registro da primeira (ok/fail/cooldown errados).
+    if (typeof svc?.rpc === "function") {
+      const { error } = await svc.rpc("registrar_saude_modelo", {
+        p_model_id: modelId,
+        p_sucesso: sucesso,
+        p_ms: Number.isFinite(ms) && ms > 0 ? Math.min(Math.round(ms), 120_000) : 0,
+        p_erro: sucesso ? null : (erro ?? "erro").slice(0, 180),
+      });
+      if (!error) {
+        cacheSaude = null;
+        return;
+      }
+      // Só cai para o caminho legado se a função ainda não existe
+      // (pré-migration). Erro transitório da RPC não pode virar escrita
+      // dupla nem mascarar o problema: métrica é opcional, desiste.
+      const codigo = String(error?.code ?? "");
+      const msg = String(error?.message ?? "");
+      const semFuncao = codigo === "PGRST202" || codigo === "42883" ||
+        /registrar_saude_modelo.*(not found|does not exist|schema cache)/i.test(msg);
+      if (!semFuncao) return;
     }
-
-    await svc.from("model_health").upsert({
-      model_id: modelId,
-      ok,
-      fail,
-      avg_ms: avg,
-      cooldown_until: cooldown,
-      last_error: sucesso ? null : `${(erro ?? "erro").slice(0, 180)} [consec=${consec}]`,
-      updated_at: new Date().toISOString(),
-      ...(temColunaConsec ? { consec_fail: consec } : {}),
-    }, { onConflict: "model_id" });
+    const { data } = await svc.from("model_health").select("*").eq("model_id", modelId).maybeSingle();
+    await svc.from("model_health").upsert(
+      calcularRegistroSaude(data as HealthRow | null, modelId, sucesso, ms, erro),
+      { onConflict: "model_id" },
+    );
     cacheSaude = null; // próxima pickChain já enxerga o novo cooldown
   } catch { /* métrica é opcional: nunca quebra o chat */ }
 }
@@ -555,7 +659,7 @@ export interface ResultadoFallbackTexto {
   texto: string | null;
   /** modelo que entregou `texto` (null quando texto é o parcial inicial) */
   modelo: string | null;
-  motivoFinal: "ok" | "parcial" | "sem-texto";
+  motivoFinal: "ok" | "parcial" | "sem-texto" | "cancelado";
   tentativas: TentativaTexto[];
 }
 
@@ -579,17 +683,26 @@ export async function executarFallbackTexto<T extends { id: string }>(
     /** parcial já obtido (ex.: truncado do stream) — nunca piora o resultado */
     parcialInicial?: string | null;
     maxCandidatos?: number;
+    /** cancelamento do cliente: para entre candidatos e não registra
+     *  o candidato interrompido como falha de saúde do modelo */
+    sinal?: AbortSignal | null;
   } = {},
 ): Promise<ResultadoFallbackTexto> {
   const porCandidato = opts.timeoutPorCandidatoMs ?? textoFallbackMs();
   const prazo = Date.now() + (opts.orcamentoTotalMs ?? textoFallbackTotalMs());
   const tentativas: TentativaTexto[] = [];
-  let parcial: string | null = opts.parcialInicial?.trim() ? opts.parcialInicial.trim() : null;
+  // Parcial inicial que é eco de ferramenta em JSON nunca é mantido (mesma
+  // regra dos candidatos): o desfecho honesto é "sem-texto", não JSON bruto.
+  const parcialBruto = opts.parcialInicial?.trim() ? opts.parcialInicial.trim() : null;
+  let parcial: string | null = parcialBruto && !ehJsonDeFerramenta(parcialBruto) ? parcialBruto : null;
   let modeloParcial: string | null = null;
 
   for (const cand of candidatos.slice(0, opts.maxCandidatos ?? 6)) {
+    if (opts.sinal?.aborted) break;
     const restante = prazo - Date.now();
-    if (restante <= 0) break;
+    // Orçamento residual irrisório não vira tentativa: chamar um modelo com
+    // poucos ms só registra um timeout injusto na saúde dele.
+    if (restante < 250) break;
     const limite = Math.min(porCandidato, restante);
     const t0 = Date.now();
     try {
@@ -598,8 +711,13 @@ export async function executarFallbackTexto<T extends { id: string }>(
         tentar(cand, limite),
         new Promise<never>((_, rejeitar) => {
           timer = setTimeout(() => rejeitar(new Error("timeout conferência")), limite);
+          // mesmo se tentar() ignorar o sinal, o fallback não fica preso
+          opts.sinal?.addEventListener("abort", () => {
+            const e = new Error("execução cancelada"); e.name = "AbortError"; rejeitar(e);
+          }, { once: true });
         }),
       ]).finally(() => clearTimeout(timer));
+      if (opts.sinal?.aborted) break; // entregou tarde: descarta, não é sucesso nem falha
       const avaliacao = avaliarTextoFinal(r);
       tentativas.push({
         id: cand.id,
@@ -619,6 +737,7 @@ export async function executarFallbackTexto<T extends { id: string }>(
         modeloParcial = cand.id;
       }
     } catch (e) {
+      if (opts.sinal?.aborted) break; // cancelado nunca vira falha do modelo
       const nome = String((e as Error)?.name ?? "");
       const msg = String((e as Error)?.message ?? e);
       tentativas.push({
@@ -632,6 +751,9 @@ export async function executarFallbackTexto<T extends { id: string }>(
     }
   }
 
+  if (opts.sinal?.aborted) {
+    return { texto: null, modelo: null, motivoFinal: "cancelado", tentativas };
+  }
   if (parcial) {
     return { texto: parcial, modelo: modeloParcial, motivoFinal: "parcial", tentativas };
   }
@@ -655,5 +777,20 @@ export async function candidatosFallbackTexto(
       atende(capacidadesDe(m.id, sobrescritas), {}),
   );
   const saude = await health(svc).catch(() => new Map<string, HealthRow>());
-  return ordenarPorSaude(conversaveis, saude);
+  const ordenados = ordenarPorSaude(conversaveis, saude);
+  // Rede de segurança de OUTRO provedor dentro do alcance do fallback
+  // (executarFallbackTexto tenta no máximo 6): se a NVIDIA inteira cair,
+  // os 6 primeiros seriam todos dela (reserva inclusa) e o provedor
+  // secundário — que existe exatamente para esse dia — nunca seria chamado.
+  // O melhor modelo de outro provedor garante a última vaga da janela.
+  const JANELA = 6;
+  if (ordenados.length > JANELA) {
+    const idxOutro = ordenados.findIndex((m, i) => i >= JANELA && m.provider !== "primary");
+    const jaTemOutro = ordenados.slice(0, JANELA).some((m) => m.provider !== "primary");
+    if (idxOutro >= JANELA && !jaTemOutro) {
+      const [outro] = ordenados.splice(idxOutro, 1);
+      ordenados.splice(JANELA - 1, 0, outro);
+    }
+  }
+  return ordenados;
 }

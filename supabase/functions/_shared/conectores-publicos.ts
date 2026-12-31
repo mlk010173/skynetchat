@@ -19,6 +19,12 @@ export type ResultadoConector = {
   itens?: ItemConector[];
   erro?: string;
   statusUpstream?: number;
+  /** Segundos p/ esperar antes de repetir (upstream 429 ou fila local). */
+  retryAfterSegundos?: number;
+  /** true quando quem barrou foi o limite local (fila), não o upstream. */
+  limiteLocal?: boolean;
+  /** Classe do erro p/ a function mapear HTTP sem farejar texto. */
+  codigo?: "desconhecido" | "parametro" | "limite" | "upstream";
 };
 export type Params = Record<string, unknown>;
 
@@ -474,11 +480,35 @@ async function buscarCorpo(
       url = urlPublicaSegura(new URL(destino, url).toString()).toString();
       continue;
     }
-    const bruto = await res.text();
-    if (bruto.length > LIMITE_BYTES) throw new Error("resposta do serviço grande demais");
+    // Cap durante a leitura (não depois de baixar tudo p/ memória).
+    const declarado = Number(res.headers.get("content-length") || 0);
+    if (declarado > LIMITE_BYTES) throw new Error("resposta do serviço grande demais");
+    let bruto = "";
+    if (res.body && typeof (res.body as any).getReader === "function") {
+      const leitor = (res.body as any).getReader();
+      const dec = new TextDecoder();
+      let total = 0;
+      for (;;) {
+        const { done, value } = await leitor.read();
+        if (done) break;
+        total += value?.byteLength ?? 0;
+        if (total > LIMITE_BYTES) { try { await leitor.cancel(); } catch { /* já era */ } throw new Error("resposta do serviço grande demais"); }
+        bruto += dec.decode(value, { stream: true });
+      }
+      bruto += dec.decode();
+    } else {
+      bruto = await res.text();
+      if (bruto.length > LIMITE_BYTES) throw new Error("resposta do serviço grande demais");
+    }
     if (!res.ok) {
-      const e = new Error(`serviço respondeu HTTP ${res.status}`) as Error & { statusUpstream?: number };
+      const e = new Error(res.status === 429
+        ? "serviço no limite de uso (HTTP 429); espere e tente de novo"
+        : `serviço respondeu HTTP ${res.status}`) as Error & { statusUpstream?: number; retryAfterSegundos?: number };
       e.statusUpstream = res.status;
+      const ra = res.headers.get("retry-after")?.trim();
+      const raN = ra ? Number(ra) : NaN;
+      if (Number.isFinite(raN) && raN >= 0) e.retryAfterSegundos = Math.min(Math.ceil(raN), 3600);
+      else if (ra && Number.isFinite(Date.parse(ra))) e.retryAfterSegundos = Math.min(Math.max(Math.ceil((Date.parse(ra) - Date.now()) / 1000), 0), 3600);
       throw e;
     }
     if (texto) return { corpo: bruto, status: res.status };
@@ -496,19 +526,39 @@ async function buscarCorpo(
 const cache = new Map<string, { em: number; resultado: ResultadoConector }>();
 const filas = new Map<string, Promise<unknown>>();
 const ultimaChamada = new Map<string, number>();
-export function limparCacheConectores() { cache.clear(); ultimaChamada.clear(); }
+const pendentes = new Map<string, number>();
+const emVoo = new Map<string, Promise<ResultadoConector>>();
+const MAX_CACHE = 200;
+const MAX_PENDENTES_POR_PROVEDOR = 5;
+export function limparCacheConectores() { cache.clear(); ultimaChamada.clear(); pendentes.clear(); emVoo.clear(); }
 
 export async function executarConector(
   id: string, params: Params = {}, fetchFn: typeof fetch = fetch,
   opts: { semCache?: boolean; intervaloMs?: number } = {},
 ): Promise<ResultadoConector> {
   const adaptador = CONECTORES_PUBLICOS.find((c) => c.id === id);
-  if (!adaptador) return { ok: false, id, fonte: id, erro: "conector público desconhecido (exige chave, instância ou não existe)" };
-  const chaveCache = `${id}:${JSON.stringify(params)}`;
+  if (!adaptador) return { ok: false, id, fonte: id, codigo: "desconhecido", erro: "conector público desconhecido (exige chave, instância ou não existe)" };
+  let paramsJson = "";
+  try { paramsJson = JSON.stringify(params) ?? ""; } catch { paramsJson = ""; }
+  if (!paramsJson || paramsJson.length > 2000) {
+    return { ok: false, id, fonte: adaptador.nome, codigo: "parametro", erro: "parâmetros grandes demais ou inválidos" };
+  }
+  const chaveCache = `${id}:${paramsJson}`;
   const ttl = (adaptador.cacheSegundos ?? 300) * 1000;
   const emCache = cache.get(chaveCache);
   if (!opts.semCache && emCache && Date.now() - emCache.em < ttl) return emCache.resultado;
 
+  const jaEmVoo = emVoo.get(chaveCache);
+  if (jaEmVoo && !opts.semCache) return jaEmVoo;
+  // Fila com teto: sem isso N pedidos viram N x intervalo de espera
+  // pendurados na function (arXiv: 3s cada) até o timeout da plataforma.
+  if ((pendentes.get(id) ?? 0) >= MAX_PENDENTES_POR_PROVEDOR) {
+    const intervalo = opts.intervaloMs ?? adaptador.intervaloMs ?? 150;
+    return { ok: false, id, fonte: adaptador.nome, codigo: "limite", limiteLocal: true,
+      retryAfterSegundos: Math.max(1, Math.ceil((intervalo * MAX_PENDENTES_POR_PROVEDOR) / 1000)),
+      erro: "fila do provedor cheia (limite local); espere e tente de novo" };
+  }
+  pendentes.set(id, (pendentes.get(id) ?? 0) + 1);
   const executar = async (): Promise<ResultadoConector> => {
     const intervalo = opts.intervaloMs ?? adaptador.intervaloMs ?? 150;
     const espera = (ultimaChamada.get(id) ?? 0) + intervalo - Date.now();
@@ -520,9 +570,18 @@ export async function executarConector(
   const anterior = filas.get(id) ?? Promise.resolve();
   const atual = anterior.then(executar, executar);
   filas.set(id, atual.catch(() => undefined));
-  const resultado = await atual;
-  if (resultado.ok && !opts.semCache) cache.set(chaveCache, { em: Date.now(), resultado });
-  return resultado;
+  if (!opts.semCache) emVoo.set(chaveCache, atual);
+  try {
+    const resultado = await atual;
+    if (resultado.ok && !opts.semCache) {
+      if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value as string);
+      cache.set(chaveCache, { em: Date.now(), resultado });
+    }
+    return resultado;
+  } finally {
+    pendentes.set(id, Math.max(0, (pendentes.get(id) ?? 1) - 1));
+    if (emVoo.get(chaveCache) === atual) emVoo.delete(chaveCache);
+  }
 }
 
 async function executarSemFila(
@@ -535,11 +594,14 @@ async function executarSemFila(
     if (!resumo && !lista.length) return { ok: false, id, fonte: adaptador.nome, erro: "serviço respondeu sem dados utilizáveis" };
     return { ok: true, id, fonte: adaptador.nome, resumo, itens: lista };
   } catch (e) {
-    const erro = e as Error & { statusUpstream?: number };
+    const erro = e as Error & { statusUpstream?: number; retryAfterSegundos?: number };
+    const msg = String(erro?.message ?? e).slice(0, 200);
+    const ehParametro = /inválid|invalido|só https|não é aceito|não público/i.test(msg) && !erro?.statusUpstream;
     return {
-      ok: false, id, fonte: adaptador.nome,
-      erro: String(erro?.message ?? e).slice(0, 200),
+      ok: false, id, fonte: adaptador.nome, erro: msg,
+      codigo: erro?.statusUpstream === 429 ? "limite" : ehParametro ? "parametro" : "upstream",
       ...(erro?.statusUpstream ? { statusUpstream: erro.statusUpstream } : {}),
+      ...(erro?.retryAfterSegundos ? { retryAfterSegundos: erro.retryAfterSegundos } : {}),
     };
   }
 }

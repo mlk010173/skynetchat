@@ -7,6 +7,8 @@
 // Aceita sessão x-session (login por código) além do JWT do Supabase.
 import { corsAutenticado, ehAdmin, resolverIdentidade } from "../_shared/identidade.ts";
 import { clienteGmailPadrao, configGmail, faltandoRefresh } from "../_shared/gmail.ts";
+import { ipDe, liberar, respostaLimite } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS_HEADERS = {
   ...corsAutenticado("GET, POST, OPTIONS"),
@@ -81,8 +83,12 @@ function extractBody(payload: any): string {
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
+
     return new Response(null, { headers: CORS_HEADERS });
   }
+
+  const bloqueioManut = await guardManutencao(req, { cors: CORS_HEADERS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
 
   // 1. Identidade (x-session ou JWT) + allowlist do dono.
   const ident = await resolverIdentidade(req);
@@ -91,6 +97,11 @@ Deno.serve(async (req: Request) => {
   }
   if (!ehAdmin(ident)) {
     return jsonRes(403, { ok: false, error: "sem permissao para o e-mail do dono" });
+  }
+  // list/search = 1+10 chamadas à Gmail API por request: sem teto,
+  // um loop queima a cota do dono. 60/min por identidade+IP.
+  if (!(await liberar(`email:${ident.id}:${ipDe(req)}`, 60, "minute"))) {
+    return respostaLimite(CORS_HEADERS, 60);
   }
 
   // 2. Gmail configurado? Vale access token fixo (legado, expira ~1h)
@@ -138,11 +149,12 @@ Deno.serve(async (req: Request) => {
   // sem ele, comportamento legado + erro honesto no 401.
   const fetchGmail = clienteGmailPadrao().fetchGmail;
   const respostaFalhaGmail = (r: Awaited<ReturnType<typeof fetchGmail>>) =>
-    jsonRes(200, {
+    jsonRes(r.estado === "limite_excedido" ? 429 : 200, {
       ok: false,
       estado: r.estado || "token_expirado",
       error: r.error || "Token do Gmail expirado",
       ...(r.faltando?.length ? { faltando: r.faltando } : {}),
+      ...(r.retryAfterSegundos ? { retryAfterSegundos: r.retryAfterSegundos } : {}),
     });
 
   try {
@@ -152,7 +164,7 @@ Deno.serve(async (req: Request) => {
       const rGmail = await fetchGmail(
         `/messages?maxResults=10${queryStr}`
       );
-      if (rGmail.is401) {
+      if (rGmail.is401 || rGmail.estado === "limite_excedido" || rGmail.estado === "indisponivel") {
         return respostaFalhaGmail(rGmail);
       }
       if (!rGmail.response?.ok) {
@@ -184,7 +196,7 @@ Deno.serve(async (req: Request) => {
     if (action === "list") {
       // List messages (maxResults=10)
       const rGmail = await fetchGmail(`/messages?maxResults=10`);
-      if (rGmail.is401) {
+      if (rGmail.is401 || rGmail.estado === "limite_excedido" || rGmail.estado === "indisponivel") {
         return respostaFalhaGmail(rGmail);
       }
       if (!rGmail.response?.ok) {
@@ -218,7 +230,7 @@ Deno.serve(async (req: Request) => {
         return jsonRes(400, { ok: false, error: "id e obrigatorio para read" });
       }
       const rGmail = await fetchGmail(`/messages/${id}?format=full`);
-      if (rGmail.is401) {
+      if (rGmail.is401 || rGmail.estado === "limite_excedido" || rGmail.estado === "indisponivel") {
         return respostaFalhaGmail(rGmail);
       }
       if (!rGmail.response?.ok) {
@@ -258,7 +270,7 @@ Deno.serve(async (req: Request) => {
         body: JSON.stringify({ message: { raw: rawBase64 } }),
       });
 
-      if (rGmail.is401) {
+      if (rGmail.is401 || rGmail.estado === "limite_excedido" || rGmail.estado === "indisponivel") {
         return respostaFalhaGmail(rGmail);
       }
       if (!rGmail.response?.ok) {
@@ -283,7 +295,7 @@ Deno.serve(async (req: Request) => {
         body: JSON.stringify({ id }),
       });
 
-      if (rGmail.is401) {
+      if (rGmail.is401 || rGmail.estado === "limite_excedido" || rGmail.estado === "indisponivel") {
         return respostaFalhaGmail(rGmail);
       }
       if (!rGmail.response?.ok) {

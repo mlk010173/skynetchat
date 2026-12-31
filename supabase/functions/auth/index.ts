@@ -10,6 +10,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import bcrypt from "npm:bcryptjs@2.4.3";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import {
   firestoreAtivo,
   firestoreContar,
@@ -34,6 +35,7 @@ import {
   enviarGmail,
   gmailConfigurado,
 } from "../_shared/gmail.ts";
+import { enviarResend } from "../_shared/resend.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -218,14 +220,20 @@ async function enviarEmail(
     .select("id", { count: "exact", head: true })
     .gte("created_at", inicioDia.toISOString());
   daConta = opts.accountId ? daConta.eq("account_id", opts.accountId) : daConta.eq("to_email", opts.to);
-  const { count: usadosConta } = await daConta;
+  const { count: usadosConta, error: erroConta } = await daConta;
 
-  const { count: usadosGlobais } = await svc
+  const { count: usadosGlobais, error: erroGlobal } = await svc
     .from("email_outbox")
     .select("id", { count: "exact", head: true })
     .gte("created_at", inicioDia.toISOString());
 
-  const estourou = (usadosConta ?? 0) >= LIMITE_DIA_CONTA || (usadosGlobais ?? 0) >= TETO_GLOBAL_DIA;
+  // Contagem falhou = não dá p/ provar que está dentro da cota:
+  // falha fechado (antes null virava 0 e a cota era furada em silêncio).
+  if (erroConta || erroGlobal || usadosConta == null || usadosGlobais == null) {
+    return { enviado: false, motivo: "fila de e-mail indisponivel (contagem de cota falhou); tente de novo" };
+  }
+  const estourouConta = usadosConta >= LIMITE_DIA_CONTA;
+  const estourou = estourouConta || usadosGlobais >= TETO_GLOBAL_DIA;
 
   const { data: linha } = await svc.from("email_outbox").insert({
     account_id: opts.accountId ?? null,
@@ -236,7 +244,10 @@ async function enviarEmail(
     status: estourou ? "blocked_quota" : "queued",
   }).select("id").single();
 
-  if (estourou) return { enviado: false, motivo: "limite diario de 5 e-mails atingido para esta conta", id: linha?.id };
+  if (!linha?.id) return { enviado: false, motivo: "fila de e-mail indisponivel (outbox nao gravou); nada foi enviado" };
+  if (estourou) return { enviado: false, motivo: estourouConta
+    ? "limite diario de 5 e-mails atingido para esta conta"
+    : "limite diario global de e-mails atingido; tente amanha", id: linha.id };
 
   // Provedor 1: Resend. Domínio remetente não verificado bloqueia aqui
   // (403 do Resend) — nesse caso, e também sem RESEND_API_KEY, cai para
@@ -245,33 +256,21 @@ async function enviarEmail(
   // recusarem, o erro dos dois fica gravado e volta no motivo — a
   // entrega nunca é fingida.
   const erros: string[] = [];
-  const key = Deno.env.get("RESEND_API_KEY");
-  if (key) {
-    try {
-      const r = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: Deno.env.get("MAIL_FROM") ?? Deno.env.get("RESEND_FROM") ?? "SKYNETchat <suporte@skynetchat.net>",
-          to: [opts.to],
-          subject: opts.subject,
-          text: opts.body,
-        }),
-      });
-      const dados = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(dados?.message ?? `HTTP ${r.status}`);
-      await svc.from("email_outbox").update({
-        status: "sent",
-        provider_id: dados?.id ? `resend:${dados.id}` : null,
-        sent_at: new Date().toISOString(),
-      }).eq("id", linha!.id);
-      return { enviado: true, id: linha!.id, provedor: "resend" };
-    } catch (e) {
-      erros.push(`Resend: ${(e as Error).message}`);
-    }
-  } else {
-    erros.push("Resend: RESEND_API_KEY ausente");
+  const viaResend = await enviarResend(fetch, {
+    apiKey: Deno.env.get("RESEND_API_KEY") ?? "",
+    from: Deno.env.get("MAIL_FROM") ?? Deno.env.get("RESEND_FROM") ?? "SKYNETchat <suporte@skynetchat.net>",
+    to: opts.to, subject: opts.subject, body: opts.body,
+    idempotencyKey: `email_outbox:${linha.id}`,
+  });
+  if (viaResend.enviado) {
+    await svc.from("email_outbox").update({
+      status: "sent",
+      provider_id: viaResend.id ? `resend:${viaResend.id}` : null,
+      sent_at: new Date().toISOString(),
+    }).eq("id", linha.id);
+    return { enviado: true, id: linha.id, provedor: "resend" };
   }
+  erros.push(viaResend.motivo ?? "Resend: envio recusado");
 
   if (gmailConfigurado()) {
     const viaGmail = await enviarGmail(clienteGmailPadrao(), {
@@ -283,8 +282,8 @@ async function enviarEmail(
         provider_id: viaGmail.id ? `gmail:${viaGmail.id}` : "gmail",
         sent_at: new Date().toISOString(),
         error: erros.length ? erros.join(" | ") : null,
-      }).eq("id", linha!.id);
-      return { enviado: true, id: linha!.id, provedor: "gmail" };
+      }).eq("id", linha.id);
+      return { enviado: true, id: linha.id, provedor: "gmail" };
     }
     erros.push(viaGmail.motivo ?? "Gmail: envio recusado");
   } else {
@@ -292,8 +291,8 @@ async function enviarEmail(
   }
 
   const motivo = erros.join(" | ");
-  await svc.from("email_outbox").update({ status: "failed", error: motivo }).eq("id", linha!.id);
-  return { enviado: false, motivo, id: linha?.id };
+  await svc.from("email_outbox").update({ status: "failed", error: motivo.slice(0, 500) }).eq("id", linha.id);
+  return { enviado: false, motivo, id: linha.id };
 }
 
 function corpoRecuperacao(codigo: string, email: string, recuperacao = false) {
@@ -472,6 +471,14 @@ Deno.serve(async (req) => {
 
   const ESCRITAS = new Set(["logout","access-code","login","recovery-request","recovery-email","recovery-email-verify","new-code","support","memory-save","memory-forget","admin-set-tier","admin-set-role","admin-novo-codigo","apikey-new","apikey-revoke"]);
   if (ESCRITAS.has(acao) && req.method !== "POST") return json({ ok: false, error: "Use POST." }, 405);
+  // Manutenção: cadastro/alterações de não-admin 503. login, logout e
+  // recovery-request passam SEMPRE (admin nunca trancado fora: entra
+  // e desliga a manutenção — break-glass). Ações admin-* passam pelo
+  // bypass de admin calculado no guard.
+  if (ESCRITAS.has(acao) && !["login", "logout", "recovery-request"].includes(acao)) {
+    const bloqueioManut = await guardManutencao(req, { cors: CORS });
+    if (bloqueioManut) return bloqueioManut;
+  }
   try {
     // ---- sessão atual ----
     if (acao === "session" && req.method === "GET") {
@@ -508,11 +515,17 @@ Deno.serve(async (req) => {
       if (error) return json({ error: error.message }, 500);
 
       const sess = novoToken();
-      await svc.from("acc_sessions").insert({
+      const { error: erroSessao } = await svc.from("acc_sessions").insert({
         token: sess,
         account_id: conta.id,
         ua: (req.headers.get("user-agent") ?? "").slice(0, 200),
       });
+      if (erroSessao) {
+        // Código ainda não foi entregue: apaga a conta órfã em vez de
+        // devolver código+sessão morta.
+        await svc.from("accounts").delete().eq("id", conta.id).then(() => {}, () => {});
+        return json({ ok: false, error: "Não foi possível criar a conta agora. Tente novamente." }, 500);
+      }
       // espelho opcional no Firestore (silencioso se o Firebase não estiver configurado)
       await firestoreGravar("accounts", conta.id, {
         code_hint: normaliza(codigo).slice(-4),
@@ -564,11 +577,14 @@ Deno.serve(async (req) => {
       }
 
       const sess = novoToken();
-      await svc.from("acc_sessions").insert({
+      const { error: erroSessao } = await svc.from("acc_sessions").insert({
         token: sess,
         account_id: alvo.id,
         ua: (req.headers.get("user-agent") ?? "").slice(0, 200),
       });
+      if (erroSessao) {
+        return json({ ok: false, error: "Não foi possível iniciar a sessão agora. Tente novamente." }, 500);
+      }
       await svc.from("accounts").update({
         last_seen: new Date().toISOString(),
         visits: Number(alvo.visits ?? 0) + 1,

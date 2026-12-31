@@ -5,6 +5,7 @@ import {
   iatDoJwt,
   jwtAnteriorAInvalidacao,
   sessaoOpacaAnteriorAInvalidacao,
+  sessaoOpacaExpirada,
 } from "./sessao-invalidacao.ts";
 
 export { iatDoJwt, jwtAnteriorAInvalidacao };
@@ -15,6 +16,7 @@ export type Conta = {
   role: string;
   nickname: string | null;
   recovery_email: string | null;
+  recovery_email_verified?: boolean;
   created_at?: string;
   last_seen?: string | null;
   visits?: number;
@@ -37,13 +39,20 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
   const db = svc();
   const { data: sess } = await db
     .from("acc_sessions")
-    .select("account_id, revoked, created_at")
+    .select("account_id, revoked, created_at, last_used")
     .eq("token", token)
     .maybeSingle();
   if (!sess || sess.revoked) return null;
+  // Mesma expiração por inatividade (30d) de functions/auth: sem isto a
+  // sessão opaca valia para sempre nas funções que usam este resolvedor.
+  if (sessaoOpacaExpirada((sess as any).last_used)) {
+    await db.from("acc_sessions").update({ revoked: true }).eq("token", token)
+      .then(() => {}, () => {});
+    return null;
+  }
   let { data: conta, error: erroConta } = await db
     .from("accounts")
-    .select("id, tier, role, nickname, recovery_email, created_at, last_seen, visits, blocked, sessions_invalidated_at")
+    .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked, sessions_invalidated_at")
     .eq("id", sess.account_id)
     .maybeSingle();
   if (erroConta && /sessions_invalidated_at/.test(erroConta.message)) {
@@ -51,7 +60,7 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
     // (o revoked acima continua valendo).
     ({ data: conta } = await db
       .from("accounts")
-      .select("id, tier, role, nickname, recovery_email, created_at, last_seen, visits, blocked")
+      .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked")
       .eq("id", sess.account_id)
       .maybeSingle());
   }
@@ -62,6 +71,14 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
     await db.from("acc_sessions").update({ revoked: true }).eq("token", token)
       .then(() => {}, () => {});
     return null;
+  }
+  // Renova last_used no máximo 1x/hora: uso ativo não expira, sem virar
+  // uma escrita por requisição.
+  const ultimoUsoMs = Date.parse(String((sess as any).last_used ?? ""));
+  if (!Number.isFinite(ultimoUsoMs) || Date.now() - ultimoUsoMs > 60 * 60 * 1000) {
+    await db.from("acc_sessions")
+      .update({ last_used: new Date().toISOString() }).eq("token", token)
+      .then(() => {}, () => {});
   }
   return (conta as Conta) ?? null;
 }
@@ -87,12 +104,16 @@ export async function contaPorAuthUserId(
     .eq("auth_user_id", authUserId)
     .maybeSingle();
   if (error && /sessions_invalidated_at/.test(error.message)) {
-    ({ data } = await db
+    ({ data, error } = await db
       .from("accounts")
       .select("id, tier, role, blocked")
       .eq("auth_user_id", authUserId)
       .maybeSingle());
   }
+  // Erro de banco NÃO é "sem conta": quem decide acesso precisa saber a
+  // diferença para falhar fechado (blocked/invalidação) em vez de liberar
+  // como usuário free sem conta. Chamadores de conveniência usam .catch.
+  if (error) throw new Error(`contaPorAuthUserId: ${error.message}`);
   if (!data) return null;
   return {
     id: data.id as string,
@@ -116,15 +137,25 @@ export function jwtAceitoParaConta(
 }
 
 /**
- * O JWT pertence a uma conta que rotacionou depois da emissão dele?
- * Sem conta vinculada não há rotação registrada: false.
+ * O JWT deve ser recusado para este usuário? True quando a conta
+ * rotacionou depois da emissão (iat), quando a conta está BLOQUEADA
+ * (antes, conversations/crm/lembretes/permissoes/automations-run e o
+ * get_code aceitavam JWT de conta bloqueada) ou quando o lookup falha
+ * (fail-closed). Sem conta vinculada não há rotação nem bloqueio: false.
  */
 export async function jwtInvalidadoParaAuthUser(
   token: string,
   authUserId: string,
 ): Promise<boolean> {
-  const dono = await contaPorAuthUserId(authUserId).catch(() => null);
+  let dono;
+  try {
+    dono = await contaPorAuthUserId(authUserId);
+  } catch (e) {
+    console.error("[sessao] jwtInvalidadoParaAuthUser", (e as Error).message);
+    return true;
+  }
   if (!dono) return false;
+  if (dono.bloqueada) return true;
   return !jwtAceitoParaConta(token, dono.sessionsInvalidatedAt);
 }
 

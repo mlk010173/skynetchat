@@ -1,15 +1,14 @@
 project_id = "rkgwhhtenfozdwzpvxjj"
 
-# verify_jwt espelhando produção (28 funções ACTIVE, conferido em 2026-12-30
-# via Management API): true SOMENTE em agent-exec, email e integracoes.
-# conectores (nova, 2026-12-31, ainda NÃO deployada): true de propósito —
-# adaptadores públicos sem chave atrás de login, não proxy aberto.
-# As demais fazem a própria autenticação (x-session, chave de API, token
-# ops/tick ou sessão do Supabase Auth) e precisam de verify_jwt=false para
-# o gateway não rejeitar o OPTIONS do navegador (sem Authorization) antes
-# do preflight da função. video e mock-llm existem no repo mas NÃO estão
-# deployadas (404 em produção) — fora daqui de propósito; ver
-# docs/PENDENCIAS-2026-12-30.md antes de deployar qualquer uma das duas.
+# verify_jwt espelhando produção (31 funções ACTIVE, conferido em 2026-12-31
+# via Management API — frente observabilidade): true SOMENTE em agent-exec,
+# conectores, email e integracoes. As demais fazem a própria autenticação
+# (x-session, chave de API, token ops/tick ou sessão do Supabase Auth) e
+# precisam de verify_jwt=false para o gateway não rejeitar o OPTIONS do
+# navegador (sem Authorization) antes do preflight da função.
+# video está deployada (v2, verify_jwt=false) e tem entrada abaixo.
+# mock-llm existe no repo mas NÃO está deployada — fora daqui de propósito.
+# NUNCA deployar com --no-verify-jwt genérico: derruba o true das 4 acima.
 
 [functions.agent]
 verify_jwt = false
@@ -73,6 +72,9 @@ verify_jwt = false
 [functions.lembretes]
 verify_jwt = false
 
+[functions.manutencao]
+verify_jwt = false
+
 [functions.mcp]
 verify_jwt = false
 
@@ -101,4 +103,7 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.status]
+verify_jwt = false
+
+[functions.video]
 verify_jwt = false

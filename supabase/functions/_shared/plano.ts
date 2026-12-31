@@ -75,3 +75,61 @@ const FERRAMENTAS_AVANCADAS = new Map<string, RecursoAvancado>([
 export function recursoDaFerramenta(nome: string): RecursoAvancado | null {
   return FERRAMENTAS_AVANCADAS.get(norm(nome)) ?? null;
 }
+
+/**
+ * Plano EFETIVO para repassar ao servidor do Render (x-skynet-tier/role).
+ * Admin por e-mail verificado (ADMIN_EMAILS) tem tier/role "free/user" na
+ * conta, mas acessoAvancado libera na edge; sem isto o servidor recusava
+ * terminal/computer do ADM com 403 (a edge liberava, o Render barrava).
+ */
+export function planoEfetivo(p: {
+  tier?: string | null;
+  role?: string | null;
+  admin?: boolean;
+}): { tier: string; role: string } {
+  if (p?.admin === true) return { tier: "admin", role: "admin" };
+  return { tier: norm(p?.tier) || "free", role: norm(p?.role) || "user" };
+}
+
+const FORCA_ROLE: Record<string, number> = {
+  user: 0, dev: 1, dono: 2, owner: 2, admin: 3,
+};
+
+/**
+ * Role efetiva entre a da conta (accounts.role) e a do app_metadata do JWT
+ * (só o servidor grava app_metadata; user_metadata NUNCA entra aqui).
+ * Vale a mais forte das duas — antes o chat honrava app_metadata=dev mas
+ * computer/sandbox/agent ignoravam, e o mesmo dev era liberado num
+ * caminho e recusado no outro.
+ */
+export function roleEfetiva(
+  roleConta?: string | null,
+  roleAppMetadata?: string | null,
+): string {
+  const a = norm(roleConta) || "user";
+  const b = norm(roleAppMetadata);
+  if (!(b in FORCA_ROLE)) return a;
+  return (FORCA_ROLE[b] ?? 0) > (FORCA_ROLE[a] ?? 0) ? b : a;
+}
+
+export type ModoConta = "novato" | "cliente" | "pro" | "adm";
+
+/**
+ * Modo efetivo da conta para a matriz de permissões. Tem que concordar com
+ * podeAvancado: role dev/owner/dono/admin é ADM mesmo com tier free
+ * (antes caía em "cliente" e a página dizia avançadas fechadas para quem
+ * o backend libera).
+ */
+export function modoDaConta(opts: {
+  logado: boolean;
+  papel?: string;
+  tier?: string;
+  role?: string;
+}): ModoConta {
+  if (!opts.logado) return "novato";
+  const tier = norm(opts.tier);
+  const role = norm(opts.role);
+  if (opts.papel === "dev" || tier === "admin" || ROLES_LIBERADAS.has(role)) return "adm";
+  if (tier === "pro") return "pro";
+  return "cliente";
+}

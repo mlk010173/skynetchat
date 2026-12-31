@@ -15,15 +15,17 @@ import { ferramentaForcada, mesclarFerramentas } from "../_shared/ferramenta-for
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, jwtAceitoParaConta, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import { negacaoAvancado, podeAvancado, recursoDaFerramenta } from "../_shared/plano.ts";
+import { emailsAdmin } from "../_shared/identidade.ts";
 import {
   politicaDa, pedirAutorizacao, autorizacaoVale, PADROES, ROTULOS as ROTULOS_PERM,
   pareceAprovacao, pedidoParaContinuar, pedidoPorId, marcarContinuado,
 } from "../_shared/permissoes.ts";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { aplicarOrcamento, chaveValida, montarUso, RegistroIdempotencia } from "../_shared/orcamento.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
 import { extrairCandidatos, filtrarRecuperaveis, hashConteudo, montarContexto } from "../_shared/memoria.ts";
-import { ehErroPayloadAusente, resumoErroBanco } from "../_shared/mensagens.ts";
+import { ehErroPayloadAusente, payloadParaGravar, resumoErroBanco } from "../_shared/mensagens.ts";
 import {
   criarControlePlanning, criarPersistenciaSegundoPlano, decidirEventoModelo,
 } from "../_shared/atividade-emissor.ts";
@@ -31,6 +33,10 @@ import {
   APELIDOS_DE_FERRAMENTA, criarEmissorLimpo, FERRAMENTAS_DO_MODELO,
   lerChamadasDoModelo, limparTextoModelo,
 } from "../_shared/modelo-ferramenta.ts";
+import {
+  combinarSinais, criarPortaoTerminal, erroCancelamento, lancarSeCancelado,
+  ligarSinal, sinalComTimeout,
+} from "../_shared/cancelamento.ts";
 
 // protege contra duplo clique/retry imediato dentro do mesmo isolate (120s)
 const EXECUCOES = new RegistroIdempotencia(120_000, 500);
@@ -505,28 +511,26 @@ function embedPronto(provedor: string, embed: string): string {
 }
 
 /** Confere no oEmbed se o vídeo aceita tocar embutido (evita player preto "indisponível"). */
-async function aceitaEmbed(url: string): Promise<boolean> {
+async function aceitaEmbed(url: string, sinal?: AbortSignal | null): Promise<boolean> {
   const id = String(url || "").match(/(?:v=|youtu\.be\/|live\/|shorts\/|embed\/)([\w-]{11})/)?.[1];
   if (!id) return true; // não é YouTube: segue o fluxo normal
   try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 2500);
-    const r = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${id}`)}&format=json`, { signal: ctrl.signal });
-    clearTimeout(t);
+    const r = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${id}`)}&format=json`, { signal: sinalComTimeout(sinal, 2500) });
     return r.ok;
   } catch {
+    lancarSeCancelado(sinal);
     return true; // falha de rede não pode impedir de tocar
   }
 }
 
 /** Quadro de mídia final: embed com autoplay e aviso quando o vídeo não incorpora. */
-async function prepararMidia(midia: Record<string, unknown>) {
+async function prepararMidia(midia: Record<string, unknown>, sinal?: AbortSignal | null) {
   const provedor = String(midia?.provedor ?? "youtube");
   const url = String(midia?.url ?? "");
   let embed = String(midia?.embed ?? "");
   let aviso = String(midia?.aviso ?? "");
   const youtube = provedor === "youtube" || /(youtube\.com|youtu\.be)/i.test(url);
-  if (youtube && url && !(await aceitaEmbed(url))) {
+  if (youtube && url && !(await aceitaEmbed(url, sinal))) {
     aviso = "Esse vídeo não deixa tocar embutido, então deixei o link aberto.";
     embed = "";
   }
@@ -627,7 +631,7 @@ function quandoDoPedido(texto: string): string | null {
 }
 
 /** Fala com a função lembretes como se fosse o próprio usuário. */
-async function chamarLembretes(caminho: string, jwt: string | null, conta: string | null, corpo?: unknown) {
+async function chamarLembretes(caminho: string, jwt: string | null, conta: string | null, corpo?: unknown, sinal?: AbortSignal | null) {
   const base = Deno.env.get("SUPABASE_URL")!;
   const chave = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const headers: Record<string, string> = { "content-type": "application/json", apikey: chave };
@@ -637,13 +641,14 @@ async function chamarLembretes(caminho: string, jwt: string | null, conta: strin
     method: corpo === undefined ? "GET" : "POST",
     headers,
     ...(corpo === undefined ? {} : { body: JSON.stringify(corpo) }),
+    signal: sinalComTimeout(sinal, 20000),
   });
   return await r.json().catch(() => ({ ok: false, error: "sem resposta do serviço de lembretes" }));
 }
 
 
 /** Chama a função devtool como o próprio usuário. */
-async function chamarDevtool(jwt: string | null, conta: string | null, acao: string, texto: string, extra = "") {
+async function chamarDevtool(jwt: string | null, conta: string | null, acao: string, texto: string, extra = "", sinal?: AbortSignal | null) {
   const base = Deno.env.get("SUPABASE_URL")!;
   const chave = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const headers: Record<string, string> = { "content-type": "application/json", apikey: chave };
@@ -651,6 +656,7 @@ async function chamarDevtool(jwt: string | null, conta: string | null, acao: str
   else { headers.authorization = `Bearer ${chave}`; if (conta) headers["x-conta-id"] = conta; }
   const r = await fetch(`${base}/functions/v1/devtool?acao=${encodeURIComponent(acao)}`, {
     method: "POST", headers, body: JSON.stringify({ texto, extra }),
+    signal: sinalComTimeout(sinal, 30000),
   });
   return await r.json().catch(() => ({ ok: false, error: "sem resposta das ferramentas" }));
 }
@@ -671,13 +677,17 @@ function trechoDoPedido(texto: string): string {
     .trim();
 }
 
-async function callTool(tool: DetectedTool, conta: string | null = null, jwt: string | null = null, plano: { tier: string; role: string } = { tier: "free", role: "user" }) {
+async function callTool(tool: DetectedTool, conta: string | null = null, jwt: string | null = null, plano: { tier: string; role: string } = { tier: "free", role: "user" }, sinal: AbortSignal | null = null) {
+  // Cancelamento real: toda ferramenta recebe o sinal da execução combinado
+  // com o timeout próprio; cancelar aborta o fetch em voo (não espera o
+  // timeout) e nenhum provedor de reserva é tentado depois do cancelamento.
+  lancarSeCancelado(sinal);
   if (tool.name === "devtool") {
     const p2 = tool.payload as Record<string, unknown>;
     const acao = String(p2?.acao ?? "");
     const texto = String(p2?.texto ?? "");
     const extra = String(p2?.extra ?? "");
-    const r = await chamarDevtool(jwt, conta, acao, texto, extra);
+    const r = await chamarDevtool(jwt, conta, acao, texto, extra, sinal);
     return { ...r, acao, pedido: p2?.pedido ?? "" };
   }
 
@@ -685,7 +695,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
     const pedido = String((tool.payload as Record<string, unknown>)?.pedido ?? "").trim();
     const listar = Boolean((tool.payload as Record<string, unknown>)?.listar);
     if (listar) {
-      const r = await chamarLembretes("?estado=abertos", jwt, conta);
+      const r = await chamarLembretes("?estado=abertos", jwt, conta, undefined, sinal);
       return { ok: r?.ok !== false, acao: "listar", lembretes: r?.lembretes ?? [], resumo: r?.resumo ?? {}, erro: r?.error };
     }
     const quando = quandoDoPedido(pedido);
@@ -704,7 +714,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       detalhe: pedido.slice(0, 300),
       quando,
       origem: "chat",
-    });
+    }, sinal);
     return { ok: Boolean(r?.ok), acao: "criar", lembrete: r?.lembrete ?? null, quando, erro: r?.error };
   }
 
@@ -722,10 +732,12 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
           "x-conta-id": String(conta ?? ""),
         },
         body: JSON.stringify({ cmd: String((tool.payload as any)?.cmd ?? ""), cwd: String((tool.payload as any)?.cwd ?? "") }),
+        signal: sinalComTimeout(sinal, 120_000),
       });
       const dados = await resposta.json();
       return { ok: Boolean(dados?.ok), ...dados };
     } catch (e) {
+      lancarSeCancelado(sinal);
       return { ok: false, erro: `sandbox falhou: ${String((e as Error)?.message ?? e).slice(0, 120)}` };
     }
   }
@@ -738,11 +750,12 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
         method: "POST",
         headers: { apikey: chave, authorization: `Bearer ${chave}`, "content-type": "application/json" },
         body: JSON.stringify({ texto }),
-        signal: AbortSignal.timeout(15000),
+        signal: sinalComTimeout(sinal, 15000),
       });
       const dados = await resposta.json();
       return dados;
     } catch (e) {
+      lancarSeCancelado(sinal);
       return { ok: false, erro: `biblioteca de habilidades indisponível: ${String((e as Error)?.message ?? e).slice(0, 80)}` };
     }
   }
@@ -775,9 +788,10 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
     if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return { ok: false, erro: "não identifiquei dono/repositório no pedido" };
     const cab = { "user-agent": "SKYNETbot", accept: "application/vnd.github+json" };
     const [info, commits] = await Promise.all([
-      fetch(`https://api.github.com/repos/${repo}`, { headers: cab, signal: AbortSignal.timeout(15000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      fetch(`https://api.github.com/repos/${repo}/commits?per_page=8`, { headers: cab, signal: AbortSignal.timeout(15000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`https://api.github.com/repos/${repo}`, { headers: cab, signal: sinalComTimeout(sinal, 15000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`https://api.github.com/repos/${repo}/commits?per_page=8`, { headers: cab, signal: sinalComTimeout(sinal, 15000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
+    lancarSeCancelado(sinal);
     if (!info) return { ok: false, erro: `não consegui ler o repositório ${repo} (privado ou inexistente)` };
     return {
       ok: true,
@@ -798,13 +812,13 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
 
   if (tool.name === "clima") {
     const cidade = String((tool.payload as any)?.cidade ?? "São Paulo");
-    const r = await buscarClima(cidade);
+    const r = await buscarClima(cidade, sinal);
     if (r.ok) return { ...r, cidade: r.cidade ?? cidade };
     // sem Open-Meteo, cai para o agente do Render (wttr.in)
   }
 
   if (tool.name === "print") {
-    const r = await capturarTela(String(tool.payload?.url ?? "https://skynetchat-xi.vercel.app"));
+    const r = await capturarTela(String(tool.payload?.url ?? "https://skynetchat-xi.vercel.app"), 1280, 800, sinal);
     return { ...r, pedido: tool.payload?.url ?? "" };
   }
   if (tool.name === "midia") {
@@ -812,7 +826,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       consulta: String(tool.payload?.consulta ?? ""),
       provedor: String(tool.payload?.provedor ?? ""),
       url: String(tool.payload?.url ?? ""),
-    });
+    }, sinal);
     return r;
   }
   if (tool.name === "crm") {
@@ -826,7 +840,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       : "crm?recurso=painel";
     const r = await fetch(`${base}/functions/v1/${caminho}`, {
       headers: { Authorization: `Bearer ${chave}`, apikey: chave, "x-conta-id": String(conta) },
-      signal: AbortSignal.timeout(20000),
+      signal: sinalComTimeout(sinal, 20000),
     });
     const corpo = await r.json().catch(() => null);
     if (!r.ok || !corpo?.ok) return { ok: false, erro: String(corpo?.error ?? `CRM respondeu ${r.status}`).slice(0, 160) };
@@ -853,7 +867,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
         method: "tools/call",
         params: { name: ferramenta, arguments: argumentos },
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: sinalComTimeout(sinal, 30000),
     });
     const corpo = await r.json().catch(() => null);
     const texto = corpo?.result?.content?.[0]?.text ?? corpo?.error?.message ?? "";
@@ -863,7 +877,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
     return { ok: true, ferramenta, texto, estruturado: corpo?.result?.structuredContent ?? null };
   }
   if (tool.name === "infra") {
-    const r = await infraTudo();
+    const r = await infraTudo(sinal);
     return r;
   }
   if (tool.name === "memoria") {
@@ -886,7 +900,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
           method: "POST",
           headers: { ...cab, Prefer: "resolution=merge-duplicates,return=representation" },
           body: JSON.stringify({ account_id: dono, chave, valor: texto.slice(0, 1000), tipo: "fato" }),
-          signal: AbortSignal.timeout(9000),
+          signal: sinalComTimeout(sinal, 9000),
         });
         const corpo = await r.text();
         if (!r.ok) return { ok: false, erro: `banco recusou (${r.status}): ${corpo.slice(0, 120)}` };
@@ -906,7 +920,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
         : "";
       const r = await fetch(
         `${base}/rest/v1/acc_memory?select=chave,valor,tipo,updated_at&account_id=eq.${dono}${filtro}&order=updated_at.desc&limit=30`,
-        { headers: cab, signal: AbortSignal.timeout(9000) },
+        { headers: cab, signal: sinalComTimeout(sinal, 9000) },
       );
       if (!r.ok) return { ok: false, erro: `banco recusou (${r.status})` };
       const memoria = await r.json().catch(() => []);
@@ -917,6 +931,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
         memorias: Array.isArray(memoria) ? memoria : [],
       };
     } catch (e) {
+      lancarSeCancelado(sinal);
       return { ok: false, erro: `memória indisponível: ${String((e as Error)?.message ?? e).slice(0, 100)}` };
     }
   }
@@ -928,14 +943,14 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
     const sonda = async (nome: string, url: string) => {
       const t0 = Date.now();
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(9000), headers: { apikey: anon } });
+        const r = await fetch(url, { signal: sinalComTimeout(sinal, 9000), headers: { apikey: anon } });
         return { nome, ok: r.ok, status: r.status, ms: Date.now() - t0 };
       } catch (e) {
         return { nome, ok: false, erro: String(e).slice(0, 60), ms: Date.now() - t0 };
       }
     };
     const [statusFn, siteSonda, agenteSonda] = await Promise.all([
-      fetch(`${base}/functions/v1/status`, { headers: { apikey: anon }, signal: AbortSignal.timeout(12000) })
+      fetch(`${base}/functions/v1/status`, { headers: { apikey: anon }, signal: sinalComTimeout(sinal, 12000) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null),
       sonda("site", site),
       sonda("agente", `${agente}/health`),
@@ -954,16 +969,15 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
   }
   if (tool.name === "navegar") {
     const alvo = String((tool.payload as Record<string, unknown>)?.url ?? "");
-    if (alvo) return callTool({ name: "abrir", payload: { url: alvo } });
+    if (alvo) return callTool({ name: "abrir", payload: { url: alvo } }, conta, jwt, plano, sinal);
     const consulta = String((tool.payload as Record<string, unknown>)?.consulta ?? "");
-    const busca = await callTool({ name: "web_pesquisar", payload: { consulta } });
+    const busca = await callTool({ name: "web_pesquisar", payload: { consulta } }, conta, jwt, plano, sinal);
     const primeira = Array.isArray((busca as Record<string, any>)?.resultados) ? (busca as Record<string, any>).resultados[0] : null;
     if (!primeira?.url) return { ok: false, erro: "nao achei site para abrir" };
-    const pagina = await callTool({ name: "abrir", payload: { url: primeira.url } });
+    lancarSeCancelado(sinal); // não abre a fonte se cancelou durante a pesquisa
+    const pagina = await callTool({ name: "abrir", payload: { url: primeira.url } }, conta, jwt, plano, sinal);
     return { ...(pagina as Record<string, unknown>), url: primeira.url, titulo: primeira.titulo ?? (pagina as any)?.titulo };
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const agentTok = Deno.env.get("AGENT_TOKEN");
     const agentUrl = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
@@ -979,9 +993,8 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
         "x-skynet-role": plano.role,
       },
       body: JSON.stringify(tool.payload),
-      signal: ctrl.signal,
+      signal: sinalComTimeout(sinal, 20000),
     });
-    clearTimeout(timer);
     const corpo = await res.json().catch(() => null);
     if (!res.ok) {
       // Preserva o motivo real (ex.: "divisão por zero") e nomeia a
@@ -991,7 +1004,7 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
     }
     return corpo ?? { ok: false, error: `${rotuloFerramenta(tool.name)} indisponível agora` };
   } catch {
-    clearTimeout(timer);
+    lancarSeCancelado(sinal); // cancelado não vira "indisponível" nem segue o fluxo
     return { ok: false, error: `${rotuloFerramenta(tool.name)} indisponível agora` };
   }
 }
@@ -1212,8 +1225,24 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   if (req.method !== "POST") return json({ ok: false, error: "Método não suportado." }, 405);
 
+  // Manutenção imposta no servidor ANTES de quota/stream/modelo:
+  // não-admin recebe 503+Retry-After sem gastar cota; admin passa
+  // (break-glass). Estado não medido = fail-open (não bloqueia).
+  const bloqueioManut = await guardManutencao(req, { cors: CORS });
+  if (bloqueioManut) return bloqueioManut;
+
   const svc = service();
   const inicioRequisicao = Date.now();
+  // Cancelamento ponta a ponta: UM controlador por execução. O cliente
+  // desconectar (req.signal) ou cancelar o stream aborta este controlador,
+  // e o sinal dele vai para ferramentas, fontes, hedge, fallback e
+  // persistência — antes o cancelamento só existia na fase do hedge e
+  // ferramenta/resposta direta seguiam (e entregavam) depois de cancelar.
+  const ctrlExecucao = new AbortController();
+  const sinalExecucao = ctrlExecucao.signal;
+  ligarSinal(ctrlExecucao, req.signal);
+  const respostaCancelado = () =>
+    json({ ok: false, codigo: "cancelado", error: "Execução cancelada." }, 499);
   // correlação: header já vale aqui; o corpo (execucaoId) é resolvido abaixo
   let execucaoId = resolverExecucaoId(req.headers).id;
   let authUserIdObs: string | null = null;
@@ -1225,8 +1254,17 @@ Deno.serve(async (req) => {
   let papel: "dev" | "user" = "user";
   let tierConta = "free";
   let roleConta = "user";
+  // cota diária medida ao consumir a mensagem; vai no done/429 p/ a UI
+  // mostrar "usado de limite" real (fila C: contador visível, nada simulado)
+  let cotaDia: { usado: number; limite: number } | null = null;
   const authHeader = req.headers.get("Authorization") ?? "";
   const jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
+  // ADM por e-mail VERIFICADO em ADMIN_EMAILS vale no chat igual às outras
+  // funções (acessoAvancado); antes o chat tratava esse ADM como free.
+  const ehEmailAdmin = (email: unknown, verificado: unknown) =>
+    verificado === true && typeof email === "string" &&
+    emailsAdmin().includes(email.trim().toLowerCase());
+  let emailAdminJwt = false;
   if (authHeader.startsWith("Bearer ") && authHeader.length > 30) {
     const { data } = await svc.auth.getUser(authHeader.slice(7));
     userId = data?.user?.id ?? null;
@@ -1236,6 +1274,7 @@ Deno.serve(async (req) => {
     // e permitia o próprio usuário se declarar "dev" e escapar da cota.
     const papelBruto = String(meta?.app_metadata?.role ?? "").toLowerCase();
     if (["admin", "dev", "owner", "dono"].includes(papelBruto)) papel = "dev";
+    emailAdminJwt = ehEmailAdmin(data?.user?.email, Boolean((data?.user as any)?.email_confirmed_at));
     const nick = data?.user?.user_metadata?.nickname;
     if (typeof nick === "string" && nick.trim()) nickname = nick.trim().slice(0, 40);
     // Item 4: JWT emitido antes da rotação de código perde a identidade
@@ -1243,10 +1282,17 @@ Deno.serve(async (req) => {
     // sessão opaca nova, se houver, continua valendo pelo caminho dela.
     if (userId) {
       const donoJwt = await contaPorAuthUserId(userId).catch(() => null);
+      // Conta bloqueada não conversa nem como "dev" (app_metadata) nem
+      // caindo para anônimo. Com x-session presente, quem manda é a
+      // sessão opaca (contaDaSessao já recusa conta bloqueada).
+      if (donoJwt?.bloqueada && !req.headers.get("x-session")) {
+        return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
+      }
       if (donoJwt && !jwtAceitoParaConta(authHeader.slice(7).trim(), donoJwt.sessionsInvalidatedAt)) {
         userId = null;
         authUserIdObs = null;
         papel = "user";
+        emailAdminJwt = false;
         nickname = null;
       }
     }
@@ -1254,22 +1300,27 @@ Deno.serve(async (req) => {
 
   // ---- sessão do login por código secreto ----
   const conta = await contaDaSessao(req);
-  if (!conta && userId && papel !== "dev") {
+  if (!conta && userId) {
     // A cota é da CONTA (accounts.id). Usar o uid do Auth gravava órfãos em
     // acc_uso e, quando a conta ainda não existia, o upsert falhava calado.
     // Quem entra por e-mail/senha normalmente ainda NÃO tem linha em accounts
     // (só o login por código cria). Nesse caso a cota é chaveada pelo uid do
     // Auth — que é o que já acontece hoje — em vez de barrar o usuário.
-    const dono = await contaPorAuthUserId(userId);
+    const dono = await contaPorAuthUserId(userId).catch(() => null);
     if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
     const chaveCota = dono?.id ?? userId;
     const tierCota = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free"; tierConta = tierCota;
     if (dono?.role) roleConta = dono.role;
     if (["admin", "dev", "owner", "dono"].includes(String(dono?.role ?? "").toLowerCase())) papel = "dev";
-    const usoEmail = await consumirMensagem(chaveCota, tierCota);
+    if (emailAdminJwt) { papel = "dev"; tierConta = "admin"; roleConta = "admin"; }
+    const usoEmail = papel === "dev"
+      ? { pode: true, usado: 0, limite: 0 }
+      : await consumirMensagem(chaveCota, tierCota);
+    cotaDia = { usado: usoEmail.usado, limite: usoEmail.limite };
     if (!usoEmail.pode) {
       return json({
         ok: false,
+        cota: cotaDia,
         error: `Você usou as ${usoEmail.limite} mensagens de hoje. Amanhã libera de novo.`,
       }, 429);
     }
@@ -1278,15 +1329,22 @@ Deno.serve(async (req) => {
     contaId = conta.id;
     userId = conta.id;
     if (conta.nickname) nickname = conta.nickname;
-    if (["admin", "dev", "owner", "dono"].includes(String(conta.role ?? "").toLowerCase())) papel = "dev";
+    // identidade única: com x-session, o papel é o da conta — um JWT de
+    // outra conta no mesmo pedido não empresta dev/PRO para esta sessão.
+    papel = ["admin", "dev", "owner", "dono"].includes(String(conta.role ?? "").toLowerCase()) ? "dev" : "user";
     tierConta = conta.role === "admin" ? "admin" : conta.tier;
     roleConta = conta.role ?? "user";
+    if (ehEmailAdmin(conta.recovery_email, conta.recovery_email_verified)) {
+      papel = "dev"; tierConta = "admin"; roleConta = "admin";
+    }
     const uso = papel === "dev"
       ? { pode: true, usado: 0, limite: 0 }
       : await consumirMensagem(conta.id, conta.role === "admin" ? "admin" : conta.tier);
+    if (uso.limite > 0) cotaDia = { usado: uso.usado, limite: uso.limite };
     if (!uso.pode) {
       return json({
         ok: false,
+        cota: cotaDia,
         error: `Você usou as ${uso.limite} mensagens de hoje do plano ${conta.tier}. Amanhã libera de novo` +
           (conta.tier === "free" ? " ou ative o PRO para conversar sem esperar." : "."),
       }, 429);
@@ -1302,7 +1360,7 @@ Deno.serve(async (req) => {
   if (!conta && contaDoHeader) {
     const { data: c } = await svc
       .from("accounts")
-      .select("id, tier, role, nickname, blocked")
+      .select("id, tier, role, nickname, blocked, recovery_email, recovery_email_verified")
       .eq("id", contaDoHeader)
       .maybeSingle();
     if (c && !c.blocked) {
@@ -1312,6 +1370,9 @@ Deno.serve(async (req) => {
       // sem isto, PRO via api/mcp caía no gate de avançadas como free
       tierConta = c.role === "admin" ? "admin" : (c.tier ?? "free");
       roleConta = c.role ?? "user";
+      if (ehEmailAdmin((c as any).recovery_email, (c as any).recovery_email_verified)) {
+        papel = "dev"; tierConta = "admin"; roleConta = "admin";
+      }
       if (c.nickname) nickname = c.nickname;
       const uso = await consumirMensagem(c.id, c.role === "admin" ? "admin" : c.tier);
       if (!uso.pode) {
@@ -1368,6 +1429,10 @@ Deno.serve(async (req) => {
   if (execucaoCliente) execucaoId = execucaoCliente;
   if (execucaoCliente && !EXECUCOES.reservar(execucaoCliente)) {
     return json({ ok: false, duplicado: true, error: "Esta mensagem já está sendo processada." }, 409);
+  }
+  if (sinalExecucao.aborted) {
+    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    return respostaCancelado();
   }
   const inicioExecucao = Date.now();
   registrarLog({
@@ -1447,7 +1512,7 @@ Deno.serve(async (req) => {
           method: "POST",
           headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
           body: JSON.stringify({ model: embedModel, input: content.slice(0, 2000) }),
-          signal: AbortSignal.timeout(1500),
+          signal: sinalComTimeout(sinalExecucao, 1500),
         });
         const embData = await embRes.json().catch(() => null);
         if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) return embData.data[0].embedding;
@@ -1457,6 +1522,10 @@ Deno.serve(async (req) => {
     : Promise.resolve(null);
 
   const rota = await rotaP;
+  if (sinalExecucao.aborted) {
+    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    return respostaCancelado();
+  }
   if (!rota.fila.length) {
     return json({
       ok: false,
@@ -1615,7 +1684,10 @@ Deno.serve(async (req) => {
     if (body.continuar) retomada = await pedidoPorId(userId, body.continuar);
     else if (pareceAprovacao(content)) retomada = await pedidoParaContinuar(userId, convId);
     if (retomada) {
-      try { await marcarContinuado(retomada.id); } catch { /* opcional */ }
+      // claim atômico: replay do mesmo continuar (ou dois "pode" simultâneos)
+      // não executa a ferramenta autorizada uma segunda vez
+      const reivindicou = await marcarContinuado(retomada.id).catch(() => false);
+      if (!reivindicou) retomada = null;
     }
   }
   const retomadaContexto = retomada;
@@ -1636,6 +1708,10 @@ Deno.serve(async (req) => {
   // ---- salva a mensagem do usuário (com embedding, se houver) ----
   // Anexo persiste em payload.anexos (imagem redimensionada volta no
   // histórico); sem a coluna payload, grava sem o extra em vez de 500.
+  if (sinalExecucao.aborted) {
+    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    return respostaCancelado();
+  }
   if (userId && convId) {
     const linhaUsuario: Record<string, unknown> = {
       conversation_id: convId,
@@ -1657,6 +1733,7 @@ Deno.serve(async (req) => {
   // Antes esses caminhos enviavam o texto e fechavam o stream sem gravar a resposta:
   // a conversa ficava com a pergunta do usuario e nenhuma resposta no historico.
   const salvarRespostaDireta = async (texto: string, extra?: Record<string, unknown>) => {
+    if (sinalExecucao.aborted) return; // cancelado: nada de resposta tardia no histórico
     if (!userId || !convId) return;
     const limpo = String(texto ?? "").trim();
     if (!limpo) return;
@@ -1665,10 +1742,13 @@ Deno.serve(async (req) => {
       role: "assistant",
       content: limpo.slice(0, 4000),
     };
+    // Allowlist (midia/quadro) + teto de tamanho: extra gigante/fora do
+    // contrato é descartado, o texto da resposta nunca some por ele.
+    const payload = payloadParaGravar(extra);
     let { error } = await svc.from("messages").insert(
-      extra ? { ...linha, payload: extra } : linha,
-    );
-    if (error && extra && ehErroPayloadAusente(error)) {
+      payload ? { ...linha, payload } : linha,
+    ).abortSignal(sinalExecucao);
+    if (error && payload && ehErroPayloadAusente(error)) {
       // Schema atrasado (migration 20261231030000 ainda não aplicada): grava
       // a resposta sem o extra de mídia/clima em vez de perdê-la em silêncio
       // (era o comportamento até 2026-12-31: insert falhava e ninguém via).
@@ -1676,9 +1756,11 @@ Deno.serve(async (req) => {
         servico: "chat", evento: "payload_ausente_fallback", execucaoId,
         nivel: "warn", ...resumoErroBanco(error),
       });
-      ({ error } = await svc.from("messages").insert(linha));
+      if (!sinalExecucao.aborted) {
+        ({ error } = await svc.from("messages").insert(linha).abortSignal(sinalExecucao));
+      }
     }
-    if (error) {
+    if (error && !sinalExecucao.aborted) {
       registrarLog({
         servico: "chat", evento: "resposta_direta_nao_gravada", execucaoId,
         nivel: "error", ...resumoErroBanco(error),
@@ -1687,7 +1769,7 @@ Deno.serve(async (req) => {
   };
 
   // ---- memoria automatica do agente (memory id = usuario): guarda fatos duraveis do chat ----
-  if (userId && content.length < 500 && /\b(lembre|lembra|guarde|anote|memorize|meu nome|eu sou|eu tenho|prefiro|minha|meu|moro|trabalho|nasci)\b/i.test(content)) {
+  if (!sinalExecucao.aborted && userId && content.length < 500 && /\b(lembre|lembra|guarde|anote|memorize|meu nome|eu sou|eu tenho|prefiro|minha|meu|moro|trabalho|nasci)\b/i.test(content)) {
     try { await svc.from("agent_memory").insert({ email: userId, texto: content.slice(0, 500) }); } catch { /* opcional */ }
   }
 
@@ -1699,6 +1781,7 @@ Deno.serve(async (req) => {
     if (candidatos.length) {
       segundoPlano((async () => {
         for (const c of candidatos) {
+          if (sinalExecucao.aborted) return;
           try {
             const hash = await hashConteudo(c.conteudo);
             const linha: Record<string, unknown> = {
@@ -1730,7 +1813,8 @@ Deno.serve(async (req) => {
   // resposta depois disso. Sem esta flag, o start() continuava em segundo
   // plano, gravava a resposta completa e o histórico mostrava "cancelado"
   // com resposta entregue (terminal contraditório, reteste 2026-12-31).
-  let streamCancelado = false;
+  let streamCancelado = sinalExecucao.aborted;
+  sinalExecucao.addEventListener("abort", () => { streamCancelado = true; }, { once: true });
   let abortarGeracao: (() => void) | null = null;
 
   // ---- streaming da resposta (SSE) ----
@@ -1745,7 +1829,11 @@ Deno.serve(async (req) => {
       // ferramenta, ms e contagens — nunca prompt, resposta, argumentos ou segredo.
       // Contrato completo em docs/agent-activity-ui.md.
       let seqAtividade = 0;
-      let atividadeFinalizada = false;
+      // Terminal único: depois de completed/failed/waiting/cancelled NENHUM
+      // evento sai (nem outro terminal, nem etapa tardia de ferramenta/fonte
+      // que terminou depois). Cancelado é o terminal, nunca failed/completed.
+      const portaoTerminal = criarPortaoTerminal();
+      let terminalEntregue = false;
       // Etapas reais que falharam sem recuperação posterior: o terminal
       // completed carrega a contagem p/ a UI não mostrar "concluído 100%"
       // (divisão por zero/câmbio). Ferramenta real concluída depois da
@@ -1763,6 +1851,9 @@ Deno.serve(async (req) => {
         metadata?: Record<string, unknown>; enviar?: boolean;
       };
       const enviaAtividade = (a: Atividade) => {
+        if (streamCancelado && a.type !== "agent.cancelled") return null;
+        if (!portaoTerminal.podeEmitir(a.type)) return null;
+        if (a.type === "agent.cancelled") a = { ...a, status: "cancelled" };
         try {
           const evento = {
             event_id: crypto.randomUUID(),
@@ -1816,10 +1907,11 @@ Deno.serve(async (req) => {
         } catch { return null; }
       };
       aoCancelarStream = () => {
+        if (portaoTerminal.finalizado()) return; // já houve terminal: cancelar depois não cria outro
         streamCancelado = true;
+        terminalEntregue = true; // bloqueia enviaFim/enviaErro tardios
+        try { ctrlExecucao.abort(erroCancelamento()); } catch { /* já abortado */ }
         try { abortarGeracao?.(); } catch { /* geração já encerrada */ }
-        if (atividadeFinalizada) return;
-        atividadeFinalizada = true;
         enviaAtividade({
           type: "agent.cancelled", status: "cancelled", title: "Execução cancelada",
           message: "O cliente encerrou o stream", icon: "error", enviar: false,
@@ -1828,6 +1920,10 @@ Deno.serve(async (req) => {
         // promessa p/ o cancel() do ReadableStream aguardar a gravação
         return persistencia.aguardar();
       };
+      // Desconexão do cliente (req.signal) também fecha o terminal na hora,
+      // mesmo se o cancel() do ReadableStream demorar ou não vier: o
+      // agent.cancelled sai uma vez e tudo que terminar depois é descartado.
+      sinalExecucao.addEventListener("abort", () => { void aoCancelarStream?.(); }, { once: true });
       // Fecha o stream sem perder gravação: aguarda só o que não foi
       // entregue ao waitUntil (com teto, nunca trava o fechamento).
       const fecharStream = async () => {
@@ -1945,6 +2041,7 @@ Deno.serve(async (req) => {
       };
 
       const enviaEtapa = (o: Record<string, unknown>) => {
+        if (streamCancelado || portaoTerminal.finalizado()) return;
         const fontes = Array.isArray(o.fontes) ? (o.fontes as { titulo?: string; url?: string }[]) : [];
         const estado = String(o.estado ?? o.status ?? "");
         if (estado === "concluida" || estado === "concluido") {
@@ -1962,15 +2059,13 @@ Deno.serve(async (req) => {
             item: { type: "tool_call", name: String(o.ferramenta ?? o.tool ?? "ferramenta") },
           });
         }
-        if (!streamCancelado) {
-          try {
-            controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
-          } catch { /* stream fechado */ }
-        }
+        try {
+          controller.enqueue(legado ? sse({ tool: o.ferramenta ?? o.tool, status: o.estado ?? o.status, ...o }) : tDados({ tipo: "etapa", ...o }));
+        } catch { /* stream fechado */ }
         atividadeDaEtapa(o);
       };
       const enviaModelo = (modelo: string, tentativas: string[], origem?: string | null) => {
-        if (streamCancelado) return;
+        if (streamCancelado || terminalEntregue) return;
         try {
           controller.enqueue(legado ? sse({ modelo, tentativas }) : tDados({ tipo: "modelo", modelo, tentativas }));
         } catch { /* stream fechado */ }
@@ -1983,12 +2078,12 @@ Deno.serve(async (req) => {
         }
       };
       const enviaTexto = (d: string) => {
-        if (streamCancelado) return; // cliente foi embora: nada mais sai
+        if (streamCancelado || terminalEntregue) return; // cliente foi embora: nada mais sai
         enviaEvento("response.output_text.delta", { delta: d, output_index: 0, content_index: 0 });
         try { controller.enqueue(legado ? sse({ delta: d }) : tTexto(d)); } catch { /* stream fechado */ }
       };
       const enviaRaciocinio = (t: string) => {
-        if (streamCancelado) return;
+        if (streamCancelado || terminalEntregue) return;
         // o provedor entrega um resumo do raciocínio; tratamos como reasoning_summary
         enviaEvento("response.reasoning_summary_text.delta", { delta: t, summary_index: 0 });
         try {
@@ -1996,7 +2091,8 @@ Deno.serve(async (req) => {
         } catch { /* stream fechado */ }
       };
       const enviaErro = (e: string) => {
-        if (streamCancelado) return; // cancelado nunca vira falhou
+        if (streamCancelado || terminalEntregue) return; // cancelado nunca vira falhou
+        terminalEntregue = true;
         if (execucaoCliente) EXECUCOES.liberar(execucaoCliente); // falhou sem resposta: pode reenviar
         metricas.registrar({ operacao: "chat", ok: false, duracaoMs: Date.now() - inicioRequisicao });
         registrarLog({
@@ -2010,8 +2106,7 @@ Deno.serve(async (req) => {
           error: { message: e, type: "server_error" },
         }));
         controller.enqueue(legado ? sse({ ok: false, error: e }) : tErro(e));
-        if (!atividadeFinalizada) {
-          atividadeFinalizada = true;
+        {
           enviaAtividade({
             type: "agent.failed", status: "failed", title: "Execução falhou",
             message: "A execução falhou", icon: "error",
@@ -2020,7 +2115,8 @@ Deno.serve(async (req) => {
         }
       };
       const enviaFim = (meta: Record<string, unknown>) => {
-        if (streamCancelado) return; // terminal já é agent.cancelled
+        if (streamCancelado || terminalEntregue) return; // terminal já é agent.cancelled
+        terminalEntregue = true;
         if (execucaoCliente) EXECUCOES.concluir(execucaoCliente);
         try {
           // métrica real por mensagem (estimativa de tokens; o provedor não devolve contagem no stream)
@@ -2072,8 +2168,7 @@ Deno.serve(async (req) => {
             })());
           }
         } catch { /* métrica nunca derruba a resposta */ }
-        if (!atividadeFinalizada) {
-          atividadeFinalizada = true;
+        {
           if (meta.model === "permissao") {
             // fim real é espera por autorização, não conclusão
             enviaAtividade({
@@ -2098,15 +2193,22 @@ Deno.serve(async (req) => {
             });
           }
         }
-        controller.enqueue(sse({ type: "response.completed", response: { id: meta.conversationId ?? null, model: meta.model ?? null, status: "completed" } }));
+        if (cotaDia) meta.cota = cotaDia;
+        controller.enqueue(sse({ type: "response.completed", response: { id: meta.conversationId ?? null, model: meta.model ?? null, status: "completed" }, cota: cotaDia }));
         controller.enqueue(legado ? sse({ done: true, execucaoId, ...meta }) : tFim({ execucaoId, ...meta }));
       };
       // ---- eventos canônicos (Responses API) para o gerenciador da interface ----
       const enviaEvento = (type: string, extra: Record<string, unknown> = {}) => {
+        if (streamCancelado || terminalEntregue) return; // nenhum evento após o terminal
         try { controller.enqueue(sse({ type, ...extra })); } catch { /* stream fechado */ }
       };
       const inicioDoPedido = Date.now();
       try {
+        if (streamCancelado) {
+          await aoCancelarStream?.();
+          await fecharStream();
+          return;
+        }
         // abertura canônica: a interface sabe imediatamente que a geração começou
         enviaEvento("response.created", { response: { id: convId ?? null, status: "in_progress", model: (typeof model === "string" ? model : null) } });
         enviaEvento("response.in_progress", { response: { status: "in_progress" } });
@@ -2192,6 +2294,7 @@ Deno.serve(async (req) => {
         };
 
         for (const tool of toolsToRun) {
+          if (streamCancelado) break; // não começa ferramenta nova após cancelar
           const t0 = Date.now();
           enviaEtapa({
             ferramenta: tool.name,
@@ -2218,6 +2321,7 @@ Deno.serve(async (req) => {
             continue;
           }
           const base = await politicaDa(userId ?? "", tool.name);
+          if (streamCancelado) break;
           const politica = papel === "dev" && base === "leve" ? "livre" : base;
           if (politica === "bloqueado") {
             enviaEtapa({
@@ -2243,12 +2347,14 @@ Deno.serve(async (req) => {
               continue;
             }
             const vale = await autorizacaoVale(userId, tool.name, tool.payload);
+            if (streamCancelado) break;
             if (!vale.autorizado) {
               const resumo = resumoPedido(tool);
               const pedido = await pedirAutorizacao(userId, tool.name, tool.payload, resumo, {
                 conversa: convId,
                 texto: content,
               });
+              if (streamCancelado) break; // cartão de permissão não sai após cancelar
               enviaEtapa({
                 ferramenta: tool.name,
                 titulo: rotuloFerramenta(tool.name),
@@ -2275,12 +2381,14 @@ Deno.serve(async (req) => {
 
           let toolResult: any;
           try {
-            toolResult = await callTool(tool, userId ?? contaId, jwtDoUsuario, { tier: tierConta, role: roleConta });
+            toolResult = await callTool(tool, userId ?? contaId, conta ? null : jwtDoUsuario, { tier: tierConta, role: roleConta }, sinalExecucao);
           } catch (e) {
+            if (streamCancelado) break; // abort da ferramenta: não vira etapa falhou
             toolResult = { ok: false, erro: `ferramenta falhou: ${String((e as Error)?.message ?? e).slice(0, 120)}` };
           }
+          if (streamCancelado) break; // resultado tardio é descartado: sem etapa, quadro ou fonte
           // se o agente do Render falhar (401/cota), a imagem sai pelo backend multiplexado
-          if (tool.name === "imagem" && !toolResult?.ok) {
+          if (tool.name === "imagem" && !toolResult?.ok && !streamCancelado) {
             try {
               const r = await fetch(`${Deno.env.get("SUPABASE_URL")}/functions/v1/imagem`, {
                 method: "POST",
@@ -2289,11 +2397,12 @@ Deno.serve(async (req) => {
                   authorization: `Bearer ${Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")}`,
                 },
                 body: JSON.stringify({ prompt: tool.payload?.prompt }),
-                signal: AbortSignal.timeout(120_000),
+                signal: sinalComTimeout(sinalExecucao, 120_000),
               });
               const d = await r.json();
               if (d?.ok) toolResult = { ok: true, url: d.data_url, provedor: d.provedor, modelo: d.modelo };
             } catch { /* segue com erro do agente */ }
+            if (streamCancelado) break;
           }
           let { fontes, contextText } = processToolResult(tool.name, tool.payload, toolResult);
           // sandbox: garante que a saída real chegue ao modelo (sem invenção)
@@ -2308,7 +2417,8 @@ Deno.serve(async (req) => {
             }
             if (tool.name === "midia" && toolResult?.embed) {
               midiaTocando = toolResult;
-              const quadroMidia = await prepararMidia(toolResult);
+              const quadroMidia = await prepararMidia(toolResult, sinalExecucao);
+              if (streamCancelado) break;
               controller.enqueue(tDados({ tipo: "midia", ...quadroMidia }));
             }
             if (tool.name === "clima" && toolResult?.ok) {
@@ -2416,9 +2526,11 @@ Deno.serve(async (req) => {
             if (tool.name === "web_pesquisar" && fontes.length && toolContexts.length < 3) {
               const candidatos = fontes.filter((f) => !/news\.google\.com|google\.com\/url|bing\.com/i.test(f.url)).slice(0, 2);
               for (const cand of candidatos) {
+                if (streamCancelado) break; // não lê fonte nova após cancelar
                 const tv = Date.now();
                 enviaEtapa({ ferramenta: "vendo", titulo: "Lendo a fonte", estado: "executando", detalhe: cand.url.slice(0, 120) });
-                const lido = await callTool({ name: "abrir", payload: { url: cand.url } });
+                const lido = await callTool({ name: "abrir", payload: { url: cand.url } }, userId ?? contaId, jwtDoUsuario, { tier: tierConta, role: roleConta }, sinalExecucao).catch((e) => { if (streamCancelado) return { ok: false }; throw e; });
+                if (streamCancelado) break;
                 const trecho = String((lido as Record<string, unknown>)?.texto ?? (lido as Record<string, unknown>)?.conteudo ?? (lido as Record<string, unknown>)?.markdown ?? "").replace(/\s+/g, " ").trim();
                 const util = lido?.ok && trecho.length >= 200;
                 enviaEtapa({
@@ -2463,6 +2575,13 @@ Deno.serve(async (req) => {
           }
         }
 
+        if (streamCancelado) {
+          // Ferramenta/resposta direta terminou tarde: nada é entregue nem
+          // persistido; o terminal já é (ou será) agent.cancelled.
+          await aoCancelarStream?.();
+          await fecharStream();
+          return;
+        }
         if (permissaoPendente) {
           // id null = pedido não registrado no banco: cartão sem botão útil,
           // então o texto não manda tocar em nada — pede para tentar de novo.
@@ -2630,6 +2749,13 @@ Deno.serve(async (req) => {
           };
 
           const falhou = (l: Lancado, nome: string) => {
+            if (streamCancelado) {
+              // Cancelamento do cliente não é falha do modelo e não lança
+              // o próximo candidato (antes o hedge seguia após cancelar).
+              if (!l.encerrado) { l.encerrado = true; l.registro.estado = "~"; ativos--; }
+              if (ativos === 0) encerrar(null);
+              return;
+            }
             if (decidido || l.encerrado) return;
             l.encerrado = true;
             ativos--;
@@ -2641,7 +2767,7 @@ Deno.serve(async (req) => {
           };
 
           const lancar = () => {
-            if (decidido || proximo >= fila.length) return;
+            if (decidido || streamCancelado || proximo >= fila.length) return;
             const cand = fila[proximo++];
             const registro = { id: cand.id, estado: "" as "" | "!" | "~" };
             registros.push(registro);
@@ -2661,6 +2787,7 @@ Deno.serve(async (req) => {
             const armarPrazo = (ms: number) => {
               if (l.prazoTimer) clearTimeout(l.prazoTimer);
               l.prazoTimer = setTimeout(() => {
+                if (streamCancelado) return;
                 try { l.ctrl.abort(); } catch { /* idem */ }
                 falhou(l, l.raciocinou ? "timeout só-raciocínio" : "timeout 1º token");
               }, Math.max(Math.min(ms, prazoTotal - Date.now()), 0));
@@ -2677,7 +2804,7 @@ Deno.serve(async (req) => {
 
             (async () => {
               try {
-                const r = await abrir(cand.id, cand.provider, l.ctrl.signal);
+                const r = await abrir(cand.id, cand.provider, combinarSinais(l.ctrl.signal, sinalExecucao));
                 const reader = r.body!.getReader();
                 l.reader = reader;
                 const dec = new TextDecoder();
@@ -2710,6 +2837,7 @@ Deno.serve(async (req) => {
                   if (corte >= 0) buf = buf.slice(corte + 1); // só guarda a linha parcial
                 }
               } catch (e) {
+                if (streamCancelado) { falhou(l, "cancelado"); return; }
                 if (decidido) return;
                 const nome = l.ctrl.signal.aborted
                   ? (l.raciocinou ? "timeout só-raciocínio" : "timeout 1º token")
@@ -2720,6 +2848,7 @@ Deno.serve(async (req) => {
           };
 
           timers.push(setTimeout(() => {
+            if (streamCancelado) { encerrar(null); return; }
             if (!decidido) ultimoErro = `orçamento de ${Math.round(orcamentoMs() / 1000)}s até o 1º token esgotado`;
             encerrar(null);
           }, orcamentoMs()));
@@ -2745,7 +2874,7 @@ Deno.serve(async (req) => {
         let segurado = "";
         let textoLiberado = false;
         const liberarTexto = () => {
-          if (textoLiberado) return;
+          if (textoLiberado || streamCancelado) return;
           textoLiberado = true;
           if (segurado) enviaTexto(segurado);
           segurado = "";
@@ -2773,6 +2902,7 @@ Deno.serve(async (req) => {
             } finally { clearTimeout(timer); }
           };
           while (true) {
+            if (streamCancelado) break; // prefixo/chunk tardio não é processado nem entregue
             let chunk: { done: boolean; value?: Uint8Array };
             if (prefixo.length) {
               chunk = { done: false, value: prefixo.shift() };
@@ -2781,7 +2911,7 @@ Deno.serve(async (req) => {
                 chunk = await lerComOcio();
               } catch {
                 try { vencedor.ctrl.abort(); } catch { /* já abortado */ }
-                cortado = true; // ócio: avalia o parcial (pode ir p/ fallback)
+                if (!streamCancelado) cortado = true; // ócio: avalia o parcial (pode ir p/ fallback)
                 break;
               }
             }
@@ -2822,7 +2952,7 @@ Deno.serve(async (req) => {
           cortado,
         });
         let textoValido = avaliacao.ok;
-        if (textoValido) {
+        if (textoValido && !streamCancelado) {
           liberarTexto(); // resposta curta boa ("Sim.") sai agora
           if (vencedor) registrar(svc, vencedor.cand.id, true, (vencedor.tConteudo || Date.now()) - vencedor.t0);
         }
@@ -2833,14 +2963,24 @@ Deno.serve(async (req) => {
 
         // o modelo pediu uma ferramenta em XML: executa de verdade e devolve o resultado a ele
         let ferramentasDoModelo = 0;
-        if (!entregaDireta && !full) {
+        if (!entregaDireta && !full && !streamCancelado) {
           const pedidos = lerChamadasDoModelo(emissor.bruto);
           for (const p of pedidos.slice(0, 2)) {
+            if (streamCancelado) break;
             const nome = APELIDOS_DE_FERRAMENTA[p.nome] ?? p.nome;
             if (!FERRAMENTAS_DO_MODELO.includes(nome)) continue;
             // defesa: mesmo se a whitelist do modelo crescer, Computador/
             // Codex de conta free não executa por aqui
             if (recursoDaFerramenta(nome) && !avancadoLiberado) continue;
+            // consentimento vale também p/ ferramenta pedida pelo modelo:
+            // bloqueado/leve/crítico não executa sem o cartão (ex.: imagem)
+            const politicaModelo = papel === "dev" && (await politicaDa(userId ?? "", nome)) === "leve"
+              ? "livre" : await politicaDa(userId ?? "", nome);
+            if (politicaModelo !== "livre") {
+              llmMessages.push({ role: "system",
+                content: `A ferramenta ${nome} NÃO foi executada: política "${politicaModelo}" exige autorização do usuário no cartão. Diga isso em uma frase, sem afirmar que executou.` });
+              continue;
+            }
             const t0 = Date.now();
             enviaEtapa({
               ferramenta: nome,
@@ -2850,7 +2990,8 @@ Deno.serve(async (req) => {
             });
             try {
               ferramentasDoModelo++;
-              const r = await callTool({ name: nome, payload: p.args }, userId ?? contaId, jwtDoUsuario, { tier: tierConta, role: roleConta });
+              const r = await callTool({ name: nome, payload: p.args }, userId ?? contaId, conta ? null : jwtDoUsuario, { tier: tierConta, role: roleConta }, sinalExecucao);
+              if (streamCancelado) break;
               const saida = processToolResult(nome, p.args, r);
               for (const f of saida.fontes) fontesColetadas.push(f);
               llmMessages.push({
@@ -2865,6 +3006,7 @@ Deno.serve(async (req) => {
                 ms: Date.now() - t0,
               });
             } catch (e) {
+              if (streamCancelado) break;
               enviaEtapa({
                 ferramenta: nome,
                 titulo: `Ferramenta pedida pelo modelo: ${nome}`,
@@ -2929,7 +3071,7 @@ Deno.serve(async (req) => {
                   temperature: 0.5,
                   stream: false,
                 }),
-                signal: AbortSignal.timeout(Math.max(limiteMs, 1)),
+                signal: sinalComTimeout(sinalExecucao, Math.max(limiteMs, 1)),
               });
               if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
               const d2 = await r2.json().catch(() => null);
@@ -2946,11 +3088,16 @@ Deno.serve(async (req) => {
                 raciocinio: Boolean(msg?.reasoning_content ?? msg?.reasoning),
               };
             },
-            { parcialInicial: avaliacao.motivo === "truncado" ? avaliacao.texto : null },
+            { parcialInicial: avaliacao.motivo === "truncado" ? avaliacao.texto : null, sinal: sinalExecucao },
           );
           for (const t of resultado.tentativas) {
             registrar(svc, t.id, t.ok, t.ms, t.ok ? undefined : (t.detalhe ?? t.motivo));
             tentativasFeitas.push(t.id + (t.ok ? "" : "!"));
+          }
+          if (streamCancelado) {
+            await aoCancelarStream?.();
+            await fecharStream();
+            return;
           }
           if (ferramentasDoModelo && vencedor &&
               !resultado.tentativas.some((t) => t.id === vencedor.cand.id)) {
@@ -2995,6 +3142,7 @@ Deno.serve(async (req) => {
         // persistido no cancel()). Não grava resposta, não emite fim/erro —
         // histórico cancelado não aparece depois com resposta completa.
         if (streamCancelado) {
+          await aoCancelarStream?.(); // idempotente: portão garante terminal único
           await fecharStream();
           return;
         }
@@ -3010,19 +3158,20 @@ Deno.serve(async (req) => {
                   method: "POST",
                   headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
                   body: JSON.stringify({ model: embedModel, input: full.slice(0, 2000) }),
-                  signal: AbortSignal.timeout(1200),
+                  signal: sinalComTimeout(sinalExecucao, 1200),
                 });
                 const embData = await embRes.json().catch(() => null);
                 if (embRes.ok && Array.isArray(embData?.data?.[0]?.embedding)) {
                   replyEmbedding = embData.data[0].embedding;
                 }
               } catch { /* opcional */ }
+              if (sinalExecucao.aborted) return; // cancelou durante o embedding: não grava
               await svc.from("messages").insert({
                 conversation_id: convId,
                 role: "assistant",
                 content: full,
                 ...(replyEmbedding ? { embedding: replyEmbedding } : {}),
-              });
+              }).abortSignal(sinalExecucao);
             })();
             if (!segundoPlano(persistir)) await persistir.catch(() => {});
           }
@@ -3061,6 +3210,12 @@ Deno.serve(async (req) => {
         }
         await fecharStream();
       } catch (err) {
+        if (streamCancelado) {
+          if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+          await aoCancelarStream?.();
+          await fecharStream();
+          return;
+        }
         // erro real precisa aparecer: antes a exceção era engolida e o usuario
         // recebia sempre a mesma frase, sem log e sem pista para o suporte
         const nome = String((err as Error)?.name ?? "erro");
