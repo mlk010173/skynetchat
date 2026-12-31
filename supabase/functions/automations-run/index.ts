@@ -1,4 +1,5 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { jwtInvalidadoParaAuthUser } from "../_shared/sessao.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA";
@@ -79,6 +80,13 @@ Deno.serve(async (req: Request) => {
   });
 
   const { data: { user }, error: userErr } = await userClient.auth.getUser();
+  // Item 4: JWT pré-rotação de código não é mais sessão.
+  if (!userErr && user && await jwtInvalidadoParaAuthUser(token, user.id).catch(() => false)) {
+    return new Response(JSON.stringify({ ok: false, error: "Sessão inválida ou expirada" }), {
+      status: 401,
+      headers: { ...CORS, "Content-Type": "application/json" },
+    });
+  }
   if (userErr || !user) {
     return new Response(JSON.stringify({ ok: false, error: "Sessão inválida ou expirada" }), {
       status: 401,

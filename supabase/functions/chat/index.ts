@@ -7,8 +7,12 @@ import {
   avaliarTextoFinal, candidatosFallbackTexto, catalog, executarFallbackTexto, hedgeMs,
   ocioStreamMs, orcamentoMs, pickChain, providerOf, registrar, SEGURAR_TEXTO_CHARS, timeoutMs,
 } from "../_shared/router.ts";
-import { planejar } from "../_shared/agent-core/orquestrador.ts";
-import { contaDaSessao, consumirMensagem, contaPorAuthUserId, memoriasDaConta } from "../_shared/sessao.ts";
+import { AGENTES_ESPECIALISTAS, normalizarAgente, planejar } from "../_shared/agent-core/orquestrador.ts";
+import {
+  anexosParaHistorico, conteudoMultimodal, normalizarAnexos, temImagem, tituloComAnexos,
+} from "../_shared/anexos.ts";
+import { ferramentaForcada, mesclarFerramentas } from "../_shared/ferramenta-forcada.ts";
+import { contaDaSessao, consumirMensagem, contaPorAuthUserId, jwtAceitoParaConta, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import { negacaoAvancado, podeAvancado, recursoDaFerramenta } from "../_shared/plano.ts";
 import {
@@ -80,6 +84,7 @@ const ROTULOS: Record<string, string> = {
   crm: "Consultar o CRM",
   mcp: "Usar ferramenta MCP",
   habilidade: "Usar habilidade",
+  anexos: "Anexos da mensagem",
 };
 const rotuloFerramenta = (n: string) => ROTULOS[n] ?? n;
 
@@ -1229,6 +1234,18 @@ Deno.serve(async (req) => {
     if (["admin", "dev", "owner", "dono"].includes(papelBruto)) papel = "dev";
     const nick = data?.user?.user_metadata?.nickname;
     if (typeof nick === "string" && nick.trim()) nickname = nick.trim().slice(0, 40);
+    // Item 4: JWT emitido antes da rotação de código perde a identidade
+    // (cai para anônimo: sem cota, papel ou histórico da conta). A
+    // sessão opaca nova, se houver, continua valendo pelo caminho dela.
+    if (userId) {
+      const donoJwt = await contaPorAuthUserId(userId).catch(() => null);
+      if (donoJwt && !jwtAceitoParaConta(authHeader.slice(7).trim(), donoJwt.sessionsInvalidatedAt)) {
+        userId = null;
+        authUserIdObs = null;
+        papel = "user";
+        nickname = null;
+      }
+    }
   }
 
   // ---- sessão do login por código secreto ----
@@ -1312,7 +1329,16 @@ Deno.serve(async (req) => {
   // ---- corpo ----
   // `modo` é só a preferência do cliente (automatico|leve|maximo); quem decide
   // tiers/orçamento/revisão é o backend (Agent Core). Ausente = automático.
-  let body: { conversationId?: string; content?: string; model?: string; modo?: string; continuar?: string; execucaoId?: string };
+  let body: {
+    conversationId?: string; content?: string; model?: string; modo?: string;
+    continuar?: string; execucaoId?: string;
+    /** anexos do composer (imagem multimodal / texto lido / metadados) */
+    anexos?: unknown;
+    /** atalho do composer: ferramenta real forçada (allowlist no _shared) */
+    ferramenta?: unknown;
+    /** agente especialista escolhido na tela (auto = classificação) */
+    agente?: unknown;
+  };
   try {
     body = await req.json();
   } catch {
@@ -1323,8 +1349,13 @@ Deno.serve(async (req) => {
   const content = String(body.content ?? "")
     .replace(/\n*\[orienta[cç][oõ]es do painel\][\s\S]*$/i, "")
     .trim();
-  if (!content) return json({ ok: false, error: "Mensagem vazia." }, 400);
+  // Anexos reais: imagem vira parte multimodal, texto lido entra delimitado,
+  // binário sem leitura vira metadado honesto (ver _shared/anexos.ts).
+  const { anexos, recusados: anexosRecusados } = normalizarAnexos(body.anexos);
+  if (!content && !anexos.length) return json({ ok: false, error: "Mensagem vazia." }, 400);
   if (content.length > 4000) return json({ ok: false, error: "Mensagem longa demais (máx. 4000 caracteres)." }, 400);
+  const agenteEscolhido = normalizarAgente(body.agente);
+  const forcada = ferramentaForcada(body.ferramenta, content);
 
   // idempotência: o mesmo execucaoId não processa (nem cobra) duas vezes.
   // A correlação (log/uso/resposta) usa a chave do cliente quando válida e
@@ -1374,21 +1405,31 @@ Deno.serve(async (req) => {
   // O cliente pede "auto" (ou "melhor", ou um id). O servidor monta a fila com base
   // em saúde, latência e prioridade; se o primeiro falhar ou demorar, o próximo assume.
   // ferramenta em jogo = precisa acertar o conteúdo real, então nada de tier rápido
-  const ferramentasPrevistas = detectTools(content);
+  // Atalho do composer manda ferramenta de verdade (allowlist), e o agente
+  // Pesquisador sempre pesquisa: ambos entram na MESMA fila de execução
+  // (permissões/RBAC idênticos aos da detecção por texto).
+  const forcadaDoAgente = !forcada && agenteEscolhido === "pesquisador" && content
+    ? { name: "web_pesquisar", payload: { consulta: content.slice(0, 160) } }
+    : null;
+  const ferramentasPrevistas = mesclarFerramentas(forcada ?? forcadaDoAgente, detectTools(content));
   // Agent Core: classifica a intenção e monta o plano conforme o modo.
   // No automático valem as heurísticas de sempre (curto→rápido, ferramenta/
   // longo→forte); leve/máximo são decididos pelo orçamento do modo no router.
   const plano = planejar(content, {
     modo: body.modo,
     ferramentasDetectadas: ferramentasPrevistas.map((f) => f.name),
+    agente: agenteEscolhido,
+    comImagem: temImagem(anexos),
   });
   const rotaP = pickChain(svc, body.model, {
     // pedido curto e sem ferramenta não precisa do modelo mais forte: começa pelo rápido
     rapido: content.length <= 180 && ferramentasPrevistas.length === 0,
     // pedido com ferramenta precisa sintetizar conteúdo real: modelo leve erra o formato
-    forte: ferramentasPrevistas.length > 0 || content.length > 400,
+    forte: ferramentasPrevistas.length > 0 || content.length > 400 || temImagem(anexos),
     modo: plano.modo,
     complexidade: plano.classificacao.complexidade,
+    // imagem anexada NUNCA vai para modelo sem visão declarado
+    ...(temImagem(anexos) ? { requisitos: { visao: true } } : {}),
   });
 
   // ---- memória vetorial: só vale a pena em pedido com contexto ----
@@ -1438,7 +1479,7 @@ Deno.serve(async (req) => {
       convId = crypto.randomUUID();
       const { error: cErr } = await svc
         .from("conversations")
-        .insert({ id: convId, account_id: contaId, title: content.slice(0, 80) });
+        .insert({ id: convId, account_id: contaId, title: tituloComAnexos(content, anexos) });
       if (cErr) return json({ ok: false, error: "Falha ao criar conversa." }, 500);
     }
   } else if (userId && convId) {
@@ -1453,7 +1494,7 @@ Deno.serve(async (req) => {
     convId = crypto.randomUUID();
     const { error: cErr } = await svc
       .from("conversations")
-      .insert({ id: convId, user_id: userId, title: content.slice(0, 80) });
+      .insert({ id: convId, user_id: userId, title: tituloComAnexos(content, anexos) });
     if (cErr) return json({ ok: false, error: "Falha ao criar conversa." }, 500);
   }
 
@@ -1548,10 +1589,14 @@ Deno.serve(async (req) => {
     "INTERFACE RICA: a tela renderiza markdown e widgets. Use **negrito** para o essencial, listas com "-" para passos, tabelas curtas quando comparar coisas, blocos com linguagem para trechos de código, imagem em markdown para mostrar figura, e links de vídeo/áudio (.mp4, YouTube, Vimeo, .mp3) em linha própria, que viram player. Não invente URL de mídia: use só as que vieram das ferramentas ou que você tem certeza que existem.",
   ];
   // pedido curto não precisa do manual inteiro: menos tokens na entrada, primeira palavra mais rápida
-  const promptEnxuto = content.length <= 60;
+  const promptEnxuto = content.length <= 60 && !anexos.length && !agenteEscolhido;
   const partesFinal = promptEnxuto
     ? systemParts.filter((_, i) => [0, 2, 5, 6].includes(i))
     : systemParts;
+  if (agenteEscolhido) partesFinal.push(AGENTES_ESPECIALISTAS[agenteEscolhido].instrucao);
+  if (temImagem(anexos)) {
+    partesFinal.push("ANEXO DE IMAGEM: a mensagem traz imagem(ns) de verdade nesta conversa. Analise o que está visível nela(s); se algo não der para ler, diga isso em vez de inventar.");
+  }
   if (nickname) partesFinal.push(`O apelido do usuário é "${nickname}". Trate-o por esse nome quando for natural.`);
   if (minhas?.length) memories = [...minhas, ...memories];
   if (memories.length) {
@@ -1573,27 +1618,34 @@ Deno.serve(async (req) => {
 
   // teto de saída proporcional ao pedido: resposta curta termina antes
   const limiteSaida = content.length <= 60 ? 260 : content.length <= 200 ? 512 : 1024;
-  const llmMessages = [
+  const textoDoPedido = retomadaContexto
+    ? `[retomada automática] Continue exatamente o pedido original que você já tinha começado e que agora foi autorizado: "${retomadaContexto.texto || retomadaContexto.resumo}". A ferramenta já vai rodar nesta mensagem; use o resultado dela e entregue a resposta final.`
+    : content;
+  const llmMessages: { role: string; content: unknown }[] = [
     { role: "system", content: partesFinal.join("\n\n") },
     ...messages,
-    {
-      role: "user",
-      content: retomadaContexto
-        ? `[retomada automática] Continue exatamente o pedido original que você já tinha começado e que agora foi autorizado: "${retomadaContexto.texto || retomadaContexto.resumo}". A ferramenta já vai rodar nesta mensagem; use o resultado dela e entregue a resposta final.`
-        : content,
-    },
+    // multimodal de verdade: imagem anexada vai como image_url ao provedor;
+    // texto anexado entra delimitado; binário não lido vira aviso honesto
+    { role: "user", content: conteudoMultimodal(textoDoPedido, anexos) },
   ];
 
   // ---- salva a mensagem do usuário (com embedding, se houver) ----
+  // Anexo persiste em payload.anexos (imagem redimensionada volta no
+  // histórico); sem a coluna payload, grava sem o extra em vez de 500.
   if (userId && convId) {
-    const { error: mErr } = await svc
-      .from("messages")
-      .insert({
-        conversation_id: convId,
-        role: "user",
-        content,
-        ...(userEmbedding ? { embedding: userEmbedding } : {}),
-      });
+    const linhaUsuario: Record<string, unknown> = {
+      conversation_id: convId,
+      role: "user",
+      content: content || anexos.map((a) => `[anexo: ${a.nome}]`).join(" "),
+      ...(userEmbedding ? { embedding: userEmbedding } : {}),
+      ...(anexos.length ? { payload: { anexos: anexosParaHistorico(anexos) } } : {}),
+    };
+    let { error: mErr } = await svc.from("messages").insert(linhaUsuario);
+    if (mErr && anexos.length && ehErroPayloadAusente(mErr)) {
+      const semPayload = { ...linhaUsuario };
+      delete semPayload.payload;
+      ({ error: mErr } = await svc.from("messages").insert(semPayload));
+    }
     if (mErr) return json({ ok: false, error: "Falha ao salvar mensagem." }, 500);
   }
 
@@ -2071,6 +2123,21 @@ Deno.serve(async (req) => {
           agente: plano.classificacao.agente,
           etapas: plano.etapas.map((e) => e.id),
         });
+        if (anexos.length || anexosRecusados.length) {
+          enviaEtapa({
+            ferramenta: "anexos",
+            titulo: "Anexos da mensagem",
+            estado: anexosRecusados.length && !anexos.length ? "falhou" : "concluida",
+            detalhe: [
+              anexos.length
+                ? `${anexos.length} anexo(s) no pedido: ${anexos.map((a) => `${a.nome} (${a.classe === "imagem" ? "imagem p/ modelo com visão" : a.classe === "texto" ? "texto lido" : "não lido, só metadados"})`).join(", ")}`
+                : "",
+              anexosRecusados.length
+                ? `recusado(s): ${anexosRecusados.map((r) => `${r.nome} — ${r.motivo}`).join("; ")}`
+                : "",
+            ].filter(Boolean).join(" · ").slice(0, 300),
+          });
+        }
         if (retomada) {
           enviaEtapa({
             ferramenta: "retomando",

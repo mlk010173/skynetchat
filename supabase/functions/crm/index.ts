@@ -2,7 +2,7 @@
 // GET  /crm?recurso=painel|contatos|negocios|atividades|contato&id=
 // POST /crm?acao=contato|negocio|atividade|etapa|concluir|excluir
 // Auth: sessão do login por código (x-session) ou JWT do Supabase Auth.
-import { contaDaSessao, svc } from "../_shared/sessao.ts";
+import { contaDaSessao, jwtInvalidadoParaAuthUser, svc } from "../_shared/sessao.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -39,7 +39,11 @@ async function dono(req: Request): Promise<string> {
   if (auth.startsWith("Bearer ") && auth.length > 30) {
     const db = svc();
     const { data } = await db.auth.getUser(auth.slice(7));
-    if (data?.user?.id) return data.user.id;
+    if (data?.user?.id) {
+      // Item 4: JWT pré-rotação de código não é mais sessão.
+      if (await jwtInvalidadoParaAuthUser(auth.slice(7).trim(), data.user.id)) return "";
+      return data.user.id;
+    }
   }
   // chamada interna confiável (chat -> crm): service role + x-conta-id
   const chaveServico = (Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();

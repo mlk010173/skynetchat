@@ -164,7 +164,7 @@ test("auth: ADM tier/role só via RPC auditada (503 sem migration), auditoria li
 test("auth-code: login rotaciona sincronizado; set_recovery_email sem verificação desligado", () => {
   const fn = ler("supabase/functions/auth-code/index.ts");
   assert.match(fn, /rotacionarSeRecuperacaoPendente\(String\(row\.user_id\), code\)/);
-  assert.match(fn, /codeRotated: true, newCode: novoCodigo/);
+  assert.match(fn, /codeRotated: true, newCode: rotacao\.codigo/); // item 4: rotaciona antes de cunhar
   assert.match(fn, /rpc\("reivindicar_rotacao_recuperacao"/);
   assert.match(fn, /cifrarCodigoConta\(novo\)/);
   assert.match(fn, /gravarCodigoAuthCodes\(userId, codigoUsado\)/); // rollback

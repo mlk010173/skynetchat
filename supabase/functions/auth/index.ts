@@ -24,6 +24,16 @@ import {
   rotacaoPendente,
   validarMudancaAdmin,
 } from "../_shared/recuperacao-adm.ts";
+import {
+  invalidarSessoesDaConta,
+  jwtAceitoParaConta,
+} from "../_shared/sessao.ts";
+import { sessaoOpacaAnteriorAInvalidacao } from "../_shared/sessao-invalidacao.ts";
+import {
+  clienteGmailPadrao,
+  enviarGmail,
+  gmailConfigurado,
+} from "../_shared/gmail.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -107,7 +117,7 @@ function novoToken(): string {
 
 async function contaPorToken(svc: ReturnType<typeof db>, token: string | null) {
   if (!token) return null;
-  const { data, error } = await svc.from("acc_sessions").select("account_id, revoked, last_used").eq("token", token).maybeSingle();
+  const { data, error } = await svc.from("acc_sessions").select("account_id, revoked, last_used, created_at").eq("token", token).maybeSingle();
   if (error || !data || data.revoked) return null;
   const lastUsedMs = Date.parse(String(data.last_used ?? ""));
   if (!Number.isFinite(lastUsedMs) || Date.now() - lastUsedMs > 30 * 24 * 60 * 60 * 1000) {
@@ -116,6 +126,11 @@ async function contaPorToken(svc: ReturnType<typeof db>, token: string | null) {
   }
   const { data: conta } = await svc.from("accounts").select("*").eq("id", data.account_id).maybeSingle();
   if (!conta || conta.blocked) return null;
+  // Item 4: sessão opaca emitida antes da rotação não vale, mesmo sem revoked.
+  if (sessaoOpacaAnteriorAInvalidacao(data.created_at, conta.sessions_invalidated_at)) {
+    await svc.from("acc_sessions").update({ revoked: true }).eq("token", token);
+    return null;
+  }
   await svc.from("acc_sessions").update({ last_used: new Date().toISOString() }).eq("token", token);
   return conta;
 }
@@ -139,7 +154,12 @@ async function contaDaRequisicao(
   const user = await r.json().catch(() => null) as { id?: string } | null;
   if (!user?.id) return null;
   const { data: existente } = await svc.from("accounts").select("*").eq("auth_user_id", user.id).maybeSingle();
-  if (existente) return existente.blocked ? null : existente;
+  if (existente) {
+    if (existente.blocked) return null;
+    // Item 4: JWT emitido antes da rotação de código não é mais sessão.
+    if (!jwtAceitoParaConta(jwt, existente.sessions_invalidated_at)) return null;
+    return existente;
+  }
   // Conta nova vinculada ao JWT: adota o código que já entra pelo
   // auth-code (se houver) em vez de inventar outro — os dois cofres
   // (accounts/auth_codes) nascem sincronizados e nenhum login quebra.
@@ -218,32 +238,62 @@ async function enviarEmail(
 
   if (estourou) return { enviado: false, motivo: "limite diario de 5 e-mails atingido para esta conta", id: linha?.id };
 
+  // Provedor 1: Resend. Domínio remetente não verificado bloqueia aqui
+  // (403 do Resend) — nesse caso, e também sem RESEND_API_KEY, cai para
+  // o provedor 2: Gmail do dono pelos secrets GMAIL_* já existentes
+  // (refresh trio; nenhum segredo novo nem exposto). Se os dois
+  // recusarem, o erro dos dois fica gravado e volta no motivo — a
+  // entrega nunca é fingida.
+  const erros: string[] = [];
   const key = Deno.env.get("RESEND_API_KEY");
-  if (!key) return { enviado: false, motivo: "RESEND_API_KEY ausente (fica na fila)", id: linha?.id };
-
-  try {
-    const r = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        from: Deno.env.get("MAIL_FROM") ?? Deno.env.get("RESEND_FROM") ?? "SKYNETchat <suporte@skynetchat.net>",
-        to: [opts.to],
-        subject: opts.subject,
-        text: opts.body,
-      }),
-    });
-    const dados = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(dados?.message ?? `HTTP ${r.status}`);
-    await svc.from("email_outbox").update({
-      status: "sent",
-      provider_id: dados?.id ?? null,
-      sent_at: new Date().toISOString(),
-    }).eq("id", linha!.id);
-    return { enviado: true, id: linha!.id };
-  } catch (e) {
-    await svc.from("email_outbox").update({ status: "failed", error: (e as Error).message }).eq("id", linha!.id);
-    return { enviado: false, motivo: (e as Error).message, id: linha?.id };
+  if (key) {
+    try {
+      const r = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          from: Deno.env.get("MAIL_FROM") ?? Deno.env.get("RESEND_FROM") ?? "SKYNETchat <suporte@skynetchat.net>",
+          to: [opts.to],
+          subject: opts.subject,
+          text: opts.body,
+        }),
+      });
+      const dados = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(dados?.message ?? `HTTP ${r.status}`);
+      await svc.from("email_outbox").update({
+        status: "sent",
+        provider_id: dados?.id ? `resend:${dados.id}` : null,
+        sent_at: new Date().toISOString(),
+      }).eq("id", linha!.id);
+      return { enviado: true, id: linha!.id, provedor: "resend" };
+    } catch (e) {
+      erros.push(`Resend: ${(e as Error).message}`);
+    }
+  } else {
+    erros.push("Resend: RESEND_API_KEY ausente");
   }
+
+  if (gmailConfigurado()) {
+    const viaGmail = await enviarGmail(clienteGmailPadrao(), {
+      to: opts.to, subject: opts.subject, body: opts.body,
+    }).catch((e) => ({ enviado: false, motivo: `Gmail: ${(e as Error).message}` }));
+    if (viaGmail.enviado) {
+      await svc.from("email_outbox").update({
+        status: "sent",
+        provider_id: viaGmail.id ? `gmail:${viaGmail.id}` : "gmail",
+        sent_at: new Date().toISOString(),
+        error: erros.length ? erros.join(" | ") : null,
+      }).eq("id", linha!.id);
+      return { enviado: true, id: linha!.id, provedor: "gmail" };
+    }
+    erros.push(viaGmail.motivo ?? "Gmail: envio recusado");
+  } else {
+    erros.push("Gmail: secrets GMAIL_* nao configurados");
+  }
+
+  const motivo = erros.join(" | ");
+  await svc.from("email_outbox").update({ status: "failed", error: motivo }).eq("id", linha!.id);
+  return { enviado: false, motivo, id: linha?.id };
 }
 
 function corpoRecuperacao(codigo: string, email: string, recuperacao = false) {
@@ -340,7 +390,13 @@ async function trocarCodigo(svc: ReturnType<typeof db>, conta: Record<string, an
       delete dadosConta.code_recovery_pending_at;
       ({ data: alt, error } = await svc.from("accounts").update(dadosConta).eq("id", conta.id).select("id"));
     }
-    if (!error && alt?.length) return formatarCodigo12(novo);
+    if (!error && alt?.length) {
+      // Item 4: código novo = sessões antigas mortas (opacas revogadas,
+      // JWT pré-rotação recusado por iat, refresh apagado). Quem chamou
+      // e vai cunhar sessão nova faz isso DEPOIS daqui.
+      await invalidarSessoesDaConta(String(conta.id), svc);
+      return formatarCodigo12(novo);
+    }
     // accounts não trocou: volta auth_codes ao código antigo (se legível).
     if (codigoAntigo) await sincronizarCodigoLogin(svc, conta, codigoAntigo).catch(() => false);
     return null;
@@ -667,7 +723,7 @@ Deno.serve(async (req) => {
         expiresInSeconds: 900,
         aviso: envio.enviado
           ? "Código enviado ao e-mail novo. O e-mail atual continua valendo até você confirmar."
-          : "Solicitação registrada; a entrega do e-mail pode estar pendente. O e-mail atual continua valendo.",
+          : `Solicitação registrada, mas o e-mail não saiu (${envio.motivo ?? "provedor indisponível"}). O e-mail atual continua valendo; tente de novo em alguns minutos.`,
       });
     }
 
@@ -726,7 +782,10 @@ Deno.serve(async (req) => {
         ok: true,
         newCode: codigo,
         sentToEmail: envio.enviado ? conta.recovery_email : null,
-        entrega: envio.enviado ? "enviado" : envio.motivo,
+        entrega: envio.enviado ? `enviado via ${envio.provedor ?? "email"}` : envio.motivo,
+        // Item 4: a rotação derrubou as sessões anteriores (inclusive esta).
+        sessoesInvalidadas: true,
+        aviso: "Código novo gerado. As sessões anteriores foram encerradas: entre de novo com o código novo.",
       });
     }
 
@@ -960,7 +1019,11 @@ Deno.serve(async (req) => {
         limite_dia: 40,
         na_fila: fila ?? 0,
         cifra: (Deno.env.get("CODE_ENC_KEY") ?? "") ? "AES-256-GCM" : "desligada",
-        email_configurado: !!(Deno.env.get("RESEND_API_KEY") ?? ""),
+        email_configurado: !!(Deno.env.get("RESEND_API_KEY") ?? "") || gmailConfigurado(),
+        email_provedores: {
+          resend: !!(Deno.env.get("RESEND_API_KEY") ?? ""),
+          gmail_fallback: gmailConfigurado(),
+        },
         firestore: firestoreAtivo() ? "ligado" : "desligado",
         contas_firestore: await firestoreContar("accounts"),
         turnstile: turnstileAtivo() ? "ligado" : "desligado",

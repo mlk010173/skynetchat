@@ -209,3 +209,78 @@ export function clienteGmailPadrao() {
   if (!padrao) padrao = criarClienteGmail(configGmail());
   return padrao;
 }
+
+// ---------------------------------------------------------------- envio
+// Fallback legítimo do Resend (domínio remetente não verificado bloqueia
+// o envio): a MESMA conta Gmail do dono já configurada por secrets
+// GMAIL_* (refresh trio) envia via Gmail API. Sem secret novo, sem
+// expor valor nenhum. Se o escopo OAuth for só leitura, o Google
+// recusa com 403 e quem chama registra o erro honesto dos dois
+// provedores — nunca finge envio.
+
+const b64url = (bytes: Uint8Array): string => {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const b64 = (bytes: Uint8Array): string => {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+};
+const semCrlf = (v: string): string => String(v ?? "").replace(/[\r\n]+/g, " ").trim();
+
+/** Assunto RFC 2047 quando tem acento; ASCII puro vai como está. */
+export function assuntoMime(assunto: string): string {
+  const limpo = semCrlf(assunto).slice(0, 200);
+  // deno-lint-ignore no-control-regex
+  if (/^[\x00-\x7F]*$/.test(limpo)) return limpo;
+  return `=?UTF-8?B?${b64(new TextEncoder().encode(limpo))}?=`;
+}
+
+/** Mensagem RFC 822 em base64url, formato do messages.send do Gmail.
+ *  Sem From: o Gmail usa a conta dona do token. */
+export function montarRawGmail(opts: { to: string; subject: string; body: string }): string {
+  const corpoB64 = b64(new TextEncoder().encode(String(opts.body ?? "")))
+    .replace(/(.{76})/g, "$1\r\n");
+  const raw = [
+    `To: ${semCrlf(opts.to)}`,
+    `Subject: ${assuntoMime(opts.subject)}`,
+    "MIME-Version: 1.0",
+    'Content-Type: text/plain; charset="UTF-8"',
+    "Content-Transfer-Encoding: base64",
+    "",
+    corpoB64,
+  ].join("\r\n");
+  return b64url(new TextEncoder().encode(raw));
+}
+
+/** Gmail configurado para tentar enviar? (trio de refresh ou access token) */
+export function gmailConfigurado(cfg: GmailConfig = configGmail()): boolean {
+  return temRefresh(cfg) || Boolean(cfg.accessToken);
+}
+
+export interface EnvioGmailResultado {
+  enviado: boolean;
+  id?: string;
+  motivo?: string;
+}
+
+/** Envia pela Gmail API com o cliente dado (testável com fetch mockado). */
+export async function enviarGmail(
+  cliente: ReturnType<typeof criarClienteGmail>,
+  opts: { to: string; subject: string; body: string },
+): Promise<EnvioGmailResultado> {
+  const r = await cliente.fetchGmail("/messages/send", {
+    method: "POST",
+    body: JSON.stringify({ raw: montarRawGmail(opts) }),
+  });
+  if (r.is401 || !r.response) {
+    return { enviado: false, motivo: r.error || "Gmail nao configurado/expirado" };
+  }
+  if (!r.response.ok) {
+    const detalhe = r.data?.error?.message || r.data?.error?.status || `HTTP ${r.response.status}`;
+    return { enviado: false, motivo: `Gmail recusou o envio: ${String(detalhe).slice(0, 200)}` };
+  }
+  return { enviado: true, id: r.data?.id ? String(r.data.id) : undefined };
+}

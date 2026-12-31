@@ -109,7 +109,7 @@ export default function Account() {
     setCodeBusy(false);
     if (d?.ok && d.newCode) {
       setMyCode(d.newCode);
-      setSaved(d.sentToEmail ? "novo codigo gerado e enviado para " + d.sentToEmail : "novo codigo gerado. Guarde agora: ele nao aparece de novo.");
+      setSaved((d.sentToEmail ? "novo codigo gerado e enviado para " + d.sentToEmail : "novo codigo gerado. Guarde agora: ele nao aparece de novo." + (d.entrega ? " E-mail: " + d.entrega : "")) + (d.sessoesInvalidadas ? " Sessoes anteriores encerradas: entre de novo com o codigo novo." : ""));
     } else {
       setErro(d?.error || "Nao foi possivel gerar um novo codigo.");
       if (d?.error && /verifique seu e-mail/i.test(d.error)) setVerificado(false);

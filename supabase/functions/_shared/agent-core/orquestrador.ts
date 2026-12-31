@@ -37,6 +37,46 @@ export type AgenteEspecialista =
   | "criador"
   | "operador";
 
+/** Catálogo dos agentes especialistas selecionáveis na tela (id -> efeito real). */
+export const AGENTES_ESPECIALISTAS: Record<AgenteEspecialista, {
+  rotulo: string;
+  especialidade: Especialidade;
+  /** ferramenta que este agente sempre coloca na fila (null = nenhuma forçada) */
+  ferramentaPadrao: string | null;
+  instrucao: string;
+}> = {
+  conversa: {
+    rotulo: "Conversa", especialidade: "geral", ferramentaPadrao: null,
+    instrucao: "Agente selecionado: CONVERSA. Responda direto e natural, sem transformar conversa simples em relatório.",
+  },
+  pesquisador: {
+    rotulo: "Pesquisador", especialidade: "pesquisa", ferramentaPadrao: "web_pesquisar",
+    instrucao: "Agente selecionado: PESQUISADOR. A pesquisa na web roda nesta mensagem; responda só com o que as fontes trouxerem, citando nome/link de cada fonte e separando fato de incerteza.",
+  },
+  programador: {
+    rotulo: "Programador", especialidade: "codigo", ferramentaPadrao: null,
+    instrucao: "Agente selecionado: PROGRAMADOR. Entregue código completo e executável em bloco com a linguagem, explique a decisão em poucas linhas e aponte o erro/risco concreto antes da solução.",
+  },
+  analista: {
+    rotulo: "Analista", especialidade: "raciocinio", ferramentaPadrao: null,
+    instrucao: "Agente selecionado: ANALISTA. Estruture a análise (dados, comparação, prós/contras, conclusão com critério); número sem fonte vira estimativa declarada, nunca fato.",
+  },
+  criador: {
+    rotulo: "Criador", especialidade: "criativo", ferramentaPadrao: null,
+    instrucao: "Agente selecionado: CRIADOR. Priorize texto/imagem criativos prontos para usar; se o pedido for imagem, a geração roda pela ferramenta e você só confirma em uma frase.",
+  },
+  operador: {
+    rotulo: "Operador", especialidade: "geral", ferramentaPadrao: null,
+    instrucao: "Agente selecionado: OPERADOR. Execute a ação pedida com as ferramentas disponíveis e confirme o resultado concreto; ação que exige autorização segue o fluxo de permissão, sem fingir execução.",
+  },
+};
+
+/** "auto"/desconhecido -> null (classificação automática de sempre). */
+export function normalizarAgente(bruto: unknown): AgenteEspecialista | null {
+  const id = String(bruto ?? "").trim().toLowerCase();
+  return id in AGENTES_ESPECIALISTAS ? (id as AgenteEspecialista) : null;
+}
+
 export interface Classificacao {
   intencao: Intencao;
   especialidade: Especialidade;
@@ -197,12 +237,37 @@ export function classificarIntencao(
  */
 export function planejar(
   texto: string,
-  opts: { modo?: unknown; ferramentasDetectadas?: string[] } = {},
+  opts: {
+    modo?: unknown;
+    ferramentasDetectadas?: string[];
+    /** agente escolhido na tela; null/ausente = classificação automática */
+    agente?: unknown;
+    /** há imagem anexada: especialidade vira visão (roteador exige modelo VL) */
+    comImagem?: boolean;
+  } = {},
 ): Plano {
   const modo = normalizarModo(opts.modo);
   const classificacao = classificarIntencao(texto, {
     ferramentasDetectadas: opts.ferramentasDetectadas,
   });
+  // Seleção manual de agente VENCE a classificação: muda o agente do plano
+  // (atividade/agent_id), a especialidade (roteamento) e sugere a ferramenta
+  // padrão do agente. Intenção/complexidade continuam as do pedido real.
+  const escolhido = normalizarAgente(opts.agente);
+  if (escolhido) {
+    const def = AGENTES_ESPECIALISTAS[escolhido];
+    classificacao.agente = escolhido;
+    classificacao.especialidade = def.especialidade;
+    classificacao.confianca = 1;
+    classificacao.sinais = [`agente selecionado na tela: ${def.rotulo}`, ...classificacao.sinais];
+    if (def.ferramentaPadrao && !classificacao.ferramentasSugeridas.includes(def.ferramentaPadrao)) {
+      classificacao.ferramentasSugeridas = [def.ferramentaPadrao, ...classificacao.ferramentasSugeridas];
+    }
+  }
+  if (opts.comImagem) {
+    classificacao.especialidade = "visao";
+    classificacao.sinais = ["imagem anexada: modelo com visão", ...classificacao.sinais];
+  }
   const orcamento = orcamentoDoModo(modo, classificacao.complexidade);
   const ferramentas = classificacao.ferramentasSugeridas.slice(0, orcamento.maxFerramentas);
 

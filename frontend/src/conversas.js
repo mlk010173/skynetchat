@@ -1,8 +1,10 @@
 // SKYNET · conversas do histórico: normalização, títulos, restauração.
 //
 // Contrato real do backend (supabase/functions/conversations):
-//   GET  -> { ok, conversations: [{ id, title, updated_at }] }
+//   GET  -> { ok, organizacaoDisponivel, conversations: [{ id, title,
+//             updated_at, fixada, arquivada, pasta }] }
 //   GET ?id= -> { ok, messages: [{ role, content, created_at, payload }] }
+//   PATCH ?id= { title?, fixada?, arquivada?, pasta? } -> { ok, conversation }
 //   DELETE ?id= -> { ok } (só apaga conversa do próprio dono)
 // A UI lia `c.titulo`/`d.conversas` (campos que não existem), então o
 // histórico mostrava sempre o texto de reserva e o painel contava zero.
@@ -70,9 +72,83 @@ export function normalizarConversas(resposta) {
       title: tituloDaConversa(c),
       tituloOriginal: limparTitulo(c.title ?? c.titulo) || null,
       updated_at: c.updated_at ?? c.created_at ?? null,
+      fixada: Boolean(c.fixada ?? c.pinned_at),
+      arquivada: Boolean(c.arquivada ?? c.archived_at),
+      pasta: limparPasta(c.pasta ?? c.folder),
     });
   }
   return itens;
+}
+
+export function limparPasta(bruto) {
+  if (bruto === null || bruto === undefined) return null;
+  const pasta = String(bruto).replace(/\s+/g, " ").trim().slice(0, 60);
+  return pasta || null;
+}
+
+/** Pastas existentes na lista (ordenadas), para o filtro do histórico. */
+export function pastasDasConversas(convs) {
+  const pastas = new Set();
+  for (const c of convs ?? []) if (c?.pasta) pastas.add(c.pasta);
+  return [...pastas].sort((a, b) => a.localeCompare(b, "pt-BR"));
+}
+
+/**
+ * Visão do histórico: arquivadas fora da lista principal (só na visão
+ * "arquivadas"), filtro por pasta, fixadas primeiro. Não muta a entrada.
+ */
+export function organizarConversas(convs, { visao = "todas", pasta = null } = {}) {
+  const lista = Array.isArray(convs) ? convs : [];
+  const filtradas = lista.filter((c) => {
+    if (visao === "arquivadas") return c.arquivada;
+    if (c.arquivada) return false;
+    if (visao === "fixadas") return c.fixada;
+    if (pasta) return c.pasta === pasta;
+    return true;
+  });
+  const tempo = (v) => {
+    const t = Date.parse(v ?? "");
+    return Number.isFinite(t) ? t : 0;
+  };
+  return [...filtradas].sort((a, b) => {
+    if (Boolean(a.fixada) !== Boolean(b.fixada)) return a.fixada ? -1 : 1;
+    return tempo(b.updated_at) - tempo(a.updated_at);
+  });
+}
+
+/**
+ * Renomear/fixar/arquivar/mover de pasta pela rota PATCH. Só devolve ok
+ * quando o servidor confirma — quem chama atualiza a lista a partir da
+ * conversa devolvida, nunca otimista fingindo sucesso.
+ */
+export async function atualizarConversa(id, patch, chamarApi) {
+  if (!ehUuid(id)) return { ok: false, erro: "Conversa sem id válido; recarregue o histórico." };
+  if (typeof chamarApi !== "function") return { ok: false, erro: "Sem conexão para atualizar agora." };
+  const corpo = {};
+  if (patch && "title" in patch) {
+    const title = String(patch.title ?? "").trim().slice(0, 120);
+    if (!title) return { ok: false, erro: "Título inválido." };
+    corpo.title = title;
+  }
+  if (patch && "fixada" in patch) corpo.fixada = Boolean(patch.fixada);
+  if (patch && "arquivada" in patch) corpo.arquivada = Boolean(patch.arquivada);
+  if (patch && "pasta" in patch) corpo.pasta = limparPasta(patch.pasta);
+  if (!Object.keys(corpo).length) return { ok: false, erro: "Nada para atualizar." };
+  try {
+    const d = await chamarApi(`conversations?id=${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: corpo,
+    });
+    if (d?.ok) {
+      const conv = d.conversation
+        ? normalizarConversas({ conversations: [d.conversation] })[0] ?? null
+        : null;
+      return { ok: true, conversa: conv, organizacaoDisponivel: d.organizacaoDisponivel !== false };
+    }
+    return { ok: false, erro: String(d?.error || "Não foi possível atualizar a conversa.") };
+  } catch {
+    return { ok: false, erro: "Sem conexão para atualizar agora. Nada foi alterado." };
+  }
 }
 
 /**
@@ -120,6 +196,16 @@ export function mensagensDoHistorico(mensagens) {
           : textoBruto,
         ...(ecoJson ? { incompleto: true } : {}),
         created_at: m.created_at ?? null,
+        ...(Array.isArray(m.payload?.anexos) && m.payload.anexos.length
+          ? {
+            anexos: m.payload.anexos.map((a) => ({
+              nome: String(a?.nome ?? "arquivo"),
+              tipo: String(a?.tipo ?? ""),
+              tamanho: Number(a?.tamanho) || 0,
+              url: typeof a?.url === "string" ? a.url : "",
+            })),
+          }
+          : {}),
         ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
       };
     });

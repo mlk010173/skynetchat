@@ -2690,3 +2690,55 @@
   border:0; background:none; padding:0; cursor:pointer;
   color:inherit; font:inherit; text-decoration:underline;
 }
+
+/* item 6: syntax highlighting (tokens de highlight.js, sem HTML cru) */
+.rich-code .tok-palavra-chave{ color:#c792ea; }
+.rich-code .tok-string{ color:#a5d6a7; }
+.rich-code .tok-numero{ color:#f78c6c; }
+.rich-code .tok-comentario{ color:#7f8c98; font-style:italic; }
+.rich-code .tok-funcao{ color:#82aaff; }
+.rich-code .tok-tipo{ color:#ffcb6b; }
+.rich-code .tok-propriedade{ color:#7fdbca; }
+.rich-code .tok-tag{ color:#f07178; }
+.rich-code .tok-atributo{ color:#ffcb6b; }
+.rich-code .tok-texto{ color:inherit; }
+
+/* item 6: ferramenta/agente ativos no composer */
+.composer-ativos{ display:flex; flex-wrap:wrap; gap:6px; padding:6px 2px 0; }
+.composer-ativo{
+  display:inline-flex; align-items:center; gap:6px; min-height:28px;
+  padding:0 6px 0 10px; border-radius:999px; font-size:11.5px; font-weight:600;
+  border:1px solid rgba(220,38,38,.45); background:rgba(220,38,38,.12); color:var(--sk-fg);
+}
+.composer-ativo button{
+  border:0; background:transparent; color:inherit; cursor:pointer;
+  width:22px; height:22px; border-radius:50%; display:grid; place-items:center;
+}
+.m-tool.on{ border-color:rgba(220,38,38,.55); background:rgba(220,38,38,.14); }
+
+/* item 6: organização do histórico (fixar/arquivar/pastas/renomear) */
+.hist-filtros{ display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+.hist-filtro{
+  min-height:32px; padding:0 10px; border-radius:999px; cursor:pointer;
+  font:600 11.5px/1 inherit; border:1px solid rgba(127,127,127,.3);
+  background:transparent; color:var(--sk-fg-2);
+}
+.hist-filtro.on{ border-color:rgba(220,38,38,.55); background:rgba(220,38,38,.14); color:var(--sk-fg); }
+.hist-acoes{ flex:none; display:flex; align-items:center; gap:2px; }
+.hist-acao{
+  min-width:36px; min-height:40px; padding:0 6px; border:0; border-radius:9px;
+  background:transparent; color:var(--sk-fg-3); cursor:pointer; font-size:14px;
+}
+.hist-acao:hover,.hist-acao:focus-visible{ background:rgba(127,127,127,.14); color:var(--sk-fg); }
+.hist-acao:disabled{ opacity:.5; cursor:wait; }
+.hist-selo{ font-size:10px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; opacity:.75; }
+.hist-editar{ display:flex; gap:6px; padding:6px 4px 10px; }
+.hist-editar input{
+  flex:1; min-width:0; min-height:38px; padding:0 10px; border-radius:9px;
+  border:1px solid rgba(127,127,127,.35); background:transparent; color:inherit; font:inherit;
+}
+.hist-editar button{
+  min-height:38px; padding:0 12px; border-radius:9px; cursor:pointer;
+  font:600 12px/1 inherit; border:1px solid rgba(127,127,127,.3);
+  background:transparent; color:var(--sk-fg-2);
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   IconBell, IconBook, IconBrain, IconChat, IconClose, IconCode, IconEdit, IconFolder,
@@ -7,9 +7,13 @@ import {
   IconSpark, IconWrench, IconClock, IconDatabase,
 } from "./Icons.jsx";
 import { api, contaAuth, getSession } from "../lib.js";
-import { excluirConversa, normalizarConversas } from "../conversas.js";
-import AutomationsPanel from "./AutomationsPanel.jsx";
-import MemoriaPanel from "./MemoriaPanel.jsx";
+import {
+  atualizarConversa, excluirConversa, normalizarConversas,
+  organizarConversas, pastasDasConversas,
+} from "../conversas.js";
+// Painéis pesados da gaveta: só baixam quando a view deles abre.
+const AutomationsPanel = lazy(() => import("./AutomationsPanel.jsx"));
+const MemoriaPanel = lazy(() => import("./MemoriaPanel.jsx"));
 
 const GRUPOS = [
   { titulo: "Conversas", itens: ["Novo chat", "Histórico de conversas", "Prompts", "Arquivo"] },
@@ -106,6 +110,12 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   const [confirmandoExcluir, setConfirmandoExcluir] = useState(null);
   const [excluindoId, setExcluindoId] = useState(null);
   const [erroExcluir, setErroExcluir] = useState("");
+  // organização do histórico: visão, pasta, edição inline (renomear/pasta)
+  const [visaoHist, setVisaoHist] = useState("todas"); // todas|fixadas|arquivadas
+  const [pastaHist, setPastaHist] = useState(null);
+  const [editandoConv, setEditandoConv] = useState(null); // { id, campo: "title"|"pasta", valor }
+  const [atualizandoId, setAtualizandoId] = useState(null);
+  const [organizacaoDisponivel, setOrganizacaoDisponivel] = useState(true);
 
   // Estados do E-mail
   const [emailSubView, setEmailSubView] = useState("list"); // list, read, draft
@@ -272,6 +282,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
       const data = await api(`conversations${q}`);
       if (data?.ok) {
         setConvs(normalizarConversas(data));
+        setOrganizacaoDisponivel(data.organizacaoDisponivel !== false);
         setHistEstado("ocioso");
       } else {
         setHistEstado("erro");
@@ -299,6 +310,26 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
       setErroExcluir(r.erro);
     }
   }, [excluindoId, onDeleteConv]);
+
+  // Fixar/arquivar/pasta/renomear: PATCH real; a lista só muda com o ok do
+  // servidor (e com a conversa que ele devolve). Erro mantém tudo como está.
+  const atualizarConv = useCallback(async (conv, patch) => {
+    if (!conv?.id || atualizandoId) return;
+    setAtualizandoId(conv.id);
+    setErroExcluir("");
+    const r = await atualizarConversa(conv.id, patch, api);
+    setAtualizandoId(null);
+    if (r.ok) {
+      setOrganizacaoDisponivel(r.organizacaoDisponivel !== false);
+      setConvs((atual) => atual.map((c) => (c.id === conv.id
+        ? { ...c, ...(r.conversa ?? {}), ...(!r.conversa ? patch : {}),
+            title: r.conversa?.title ?? patch.title ?? c.title }
+        : c)));
+      setEditandoConv(null);
+    } else {
+      setErroExcluir(r.erro);
+    }
+  }, [atualizandoId]);
 
   useEffect(() => { if (view === "history") loadConvs(); }, [view, loadConvs]);
 
@@ -497,7 +528,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
               <span className="di-text"><span className="di-title">Voltar ao menu</span></span>
             </button>
             <p className="panel-title">PAINEL DE MEMÓRIA</p>
-            <MemoriaPanel logged={logged} />
+            <Suspense fallback={<div className="panel-card" role="status">Carregando…</div>}><MemoriaPanel logged={logged} /></Suspense>
           </div>
         )}
 
@@ -508,7 +539,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
               <span className="di-text"><span className="di-title">Voltar ao menu</span></span>
             </button>
             <p className="panel-title">CENTRAL DE AUTOMAÇÕES</p>
-            <AutomationsPanel logged={logged} />
+            <Suspense fallback={<div className="panel-card" role="status">Carregando…</div>}><AutomationsPanel logged={logged} /></Suspense>
           </div>
         )}
 
@@ -830,6 +861,33 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
               </form>
             ) : null}
             {erroExcluir && <p className="panel-msg hist-erro" role="alert">{erroExcluir}</p>}
+            {logged && !organizacaoDisponivel && (
+              <p className="panel-msg" role="note">
+                Fixar, arquivar e pastas ainda não estão ativos no servidor; renomear e excluir funcionam.
+              </p>
+            )}
+            {logged && convs.length > 0 && (
+              <div className="hist-filtros" role="group" aria-label="Filtrar conversas">
+                {[["todas", "Todas"], ["fixadas", "Fixadas"], ["arquivadas", "Arquivadas"]].map(([id, rotulo]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`hist-filtro${visaoHist === id && !pastaHist ? " on" : ""}`}
+                    aria-pressed={visaoHist === id && !pastaHist}
+                    onClick={() => { setVisaoHist(id); setPastaHist(null); }}
+                  >{rotulo}</button>
+                ))}
+                {pastasDasConversas(convs).map((pasta) => (
+                  <button
+                    key={pasta}
+                    type="button"
+                    className={`hist-filtro${pastaHist === pasta ? " on" : ""}`}
+                    aria-pressed={pastaHist === pasta}
+                    onClick={() => { setPastaHist(pastaHist === pasta ? null : pasta); setVisaoHist("todas"); }}
+                  >📁 {pasta}</button>
+                ))}
+              </div>
+            )}
             {!logged ? (
               <p className="panel-msg">Faça login para ver suas conversas salvas.</p>
             ) : histEstado === "carregando" && convs.length === 0 ? (
@@ -839,11 +897,12 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                 Não consegui carregar o histórico agora.{" "}
                 <button type="button" className="hist-retry" onClick={() => loadConvs(buscaConv)}>tentar de novo</button>
               </p>
-            ) : convs.length === 0 ? (
-              <p className="panel-msg">{buscaConv.trim() ? `Nada encontrado para "${buscaConv.trim()}".` : "Nenhuma conversa salva ainda."}</p>
+            ) : organizarConversas(convs, { visao: visaoHist, pasta: pastaHist }).length === 0 ? (
+              <p className="panel-msg">{buscaConv.trim() ? `Nada encontrado para "${buscaConv.trim()}".` : visaoHist === "arquivadas" ? "Nenhuma conversa arquivada." : visaoHist === "fixadas" ? "Nenhuma conversa fixada. Toque no 📌 de uma conversa para fixar." : pastaHist ? `Nenhuma conversa na pasta "${pastaHist}".` : "Nenhuma conversa salva ainda."}</p>
             ) : (
-              convs.map((c) => (
-                <div key={c.id} className="hist-item">
+              organizarConversas(convs, { visao: visaoHist, pasta: pastaHist }).map((c) => (
+                <div key={c.id}>
+                <div className="hist-item">
                   <button
                     type="button"
                     className="drawer-item hist-abrir"
@@ -851,8 +910,12 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                   >
                     <IconChat className="di-icon" />
                     <span className="di-text">
-                      <span className="di-title">{c.title}</span>
-                      <small>{c.updated_at ? new Date(c.updated_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}</small>
+                      <span className="di-title">{c.fixada ? "📌 " : ""}{c.title}</span>
+                      <small>
+                        {c.updated_at ? new Date(c.updated_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}
+                        {c.pasta ? <span className="hist-selo"> · 📁 {c.pasta}</span> : null}
+                        {c.arquivada ? <span className="hist-selo"> · arquivada</span> : null}
+                      </small>
                     </span>
                   </button>
                   {confirmandoExcluir === c.id ? (
@@ -875,16 +938,74 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
                       </button>
                     </span>
                   ) : (
-                    <button
-                      type="button"
-                      className="hist-excluir"
-                      aria-label={`Excluir conversa ${c.title}`}
-                      title="Excluir conversa"
-                      onClick={() => { setErroExcluir(""); setConfirmandoExcluir(c.id); }}
-                    >
-                      <IconClose width={14} height={14} />
-                    </button>
+                    <span className="hist-acoes">
+                      <button
+                        type="button"
+                        className="hist-acao"
+                        disabled={atualizandoId === c.id}
+                        aria-label={`${c.fixada ? "Desfixar" : "Fixar"} conversa ${c.title}`}
+                        title={c.fixada ? "Desfixar" : "Fixar no topo"}
+                        onClick={() => atualizarConv(c, { fixada: !c.fixada })}
+                      >📌</button>
+                      <button
+                        type="button"
+                        className="hist-acao"
+                        disabled={atualizandoId === c.id}
+                        aria-label={`Renomear conversa ${c.title}`}
+                        title="Renomear"
+                        onClick={() => setEditandoConv({ id: c.id, campo: "title", valor: c.tituloOriginal || c.title })}
+                      >✏️</button>
+                      <button
+                        type="button"
+                        className="hist-acao"
+                        disabled={atualizandoId === c.id}
+                        aria-label={`Mover conversa ${c.title} para uma pasta`}
+                        title="Pasta"
+                        onClick={() => setEditandoConv({ id: c.id, campo: "pasta", valor: c.pasta || "" })}
+                      >📁</button>
+                      <button
+                        type="button"
+                        className="hist-acao"
+                        disabled={atualizandoId === c.id}
+                        aria-label={`${c.arquivada ? "Desarquivar" : "Arquivar"} conversa ${c.title}`}
+                        title={c.arquivada ? "Desarquivar" : "Arquivar"}
+                        onClick={() => atualizarConv(c, { arquivada: !c.arquivada })}
+                      >🗄️</button>
+                      <button
+                        type="button"
+                        className="hist-excluir"
+                        aria-label={`Excluir conversa ${c.title}`}
+                        title="Excluir conversa"
+                        onClick={() => { setErroExcluir(""); setConfirmandoExcluir(c.id); }}
+                      >
+                        <IconClose width={14} height={14} />
+                      </button>
+                    </span>
                   )}
+                </div>
+                {editandoConv?.id === c.id && (
+                  <form
+                    className="hist-editar"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      atualizarConv(c, editandoConv.campo === "title"
+                        ? { title: editandoConv.valor }
+                        : { pasta: editandoConv.valor.trim() || null });
+                    }}
+                  >
+                    <input
+                      value={editandoConv.valor}
+                      autoFocus
+                      aria-label={editandoConv.campo === "title" ? "Novo título da conversa" : "Nome da pasta (vazio tira da pasta)"}
+                      placeholder={editandoConv.campo === "title" ? "novo título" : "nome da pasta (vazio = sem pasta)"}
+                      onChange={(e) => setEditandoConv({ ...editandoConv, valor: e.target.value })}
+                    />
+                    <button type="submit" disabled={atualizandoId === c.id}>
+                      {atualizandoId === c.id ? "salvando…" : "salvar"}
+                    </button>
+                    <button type="button" onClick={() => setEditandoConv(null)}>cancelar</button>
+                  </form>
+                )}
                 </div>
               ))
             )}

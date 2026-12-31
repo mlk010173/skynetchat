@@ -6,7 +6,9 @@ import {
 /**
  * Folha de ação imersiva.
  * Em vez de jogar um texto no composer, cada atalho abre uma interface própria
- * com campo, presets e prévia do pedido que vai ser enviado ao SKYNET.
+ * com campo, presets e prévia do pedido — e manda a FERRAMENTA REAL junto
+ * (`ferramenta: { nome, args }`), que o backend coloca na fila de execução.
+ * Não é só texto: pesquisar pesquisa, imagem gera, clima consulta, etc.
  */
 export const ACOES = {
   "Pesquisar na web agora": {
@@ -32,6 +34,7 @@ export const ACOES = {
       const extra = sel.length ? `\nFormato: ${sel.join("; ")}.` : "";
       return `Pesquise na web agora e responda com fontes: ${valor}${extra}`;
     },
+    ferramenta: (valor) => ({ nome: "web_pesquisar", args: { consulta: valor } }),
   },
 
   "Abrir um site e ler a página": {
@@ -57,6 +60,7 @@ export const ACOES = {
       const extra = sel.length ? ` Depois, ${sel.join(" e ").toLowerCase()}.` : "";
       return `Abra o site ${valor}, leia a página e me conte o que importa.${extra}`;
     },
+    ferramenta: (valor) => ({ nome: "abrir", args: { url: valor } }),
   },
 
   "Gerar uma imagem": {
@@ -87,6 +91,7 @@ export const ACOES = {
       if (enquad.length) partes.push(enquad.map((e) => e.toLowerCase()).join(", "));
       return `Gere uma imagem: ${partes.join(" · ")}`;
     },
+    ferramenta: (valor, sel) => ({ nome: "imagem", args: { prompt: [valor.trim(), ...sel].join(" · ") } }),
   },
 
   "Tocar uma música ou vídeo": {
@@ -112,6 +117,7 @@ export const ACOES = {
       const extra = sel.length ? ` (${sel.join(" · ").toLowerCase()})` : "";
       return `Toque uma música ou vídeo: ${valor}${extra}. Deixe o player pronto para eu dar play aqui no chat.`;
     },
+    ferramenta: (valor) => ({ nome: "midia", args: { consulta: valor, provedor: "youtube" } }),
   },
 
   "Clima de hoje com gráfico": {
@@ -128,6 +134,7 @@ export const ACOES = {
       const extra = sel.length ? ` Mostre ${sel.join(", ").toLowerCase()}.` : "";
       return `Qual o clima em ${valor} agora? Traga o gráfico das próximas horas e dos 5 dias.${extra}`;
     },
+    ferramenta: (valor) => ({ nome: "clima", args: { cidade: valor } }),
   },
 
   "Criar um widget para o painel": {
@@ -148,6 +155,7 @@ export const ACOES = {
       const extra = sel.length ? ` Configuração desejada: ${sel.join(" · ").toLowerCase()}.` : "";
       return `Crie um widget para o meu painel que mostre: ${valor}.${extra}`;
     },
+    ferramenta: (valor) => ({ nome: "widget", args: { pedido: valor } }),
   },
 };
 
@@ -207,7 +215,10 @@ export default function AcaoSheet({ acao, onFechar, onEnviar }) {
 
   const enviar = () => {
     if (!pronto) return;
-    onEnviar(cfg.montar(valor.trim(), sel));
+    const ferramenta = typeof cfg.ferramenta === "function"
+      ? cfg.ferramenta(valor.trim(), sel)
+      : null;
+    onEnviar(cfg.montar(valor.trim(), sel), ferramenta ? { ferramenta } : {});
   };
 
   return (

@@ -13,8 +13,9 @@ export default defineConfig({
         // download em paralelo, sem mudar rotas (HashRouter) nem contratos.
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
-          if (/[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/.test(id)) return "vendor-react";
-          if (id.includes("@supabase")) return "vendor-supabase";
+          if (/[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler|@remix-run)[\\/]/.test(id)) return "vendor-react";
+          if (id.includes("@supabase") || id.includes("iceberg-js") || /[\\/]node_modules[\\/]tslib[\\/]/.test(id)) return "vendor-supabase";
+          if (id.includes("@sentry")) return "vendor-sentry";
           return "vendor";
         },
       },

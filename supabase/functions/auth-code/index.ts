@@ -7,6 +7,7 @@ import { ipDe } from "../_shared/limite.ts";
 import { turnstileValidar } from "../_shared/firebase.ts";
 import { senhaInterna } from "../_shared/senha-interna.ts";
 import { formatarCodigo12, rotacaoPendente } from "../_shared/recuperacao-adm.ts";
+import { invalidarSessoesDaConta, jwtInvalidadoParaAuthUser } from "../_shared/sessao.ts";
 
 const SUPA_URL = Deno.env.get("SUPABASE_URL")!;
 const ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
@@ -81,7 +82,10 @@ async function gravarCodigoAuthCodes(userId: string, codigo12: string): Promise<
  * restaura a pendência e retorna null — o login NUNCA quebra por isso
  * e o código usado continua valendo até uma rotação dar certo.
  */
-async function rotacionarSeRecuperacaoPendente(userId: string, codigoUsado: string): Promise<string | null> {
+async function rotacionarSeRecuperacaoPendente(
+  userId: string,
+  codigoUsado: string,
+): Promise<{ codigo: string; invalidadoEm: string | null } | null> {
   try {
     const { data: conta } = await admin.from("accounts")
       .select("id, code_recovery_pending_at").eq("auth_user_id", userId).maybeSingle();
@@ -115,8 +119,11 @@ async function rotacionarSeRecuperacaoPendente(userId: string, codigoUsado: stri
         ({ data: alt, error } = await admin.from("accounts").update(dadosConta).eq("id", conta.id).select("id"));
       }
       if (!error && alt?.length) {
-        await admin.from("acc_sessions").update({ revoked: true }).eq("account_id", conta.id);
-        return formatarCodigo12(novo);
+        // Item 4: sessões anteriores morrem (opacas + JWT por iat +
+        // refresh apagado). A sessão NOVA deste login é cunhada depois,
+        // já fora da janela de invalidação.
+        const invalidadoEm = await invalidarSessoesDaConta(String(conta.id), admin);
+        return { codigo: formatarCodigo12(novo), invalidadoEm };
       }
       // accounts não trocou: volta auth_codes ao código usado.
       await gravarCodigoAuthCodes(userId, codigoUsado).catch(() => false);
@@ -242,6 +249,10 @@ Deno.serve(async (req) => {
     const anon = createClient(SUPA_URL, Deno.env.get("SUPABASE_ANON_KEY") ?? "", { auth: { persistSession: false, autoRefreshToken: false } });
     const { data: u, error: uerr } = await anon.auth.getUser(token);
     if (uerr || !u?.user) return json(401, { ok: false, error: "sessao invalida" });
+    // Item 4: JWT pré-rotação de código não lê código nenhum.
+    if (await jwtInvalidadoParaAuthUser(token, u.user.id).catch(() => false)) {
+      return json(401, { ok: false, error: "sessao invalida" });
+    }
     const { data: row } = await admin.from("auth_codes").select("code_enc").eq("user_id", u.user.id).maybeSingle();
     if (!row?.code_enc) return json(404, { ok: false, error: "sem codigo" });
     return json(200, { ok: true, code: await aesDecrypt(row.code_enc) });
@@ -270,18 +281,28 @@ Deno.serve(async (req) => {
     const lookup = await hmacHex(code);
     const { data: row } = await admin.from("auth_codes").select("user_id, email, code_hash").eq("code_lookup", lookup).maybeSingle();
     if (!row || !bcrypt.compareSync(code, row.code_hash)) return json(401, { ok: false, error: "codigo invalido" });
-    // Sessão primeiro: se a rotação abaixo falhar, o login já está de pé.
-    const mint = await mintSession(row.email);
-    if (mint.error) return json(500, { ok: false, error: mint.error });
-    // Código vindo de recuperação por e-mail morre neste uso.
-    const novoCodigo = row.user_id
+    // Código vindo de recuperação por e-mail morre neste uso. Rotaciona
+    // ANTES de cunhar a sessão: a rotação invalida JWT/opacas anteriores
+    // (item 4) e a sessão nova nasce depois da invalidação. Se a
+    // rotação falhar, o login segue com o código usado (nunca quebra).
+    const rotacao = row.user_id
       ? await rotacionarSeRecuperacaoPendente(String(row.user_id), code)
       : null;
+    if (rotacao?.invalidadoEm) {
+      // iat tem granularidade de segundo e token do mesmo segundo da
+      // invalidação é recusado: espera o segundo virar p/ cunhar.
+      const esperaMs = Date.parse(rotacao.invalidadoEm) + 1000 - Date.now();
+      if (esperaMs > 0 && esperaMs <= 1500) {
+        await new Promise((r) => setTimeout(r, esperaMs));
+      }
+    }
+    const mint = await mintSession(row.email);
+    if (mint.error) return json(500, { ok: false, error: mint.error });
     return json(200, {
       ok: true,
       session: mint.session,
-      ...(novoCodigo
-        ? { codeRotated: true, newCode: novoCodigo, aviso: "O código de recuperação deixou de valer. Guarde o código novo." }
+      ...(rotacao
+        ? { codeRotated: true, newCode: rotacao.codigo, aviso: "O código de recuperação deixou de valer. Guarde o código novo." }
         : {}),
     });
   }

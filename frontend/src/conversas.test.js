@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  atualizarConversa,
   buscarMensagensConversa,
   CHAVE_CONVERSA_ATIVA,
   criarControleGeracao,
@@ -12,6 +13,8 @@ import {
   limparConversaAtiva,
   mensagensDoHistorico,
   normalizarConversas,
+  organizarConversas,
+  pastasDasConversas,
   tituloDaConversa,
 } from "./conversas.js";
 
@@ -243,5 +246,54 @@ describe("criarControleGeracao", () => {
     expect(ehUuid(ID1)).toBe(true);
     expect(ehUuid("—")).toBe(false);
     expect(ehUuid(null)).toBe(false);
+  });
+});
+
+describe("organização de conversas (fixar/arquivar/pastas/renomear)", () => {
+  const convs = () => normalizarConversas({
+    conversations: [
+      { id: ID1, title: "A", updated_at: "2026-12-31T10:00:00Z", fixada: false, arquivada: false, pasta: "Trabalho" },
+      { id: ID2, title: "B", updated_at: "2026-12-30T10:00:00Z", fixada: true, arquivada: false, pasta: null },
+      { id: "33333333-3333-4333-8333-333333333333", title: "C", updated_at: "2026-12-31T12:00:00Z", fixada: false, arquivada: true, pasta: "Trabalho" },
+    ],
+  });
+
+  it("normaliza fixada/arquivada/pasta do contrato", () => {
+    const [a, b] = convs();
+    expect(a).toMatchObject({ fixada: false, arquivada: false, pasta: "Trabalho" });
+    expect(b.fixada).toBe(true);
+    expect(pastasDasConversas(convs())).toEqual(["Trabalho"]);
+  });
+
+  it("visão principal esconde arquivadas e põe fixadas primeiro", () => {
+    expect(organizarConversas(convs()).map((c) => c.title)).toEqual(["B", "A"]);
+    expect(organizarConversas(convs(), { visao: "arquivadas" }).map((c) => c.title)).toEqual(["C"]);
+    expect(organizarConversas(convs(), { visao: "fixadas" }).map((c) => c.title)).toEqual(["B"]);
+    expect(organizarConversas(convs(), { pasta: "Trabalho" }).map((c) => c.title)).toEqual(["A"]);
+  });
+
+  it("atualizarConversa manda PATCH e só confirma com ok do servidor", async () => {
+    const chamadas = [];
+    const api = async (path, opts) => {
+      chamadas.push([path, opts]);
+      return { ok: true, conversation: { id: ID1, title: "A", fixada: true, arquivada: false, pasta: null } };
+    };
+    const r = await atualizarConversa(ID1, { fixada: true }, api);
+    expect(r.ok).toBe(true);
+    expect(r.conversa.fixada).toBe(true);
+    expect(chamadas[0][0]).toContain(`conversations?id=${ID1}`);
+    expect(chamadas[0][1]).toMatchObject({ method: "PATCH", body: { fixada: true } });
+
+    const erro = await atualizarConversa(ID1, { pasta: "X" }, async () => ({ ok: false, error: "migration pendente" }));
+    expect(erro).toEqual({ ok: false, erro: "migration pendente" });
+    expect((await atualizarConversa("lixo", { fixada: true }, api)).ok).toBe(false);
+    expect((await atualizarConversa(ID1, { title: "  " }, api)).ok).toBe(false);
+  });
+
+  it("anexos do payload voltam no histórico", () => {
+    const msgs = mensagensDoHistorico([
+      { role: "user", content: "olha", payload: { anexos: [{ nome: "p.png", tipo: "image/png", tamanho: 3, url: "data:image/png;base64,AA==" }] } },
+    ]);
+    expect(msgs[0].anexos).toEqual([{ nome: "p.png", tipo: "image/png", tamanho: 3, url: "data:image/png;base64,AA==" }]);
   });
 });
