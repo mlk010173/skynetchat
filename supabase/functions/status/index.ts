@@ -1,4 +1,8 @@
-// Painel de saúde do backend (público, sem dados sensíveis).
+// Painel de saúde do backend (público). Expõe só o que o frontend usa
+// (modelos medidos, uso 24h agregado, integrações ok/ms, banco ok/falha):
+// contagens de contas/conversas/mensagens, presença de secrets e lista de
+// funções saíram da resposta pública em 2026-12-30 — o frontend tolera a
+// ausência (painel-saude/widgets tratam campo ausente como sem dado).
 // Tudo em paralelo (Promise.all), sem query duplicada, com cache em memória
 // de 30s + Cache-Control de CDN: o painel não pode ser mais lento que o chat.
 import { json } from "../_shared/apikey.ts";
@@ -30,9 +34,9 @@ async function medirIntegracoes(): Promise<unknown[]> {
     try {
       const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
       const vivo = r.ok || r.status === 400 || r.status === 405 || r.status === 422;
-      return { motor: nome, ok: vivo, status: r.status, ms: Math.round(performance.now() - t0) };
+      return { motor: nome, ok: vivo, ms: Math.round(performance.now() - t0) };
     } catch (e) {
-      return { motor: nome, ok: false, erro: String(e).slice(0, 70), ms: Math.round(performance.now() - t0) };
+      return { motor: nome, ok: false, ms: Math.round(performance.now() - t0) };
     }
   };
   const chaveModelos = Deno.env.get("OPENAI_API_KEY") ?? "";
@@ -72,16 +76,13 @@ async function montarStatus(): Promise<Record<string, unknown>> {
 
   // colunas reais de model_health: model_id/avg_ms/updated_at (a consulta
   // antiga pedia model/latency_ms/checked_at, que não existem: vinha vazia)
-  const [saudeR, chamadasR, contasR, conversasR, mensagensR, listaIntegracoes] = await Promise.all([
+  const [saudeR, chamadasR, listaIntegracoes] = await Promise.all([
     banco
       .from("model_health")
       .select("model_id, ok, fail, avg_ms, cooldown_until, updated_at")
       .order("updated_at", { ascending: false })
       .limit(400),
     banco.from("api_log").select("rota, status").gte("created_at", desde).limit(2000),
-    banco.from("accounts").select("id", { count: "exact", head: true }),
-    banco.from("conversations").select("id", { count: "exact", head: true }),
-    banco.from("messages").select("id", { count: "exact", head: true }),
     integracoes(),
   ]);
 
@@ -111,23 +112,14 @@ async function montarStatus(): Promise<Record<string, unknown>> {
     ok: true,
     verificado_em: new Date().toISOString(),
     resposta_ms: Math.round(performance.now() - inicio),
-    // reaproveita a contagem de accounts (antes havia uma 2ª query igual só p/ isto)
-    banco: contasR.error ? "falha" : "ok",
-    funcoes: ["chat", "models", "conversations", "auth", "auth-code", "imagem", "api", "mcp", "status", "agent", "agent-exec", "email", "memorias", "integracoes", "automations-run", "automations-tick"],
+    banco: saudeR.error ? "falha" : "ok",
     modelos: {
       medidos: modelos.length,
       saudaveis: modelos.filter((m) => m.ok).length,
       detalhe: modelos.slice(0, 12),
     },
     integracoes: listaIntegracoes,
-    chaves: {
-      huggingface: Boolean(Deno.env.get("HF_TOKEN")),
-      resend: Boolean(Deno.env.get("RESEND_API_KEY")),
-      gmail: Boolean(Deno.env.get("GMAIL_ACCESS_TOKEN")),
-      agente: Boolean(Deno.env.get("AGENT_TOKEN")),
-    },
     uso_24h: { chamadas_api: total, erros, taxa_erro: total ? Number((erros / total).toFixed(3)) : 0 },
-    numeros: { contas: contasR.count ?? 0, conversas: conversasR.count ?? 0, mensagens: mensagensR.count ?? 0 },
   };
 }
 

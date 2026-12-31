@@ -1,0 +1,155 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  estadoInicialAtividade, aplicarEvento, adicionarToast,
+} from "./agent-activity/atividade.js";
+import {
+  AgentActivityManager, ActivityFeed, DynamicStatusText, ProgressIndicator,
+  SkeletonLoader, StatusBadge, ThinkingIndicator, Toasts,
+} from "./components/agent-activity/AgentActivity.jsx";
+
+let n = 0;
+const ev = (type, extra = {}) => ({
+  event_id: `r${++n}`,
+  task_id: "t1",
+  conversation_id: "c1",
+  agent_id: "research",
+  type,
+  timestamp: 1_700_000_000_000 + n * 2000,
+  seq: n,
+  ...extra,
+});
+const estadoCom = (eventos) =>
+  eventos.reduce(aplicarEvento, estadoInicialAtividade({ conversationId: "c1", taskId: "t1" }));
+
+describe("AgentActivityManager", () => {
+  it("executando: status dinâmico, progresso indeterminado sem %, feed recolhido", () => {
+    const estado = estadoCom([
+      ev("agent.started"),
+      ev("search.started", { title: "Pesquisando fontes", metadata: { tool: "web" } }),
+    ]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} />);
+    expect(html).toContain("Pesquisando fontes");
+    expect(html).toContain("Agente de pesquisa");
+    expect(html).toContain('role="status"');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain("aa-indeterminado");
+    expect(html).not.toContain("%");
+    expect(html).not.toContain("aria-valuenow");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("aa-item-titulo"); // recolhido
+  });
+
+  it("concluído com total conhecido: 100% e badge verde", () => {
+    const estado = estadoCom([
+      ev("agent.planning", { metadata: { total_steps: 1 } }),
+      ev("tool.started", { metadata: { tool: "web" } }),
+      ev("tool.completed", { metadata: { tool: "web" } }),
+      ev("agent.completed", { title: "Tarefa concluída" }),
+    ]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} />);
+    expect(html).toContain("Tarefa concluída");
+    expect(html).toContain("100%");
+    expect(html).toContain('aria-valuenow="100"');
+    expect(html).toContain("aa-badge aa-completed");
+    expect(html).not.toContain("aa-thinking");
+  });
+
+  it("sem eventos não renderiza nada (nada falso)", () => {
+    expect(renderToStaticMarkup(<AgentActivityManager estado={estadoInicialAtividade()} />)).toBe("");
+    expect(renderToStaticMarkup(<AgentActivityManager />)).toBe("");
+  });
+
+  it("compacto aplica classe e esconde rótulo do agente", () => {
+    const estado = estadoCom([ev("agent.thinking")]);
+    const html = renderToStaticMarkup(<AgentActivityManager estado={estado} compacto />);
+    expect(html).toContain("aa-compacto");
+    expect(html).not.toContain("Agente de pesquisa");
+  });
+});
+
+describe("ActivityFeed", () => {
+  it("aberto mostra ícone, título, descrição, horário, duração e erro", () => {
+    const estado = estadoCom([
+      ev("tool.started", { title: "Buscar preços", metadata: { tool: "precos" } }),
+      ev("tool.failed", { message: "timeout na fonte", metadata: { tool: "precos" } }),
+      ev("search.started", { title: "Pesquisando", metadata: { tool: "web" } }),
+      ev("search.completed", { message: "5 fontes", metadata: { tool: "web" } }),
+    ]);
+    const html = renderToStaticMarkup(<ActivityFeed estado={estado} abertoInicial />);
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("Buscar preços");
+    expect(html).toContain("aa-item-erro");
+    expect(html).toContain("timeout na fonte");
+    expect(html).toContain("5 fontes");
+    expect(html).toContain("aa-item-duracao");
+    expect(html).toContain("2,0s");
+    expect(html).toContain("aa-item-hora");
+    expect(html).toContain("1 com erro");
+  });
+});
+
+describe("peças individuais", () => {
+  it("ThinkingIndicator só aparece quando ativo", () => {
+    expect(renderToStaticMarkup(<ThinkingIndicator ativo />)).toContain("aa-thinking");
+    expect(renderToStaticMarkup(<ThinkingIndicator ativo={false} />)).toBe("");
+  });
+
+  it("StatusBadge colore por status e traduz o rótulo", () => {
+    expect(renderToStaticMarkup(<StatusBadge status="running" />)).toContain("aa-running");
+    expect(renderToStaticMarkup(<StatusBadge status="running" />)).toContain("processando");
+    expect(renderToStaticMarkup(<StatusBadge status="failed" />)).toContain("aa-failed");
+    expect(renderToStaticMarkup(<StatusBadge status="waiting" />)).toContain("aa-waiting");
+    expect(renderToStaticMarkup(<StatusBadge status="cancelled" />)).toContain("cancelado");
+  });
+
+  it("ProgressIndicator determinado mostra %; indeterminado não inventa número", () => {
+    const det = renderToStaticMarkup(
+      <ProgressIndicator progresso={{ percentual: 50, feitas: 2, total: 4, executando: true, falhou: false, rotulo: "etapa 3 de 4" }} />
+    );
+    expect(det).toContain("50%");
+    expect(det).toContain('aria-valuenow="50"');
+    const ind = renderToStaticMarkup(
+      <ProgressIndicator progresso={{ percentual: null, feitas: 1, total: 2, executando: true, falhou: false, rotulo: "trabalhando" }} />
+    );
+    expect(ind).toContain("aa-indeterminado");
+    expect(ind).not.toContain("%");
+    expect(ind).not.toContain("aria-valuenow");
+  });
+
+  it("DynamicStatusText de erro não mostra indicador de pensando", () => {
+    const estado = estadoCom([ev("agent.started"), ev("agent.failed", { message: "sem conexão" })]);
+    const html = renderToStaticMarkup(<DynamicStatusText estado={estado} />);
+    expect(html).toContain("Falhou");
+    expect(html).toContain("sem conexão");
+    expect(html).not.toContain("aa-thinking");
+  });
+
+  it("SkeletonLoader é acessível e não finge conteúdo", () => {
+    const html = renderToStaticMarkup(<SkeletonLoader linhas={3} />);
+    expect(html).toContain("aa-skeleton");
+    expect(html).toContain('aria-busy="true"');
+    expect((html.match(/aa-skeleton-linha/g) || []).length).toBe(3);
+  });
+});
+
+describe("Toasts", () => {
+  it("empilha com tipos, role de alerta no erro e botão de fechar rotulado", () => {
+    let toasts = adicionarToast([], { id: "1", tipo: "success", titulo: "Salvo", agora: 0 });
+    toasts = adicionarToast(toasts, { id: "2", tipo: "error", titulo: "Falhou", mensagem: "tente de novo", agora: 0 });
+    toasts = adicionarToast(toasts, { id: "3", tipo: "loading", titulo: "Processando", agora: 0 });
+    const html = renderToStaticMarkup(<Toasts toasts={toasts} aoFechar={() => {}} />);
+    expect(html).toContain("aa-toast aa-success");
+    expect(html).toContain("aa-toast aa-error");
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("tente de novo");
+    expect(html).toContain('aria-label="Fechar aviso: Salvo"');
+    expect((html.match(/aa-toast-fechar/g) || []).length).toBe(3);
+  });
+
+  it("sem toasts não renderiza; sem aoFechar não mostra botão", () => {
+    expect(renderToStaticMarkup(<Toasts toasts={[]} />)).toBe("");
+    const toasts = adicionarToast([], { tipo: "info", titulo: "Oi", agora: 0 });
+    expect(renderToStaticMarkup(<Toasts toasts={toasts} />)).not.toContain("aa-toast-fechar");
+  });
+});

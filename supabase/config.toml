@@ -1,51 +1,39 @@
 project_id = "rkgwhhtenfozdwzpvxjj"
 
-# verify_jwt espelhando produção (medido em 2026-12-28: chamada sem apikey;
-# 401 do gateway com code UNAUTHORIZED_NO_AUTH_HEADER = verify_jwt ligado).
-# As funções com verify_jwt=false fazem a própria autenticação
-# (x-session, chave de API, token ops ou sessão do Supabase Auth).
-[functions.chat]
-verify_jwt = false
-
-[functions.models]
-verify_jwt = false
-
-[functions.status]
-verify_jwt = false
-
-[functions.api]
-verify_jwt = false
-
-[functions.mcp]
-verify_jwt = false
-
-[functions.imagem]
-verify_jwt = false
-
-[functions.video]
-verify_jwt = false
-
-[functions.diag]
-verify_jwt = false
+# verify_jwt espelhando produção (28 funções ACTIVE, conferido em 2026-12-30
+# via Management API): true SOMENTE em agent-exec, email e integracoes.
+# As demais fazem a própria autenticação (x-session, chave de API, token
+# ops/tick ou sessão do Supabase Auth) e precisam de verify_jwt=false para
+# o gateway não rejeitar o OPTIONS do navegador (sem Authorization) antes
+# do preflight da função. video e mock-llm existem no repo mas NÃO estão
+# deployadas (404 em produção) — fora daqui de propósito; ver
+# docs/PENDENCIAS-2026-12-30.md antes de deployar qualquer uma das duas.
 
 [functions.agent]
 verify_jwt = false
 
-[functions.memorias]
-verify_jwt = false
-
-[functions.email]
-verify_jwt = true
-
 [functions.agent-exec]
 verify_jwt = true
 
-# Preflight/CORS: estas quatro fazem a própria autenticação no código
-# (x-session ou JWT validado na função; x-tick-token no automations-tick).
-# Sem verify_jwt=false aqui, um redeploy pela CLI volta ao padrão
-# verify_jwt=true e o gateway rejeita o OPTIONS do navegador (que não
-# carrega Authorization) antes de a função responder o preflight.
+[functions.api]
+verify_jwt = false
+
+[functions.auth]
+verify_jwt = false
+
+[functions.auth-code]
+verify_jwt = false
+
+[functions.automations-run]
+verify_jwt = false
+
 [functions.automations-tick]
+verify_jwt = false
+
+[functions.chat]
+verify_jwt = false
+
+[functions.computer]
 verify_jwt = false
 
 [functions.conversations]
@@ -54,5 +42,53 @@ verify_jwt = false
 [functions.crm]
 verify_jwt = false
 
+[functions.devtool]
+verify_jwt = false
+
+[functions.diag]
+verify_jwt = false
+
+[functions.email]
+verify_jwt = true
+
+[functions.imagem]
+verify_jwt = false
+
+[functions.integracoes]
+verify_jwt = true
+
+[functions.keepalive]
+verify_jwt = false
+
+[functions.lembretes]
+verify_jwt = false
+
+[functions.mcp]
+verify_jwt = false
+
+[functions.memorias]
+verify_jwt = false
+
+[functions.midia]
+verify_jwt = false
+
+[functions.modelos-provedor]
+verify_jwt = false
+
+[functions.models]
+verify_jwt = false
+
 [functions.permissoes]
+verify_jwt = false
+
+[functions.print]
+verify_jwt = false
+
+[functions.sandbox]
+verify_jwt = false
+
+[functions.skills]
+verify_jwt = false
+
+[functions.status]
 verify_jwt = false

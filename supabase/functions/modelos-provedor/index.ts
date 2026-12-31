@@ -1,16 +1,22 @@
 // Diagnóstico de catálogo: lista os modelos que o provedor realmente expõe.
-// Protegido por chave de operação (secret SKYNET_OPS_KEY). Nunca devolve credenciais.
+// Protegido por chave de operação (secret SKYNET_OPS_KEY), SOMENTE no
+// header x-ops-key: chave em query (?k=) vaza em log/histórico e não é
+// mais aceita. Nunca devolve credenciais.
+import { segredoConfere } from "../_shared/identidade.ts";
+
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-ops-key",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
 };
 Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
   const url = new URL(req.url);
   const base0 = (Deno.env.get("OPENAI_BASE_URL") ?? "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
   const key0 = Deno.env.get("OPENAI_API_KEY") ?? "";
-  const chave = url.searchParams.get("k") ?? req.headers.get("x-ops-key") ?? "";
+  const chave = req.headers.get("x-ops-key") ?? "";
   const esperada = Deno.env.get("SKYNET_OPS_KEY") ?? "";
-  if (!esperada || chave !== esperada) {
+  if (!segredoConfere(chave, esperada)) {
     return new Response(JSON.stringify({ ok: false, error: "não autorizado" }), {
       status: 401, headers: { ...cors, "content-type": "application/json" },
     });

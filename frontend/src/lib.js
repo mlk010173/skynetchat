@@ -191,6 +191,7 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
           recebeuAlgo = true;
           if (despachaCanonico(ev, eventoAtual)) { eventoAtual = null; continue; }
           eventoAtual = null;
+          if (ev.atividade && handlers.onAtividade) handlers.onAtividade(ev.atividade);
           if (ev.tool && handlers.onTool) handlers.onTool(ev);
           if (ev.imagem && handlers.onImage) handlers.onImage(String(ev.imagem));
           if (ev.delta) { recebeu = true; handlers.onDelta(String(ev.delta)); }
@@ -212,7 +213,9 @@ async function streamChatInterno({ conversationId, content, model, modo, continu
           const itens = JSON.parse(corpo);
           for (const it of (Array.isArray(itens) ? itens : [itens])) {
             if (!it) continue;
-            if (it.tipo === "etapa" && handlers.onTool) {
+            if (it.tipo === "atividade" && handlers.onAtividade) {
+              handlers.onAtividade(it.evento ?? it);
+            } else if (it.tipo === "etapa" && handlers.onTool) {
               handlers.onTool({ tool: it.ferramenta, titulo: it.titulo, status: it.estado, detalhe: it.detalhe, entrada: it.entrada, saida: it.saida, ms: it.ms, fontes: it.fontes, erro: it.erro, quando: it.quando });
             } else if (it.tipo === "permissao" && handlers.onPermissao) {
               handlers.onPermissao({ id: it.id, ferramenta: it.ferramenta, rotulo: it.rotulo, politica: it.politica, resumo: it.resumo });
@@ -318,6 +321,7 @@ export async function streamChatAuto({ conversationId, content, model, modo, con
       streamChat({ conversationId, content, model: tentativa, modo, continuar, signal, execucaoId: novaExecucaoId() }, {
         onDuplicado: () => resolve({ ok: false, abortado: true }),
         onTool: (toolEv) => handlers.onTool?.(toolEv),
+        onAtividade: (ev) => handlers.onAtividade?.(ev),
         onImage: (url) => handlers.onImage?.(url),
         onMidia: (m) => handlers.onMidia?.(m),
         onPrint: (p) => handlers.onPrint?.(p),

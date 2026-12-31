@@ -48,6 +48,12 @@ import { Lightbox } from "../widgets/avancado.jsx";
 import Traco from "../components/Traco.jsx";
 import { ActivityTimeline, SourcesPanel, StreamingStatus, GenerationControls, ResponseStream } from "../components/Streaming.jsx";
 import { criarGerenciador, resumoSeguro as resumoDasAtividades } from "../eventos.js";
+import { AgentActivityManager, Toasts } from "../components/agent-activity/AgentActivity.jsx";
+import {
+  adicionarToast, aplicarEvento as aplicarEventoAtividade, estadoInicialAtividade,
+  expirarToasts, removerToast,
+} from "../agent-activity/atividade.js";
+import { associarHistoricoMensagens, buscarHistoricoAtividade } from "../agent-activity/replay.js";
 import { aplicarEvento, codigoNoDelta, encerrarTraco, grupoDoTool, linksNoTexto, tracoVazio } from "../traco.js";
 import { apagarRascunho, densidadeSalva, guardarDensidade, guardarRascunho, lerRascunho } from "../habilidades.js";
 import GravacaoAudio, { OndaSonora } from "../components/GravacaoAudio.jsx";
@@ -231,7 +237,7 @@ export default function Home() {
     try { localStorage.setItem("skynet-theme-bg", proximo); } catch (e) {}
   }, []);
   const [models, setModels] = useState([]);
-  const [toast, setToast] = useState("");
+  const [toasts, setToasts] = useState([]);
   const [notifs, setNotifs] = useState([]);
   const [unread, setUnread] = useState(0);
   useEffect(() => { setUnread(notifs.filter((n) => !n.read).length); }, [notifs]);
@@ -265,7 +271,30 @@ export default function Home() {
   const gerenteRef = useRef(null); // um gerenciador de eventos por geração
   const lendoAntigoRef = useRef(false);
 
-  const say = useCallback((m) => { setToast(m); setTimeout(() => setToast(""), 5000); }, []);
+  const say = useCallback((m, tipo = "info") => {
+    setToasts((t) => adicionarToast(t, { tipo, mensagem: String(m || "") }));
+  }, []);
+  useEffect(() => {
+    if (!toasts.length) return undefined;
+    const id = setInterval(() => setToasts((t) => expirarToasts(t, Date.now())), 1000);
+    return () => clearInterval(id);
+  }, [toasts.length]);
+
+  // Replay da atividade: ao abrir a conversa ou reconectar, relê os eventos
+  // persistidos (RLS com a sessão do usuário) e mescla nas mensagens, sem
+  // duplicar o que já chegou ao vivo. Fail-soft: tabela ainda não migrada
+  // ou sem sessão = lista vazia e o chat segue normal.
+  const replayAtividade = useCallback(async (convId) => {
+    if (!convId) return;
+    const eventos = await buscarHistoricoAtividade({ cliente: supabase, conversationId: convId });
+    if (!eventos.length || convIdRef.current !== convId) return;
+    setMessages((prev) => associarHistoricoMensagens(prev, eventos, { conversationId: convId }));
+  }, []);
+  useEffect(() => {
+    const aoVoltarOnline = () => { void replayAtividade(convIdRef.current); };
+    window.addEventListener("online", aoVoltarOnline);
+    return () => window.removeEventListener("online", aoVoltarOnline);
+  }, [replayAtividade]);
 
   // sugestões dos artefatos caem no campo de texto (sem enviar sozinho)
   useEffect(() => {
@@ -769,6 +798,16 @@ export default function Home() {
           return copy;
         });
       },
+      onAtividade: (ev) => setMessages((prev) => {
+        const i = prev.findIndex((m) => m.mid === mid);
+        if (i < 0) return prev;
+        const atual = prev[i].atividadeEventos || estadoInicialAtividade({ conversationId: convIdRef.current });
+        const proximo = aplicarEventoAtividade(atual, ev);
+        if (proximo === atual) return prev;
+        const copy = [...prev];
+        copy[i] = { ...copy[i], atividadeEventos: proximo };
+        return copy;
+      }),
       onModelo: (info) => setMessages((prev) => {
         const i = prev.findIndex((m) => m.mid === mid);
         if (i < 0) return prev;
@@ -790,6 +829,14 @@ export default function Home() {
           incompleto: true,
           erroStream: "Você interrompeu esta tarefa.",
           passos: cancelarPassos(copy[i].passos || []),
+          atividadeEventos: copy[i].atividadeEventos
+            ? aplicarEventoAtividade(copy[i].atividadeEventos, {
+              event_id: `local-cancel-${mid}-${Date.now()}`,
+              type: "agent.cancelled", status: "cancelled",
+              title: "Tarefa cancelada", message: "Você interrompeu esta tarefa.",
+              icon: "stop", timestamp: new Date().toISOString(),
+            })
+            : copy[i].atividadeEventos,
           traco: encerrarTraco(copy[i].traco || tracoVazio(), "incompleto"),
         };
         return copy;
@@ -1001,6 +1048,7 @@ export default function Home() {
       },
       onReconectando: () => {
         say("A conexão oscilou. Tentando retomar sem repetir o que já chegou.");
+        void replayAtividade(convIdRef.current);
       },
       onIncompleto: (motivo) => {
         setBusy(false);
@@ -1419,10 +1467,12 @@ export default function Home() {
               return {
                 role: m.role,
                 text: m.content,
+                created_at: m.created_at,
                 ...(midia ? { midia } : quadro?.tipo === "clima" ? { clima: quadro.dados } : {}),
               };
             }));
             setOpen(false);
+            void replayAtividade(id);
           } else say("Não foi possível abrir a conversa.");
         }}
         draftFill={(text) => { setDraft(text); setOpen(false); }}
@@ -1640,7 +1690,10 @@ export default function Home() {
                         aoVivo={busy && index === messages.length - 1 && !message.traco.fim}
                       />
                     )}
-                    {message.role === "assistant" && message.passos && message.passos.length > 0 && (() => {
+                    {message.role === "assistant" && message.atividadeEventos?.eventos?.length > 0 && (
+                      <AgentActivityManager estado={message.atividadeEventos} compacto />
+                    )}
+                    {message.role === "assistant" && !(message.atividadeEventos?.eventos?.length > 0) && message.passos && message.passos.length > 0 && (() => {
                       const viva = message.passos.some((p) => p.estado === "executando");
                       const progresso = progressoExecucao(message.passos);
                       const total = progresso.total;
@@ -2335,7 +2388,7 @@ export default function Home() {
         aoEscolher={aoEscolherPaleta}
         conversa={messages.length}
       />
-      {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
+      <Toasts toasts={toasts} aoFechar={(id) => setToasts((t) => removerToast(t, id))} />
     </div>
   );
 }

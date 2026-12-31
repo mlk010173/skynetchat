@@ -2,7 +2,7 @@
 // Devolve os modelos disponíveis, o tier de cada um e as opções automáticas.
 // Resposta pública e igual para todo mundo: cache em memória (45s) + CDN
 // (s-maxage=30, stale-while-revalidate=120) tiram o banco do caminho quente.
-import { catalog, health, providerOf } from "../_shared/router.ts";
+import { catalog, health, ordenarPorSaude, providerOf } from "../_shared/router.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const CORS: Record<string, string> = {
@@ -27,8 +27,11 @@ let cache: { em: number; corpo: string } | null = null;
 let emVoo: Promise<string> | null = null;
 
 async function montarCorpo(): Promise<string> {
-  const lista = catalog().filter((m) => providerOf(m.provider));
+  // Ordem exibida = saúde atual (saudáveis primeiro, reserva/cooldown por
+  // último), não a ordem crua do secret: com SKYNET_CATALOG antigo o
+  // catálogo abria com kimi/step/glm, que falham na 1ª tentativa.
   const saude = await health(svc()).catch(() => new Map());
+  const lista = ordenarPorSaude(catalog().filter((m) => providerOf(m.provider)), saude);
 
   const modelos = lista.map((m) => {
     const h = saude.get(m.id);

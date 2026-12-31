@@ -468,9 +468,45 @@ async function executar(linha) {
 
 
 // ---------- ferramentas de dia a dia ----------
+/**
+ * Extrai a expressão aritmética de uma frase ("17*19 e responda só o
+ * resultado." -> "17*19"). O modelo/roteador às vezes manda a frase inteira
+ * como `expressao`; sem extrair, o parser recusava tudo. Regras: precisa de
+ * operador binário entre números (ou a entrada inteira ser a expressão),
+ * aceita ×/÷/x entre números, vírgula decimal e "vezes"/"dividido por".
+ * Documento/telefone/data sem operador não vira conta.
+ */
+export function extrairExpressao(texto) {
+  const bruto = String(texto ?? "").slice(0, 400);
+  const normalizado = bruto
+    .replace(/(\d)\s*[x×]\s*(?=[\d(])/gi, "$1*")
+    .replace(/÷/g, "/")
+    .replace(/(\d)\s+vezes\s+(?=[\d(])/gi, "$1*")
+    .replace(/(\d)\s+dividido\s+por\s+(?=[\d(])/gi, "$1/")
+    .replace(/(\d),(\d)/g, "$1.$2");
+  const candidatos = normalizado.match(/\(?-?\d[\d.\s+\-*/%^()]*/g) ?? [];
+  let melhor = "";
+  for (const c of candidatos) {
+    const limpo = c.replace(/\s+/g, "").replace(/[+\-*/%^.(]+$/, "");
+    if (!limpo || limpo.length > 200) continue;
+    // documento/data/telefone têm cara de conta mas não são: CPF/CNPJ
+    // (número com 2+ pontos), data dd/mm/aaaa e (DD) NNNNN-NNNN.
+    if (/\d+\.\d+\.\d+/.test(limpo)) continue;
+    if (/^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(limpo)) continue;
+    if (/^\(\d{2}\)\d{4,5}-\d{4}$/.test(limpo)) continue;
+    const abre = (limpo.match(/\(/g) ?? []).length;
+    const fecha = (limpo.match(/\)/g) ?? []).length;
+    if (abre !== fecha) continue;
+    const temOperador = /\d\s*[+\-*/%^]\s*-?[\d(]/.test(limpo) || /\)\s*[+\-*/%^]/.test(limpo);
+    const ehTudo = limpo === normalizado.replace(/\s+/g, "").replace(/[?.!]+$/, "");
+    if ((temOperador || ehTudo) && limpo.length > melhor.length) melhor = limpo;
+  }
+  return melhor;
+}
+
 export function calcular(expr) {
-  const s = String(expr ?? "").replace(/\s+/g, "");
-  if (!s || s.length > 200) return { ok: false, erro: "expressao vazia" };
+  const s = extrairExpressao(expr);
+  if (!s) return { ok: false, erro: String(expr ?? "").trim() ? "expressao invalida" : "expressao vazia" };
   let i = 0;
   const peek = () => s[i];
   function numero() {
@@ -501,7 +537,7 @@ export function calcular(expr) {
   try {
     const v = raiz();
     if (i !== s.length || !Number.isFinite(v)) return { ok: false, erro: "expressao invalida" };
-    return { ok: true, expressao: String(expr), resultado: v };
+    return { ok: true, expressao: s, resultado: v };
   } catch { return { ok: false, erro: "expressao invalida" }; }
 }
 
