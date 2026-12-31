@@ -118,10 +118,10 @@ export function AuthProvider({ children }) {
       sessao,
       usuario: sessao?.user ?? null,
       email: sessao?.user?.email ?? null,
-      nome: sessao?.user?.user_metadata?.nome ?? null,
+      nome: sessao?.user?.user_metadata?.nickname ?? sessao?.user?.user_metadata?.nome ?? null,
       papel: (() => {
         const bruto = String(
-          sessao?.user?.app_metadata?.role ?? sessao?.user?.user_metadata?.role ?? "",
+          sessao?.user?.app_metadata?.role ?? "",
         ).toLowerCase();
         return ["admin", "dev", "owner", "dono"].includes(bruto) ? "dev" : "user";
       })(),

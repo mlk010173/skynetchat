@@ -8,6 +8,7 @@
 //  - e-mail sai por fila com limite de 5/dia POR CONTA e teto global de 200/dia;
 //  - respostas de recuperação são sempre neutras (não revelam se o e-mail existe).
 import { createClient } from "npm:@supabase/supabase-js@2";
+import bcrypt from "npm:bcryptjs@2.4.3";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
 import {
   firestoreAtivo,
@@ -240,6 +241,32 @@ function corpoRecuperacao(codigo: string, email: string) {
   ].join("\n");
 }
 
+
+// Sincroniza o código de accounts para auth_codes (cofre do login por código).
+// Sem isso, código recuperado/gerado aqui não entrava no login (bug 2026-12-31).
+async function sincronizarCodigoLogin(svc: ReturnType<typeof db>, conta: Record<string, any>, codigo12: string) {
+  const uid = conta.auth_user_id; if (!uid) return true; // conta só-código entra por accounts
+  const pepper = Deno.env.get("AUTH_CODE_PEPPER") ?? ""; if (!pepper) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(pepper), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(codigo12));
+  const lookup = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await crypto.subtle.importKey("raw", enc.encode(pepper).slice(0, 32), "AES-GCM", false, ["encrypt"]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, enc.encode(codigo12)));
+  const out = new Uint8Array(iv.length + ct.length); out.set(iv); out.set(ct, iv.length);
+  const codeEnc = btoa(String.fromCharCode(...out));
+  const { data: existente } = await svc.from("auth_codes").select("id,email").eq("user_id", uid).maybeSingle();
+  let email = existente?.email as string | undefined;
+  if (!email) { const { data } = await svc.auth.admin.getUserById(uid); email = data?.user?.email ?? undefined; }
+  if (!email) return false;
+  const dados = { user_id: uid, email, code_hash: bcrypt.hashSync(codigo12, 10), code_lookup: lookup, code_enc: codeEnc, recovery_email: conta.recovery_email ?? null };
+  const { error } = existente
+    ? await svc.from("auth_codes").update(dados).eq("id", existente.id)
+    : await svc.from("auth_codes").insert(dados);
+  return !error;
+}
+
 // ---------- ações ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
@@ -255,6 +282,8 @@ Deno.serve(async (req) => {
     } catch { /* corpo vazio é válido */ }
   }
 
+  const ESCRITAS = new Set(["logout","access-code","login","recovery-request","recovery-email","recovery-email-verify","new-code","support","memory-save","memory-forget","admin-set-tier","admin-set-role","admin-novo-codigo","apikey-new","apikey-revoke"]);
+  if (ESCRITAS.has(acao) && req.method !== "POST") return json({ ok: false, error: "Use POST." }, 405);
   try {
     // ---- sessão atual ----
     if (acao === "session" && req.method === "GET") {
@@ -364,12 +393,13 @@ Deno.serve(async (req) => {
         return json({ ok: false, error: "Digite um e-mail válido." }, 400);
       }
       const { data: conta } = await svc.from("accounts")
-        .select("*").ilike("recovery_email", email).limit(1).maybeSingle();
+        .select("*").eq("recovery_email", email).limit(1).maybeSingle();
 
       // resposta neutra: não conta se o e-mail existe
       if (!conta || conta.recovery_email_verified !== true) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
 
       const codigo = await decifrar(String(conta.code_enc));
+      if (!(await sincronizarCodigoLogin(svc, conta, codigo))) return json({ ok: true, aviso: "Se este e-mail estiver cadastrado e verificado, o código chega em instantes." });
       const formatado = `${codigo.slice(0, 4)}-${codigo.slice(4, 8)}-${codigo.slice(8, 12)}`;
       const envio = await enviarEmail(svc, {
         accountId: conta.id,
@@ -470,6 +500,7 @@ Deno.serve(async (req) => {
         return json({ ok: false, error: "Verifique seu e-mail de recuperação antes de gerar um novo código." }, 403);
       }
       const codigo = novoCodigo();
+      if (!(await sincronizarCodigoLogin(svc, conta, normaliza(codigo)))) return json({ ok: false, error: "Não foi possível gerar um novo código agora. O código atual continua válido." }, 500);
       await svc.from("accounts").update({
         code_enc: await cifrar(normaliza(codigo)),
         code_hint: normaliza(codigo).slice(-4),
@@ -579,7 +610,8 @@ Deno.serve(async (req) => {
         const id = String(corpo.accountId ?? corpo.id ?? "");
         const tier = String(corpo.tier ?? "").toLowerCase();
         if (!id || !["free", "pro"].includes(tier)) return json({ ok: false, error: "Informe conta e plano (free ou pro)." }, 400);
-        await svc.from("accounts").update({ tier }).eq("id", id);
+        const { data: alt } = await svc.from("accounts").update({ tier }).eq("id", id).select("id");
+        if (!alt?.length) return json({ ok: false, error: "Conta não encontrada." }, 404);
         return json({ ok: true, id, tier });
       }
 
@@ -587,7 +619,9 @@ Deno.serve(async (req) => {
         const id = String(corpo.accountId ?? corpo.id ?? "");
         const role = String(corpo.role ?? "").toLowerCase();
         if (!id || !["user", "admin", "dev"].includes(role)) return json({ ok: false, error: "Papel inválido." }, 400);
-        await svc.from("accounts").update({ role }).eq("id", id);
+        if (id === conta.id && role !== "admin") return json({ ok: false, error: "Você não pode rebaixar a si mesmo." }, 400);
+        const { data: alt } = await svc.from("accounts").update({ role }).eq("id", id).select("id");
+        if (!alt?.length) return json({ ok: false, error: "Conta não encontrada." }, 404);
         return json({ ok: true, id, role });
       }
 
@@ -596,6 +630,7 @@ Deno.serve(async (req) => {
         const { data: alvo } = await svc.from("accounts").select("*").eq("id", id).maybeSingle();
         if (!alvo) return json({ ok: false, error: "Conta não encontrada." }, 404);
         const codigo = novoCodigo();
+        await sincronizarCodigoLogin(svc, alvo, normaliza(codigo));
         await svc.from("accounts").update({
           code_enc: await cifrar(normaliza(codigo)),
           code_hint: normaliza(codigo).slice(-4),
@@ -617,6 +652,8 @@ Deno.serve(async (req) => {
     if (acao === "apikey-new") {
       const conta = await contaDaRequisicao(svc, req);
       if (!conta) return json({ ok: false, error: "Entre na conta primeiro." }, 401);
+      const { count: chavesAtivas } = await svc.from("api_keys").select("id", { count: "exact", head: true }).eq("account_id", conta.id).eq("revoked", false);
+      if ((chavesAtivas ?? 0) >= 10) return json({ ok: false, error: "Limite de 10 chaves ativas. Revogue uma antes de criar outra." }, 429);
       const bruta = "sk-" + Array.from(crypto.getRandomValues(new Uint8Array(24)))
         .map((b) => b.toString(16).padStart(2, "0")).join("");
       const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bruta));
@@ -659,7 +696,7 @@ Deno.serve(async (req) => {
         ok: true,
         contas: contas ?? 0,
         emails_hoje: emails ?? 0,
-        limite_dia: LIMITE_DIA_FREE,
+        limite_dia: 40,
         na_fila: fila ?? 0,
         cifra: (Deno.env.get("CODE_ENC_KEY") ?? "") ? "AES-256-GCM" : "desligada",
         email_configurado: !!(Deno.env.get("RESEND_API_KEY") ?? ""),

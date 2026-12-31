@@ -1209,6 +1209,7 @@ Deno.serve(async (req) => {
   let contaId: string | null = null;
   let nickname: string | null = null;
   let papel: "dev" | "user" = "user";
+  let tierConta = "free";
   const authHeader = req.headers.get("Authorization") ?? "";
   const jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
   if (authHeader.startsWith("Bearer ") && authHeader.length > 30) {
@@ -1235,7 +1236,7 @@ Deno.serve(async (req) => {
     const dono = await contaPorAuthUserId(userId);
     if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
     const chaveCota = dono?.id ?? userId;
-    const tierCota = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free";
+    const tierCota = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free"; tierConta = tierCota;
     const usoEmail = await consumirMensagem(chaveCota, tierCota);
     if (!usoEmail.pode) {
       return json({
@@ -1248,7 +1249,7 @@ Deno.serve(async (req) => {
     contaId = conta.id;
     userId = conta.id;
     if (conta.nickname) nickname = conta.nickname;
-    if (conta.role === "admin") papel = "dev";
+    if (conta.role === "admin") papel = "dev"; tierConta = conta.role === "admin" ? "admin" : conta.tier;
     const uso = papel === "dev"
       ? { pode: true, usado: 0, limite: 0 }
       : await consumirMensagem(conta.id, conta.role === "admin" ? "admin" : conta.tier);
@@ -1337,7 +1338,7 @@ Deno.serve(async (req) => {
     if ((count ?? 0) > ANON_LIMIT) {
       return json({
         ok: false,
-        error: `Limite de ${ANON_LIMIT} mensagens por hora atingido no modo anônimo. Crie uma conta para conversar sem limite.`,
+        error: `Limite de ${ANON_LIMIT} mensagens por hora atingido no modo anônimo. Crie uma conta gratuita (40 mensagens por dia).`,
       }, 429);
     }
   }
@@ -2114,6 +2115,12 @@ Deno.serve(async (req) => {
           // ---- permissões: livre roda direto, leve pede uma vez por dia, crítico pede sempre ----
           // dev não pede autorização para ações leves, mas comando (terminal) e MCP
           // continuam pedindo SEMPRE: são execução no servidor e chamada externa.
+          // Funções avançadas fechadas para conta normal (pedido do dono):
+          // terminal/infra/deploy só dev/admin ou PRO; auto-autorização não é RBAC.
+          if (["terminal", "infra", "deploy"].includes(tool.name) && papel !== "dev" && !["pro", "admin"].includes(tierConta)) {
+            enviaEtapa({ ferramenta: tool.name, titulo: rotuloFerramenta(tool.name), estado: "falhou", detalhe: "recurso avançado fechado para conta normal" });
+            continue;
+          }
           const base = await politicaDa(userId ?? "", tool.name);
           const politica = papel === "dev" && base === "leve" ? "livre" : base;
           if (politica === "bloqueado") {

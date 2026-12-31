@@ -31,6 +31,8 @@ export const PADROES: Record<string, Politica> = {
   // mexe no servidor
   terminal: "critico",
   deploy: "critico",
+  sandbox: "critico",
+  devtool: "critico",
 };
 
 export const ROTULOS: Record<string, string> = {
@@ -65,7 +67,7 @@ const svc = () =>
 
 /** Política efetiva da ferramenta para a conta (banco manda, padrão é o fallback). */
 export async function politicaDa(dono: string, ferramenta: string): Promise<Politica> {
-  const padrao = PADROES[ferramenta] ?? "livre";
+  const padrao = PADROES[ferramenta] ?? "critico";
   if (!dono) return padrao;
   const { data } = await svc()
     .from("acc_permissoes")

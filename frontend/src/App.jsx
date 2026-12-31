@@ -26,6 +26,7 @@ const Arquivo = lazy(() => import("./pages/Arquivo.jsx"));
 const Privacidade = lazy(() => import("./pages/Privacidade.jsx"));
 const SitePermissions = lazy(() => import("./pages/SitePermissions.jsx"));
 const Computador = lazy(() => import("./pages/Computador.jsx"));
+const Admin = lazy(() => import("./pages/Admin.jsx"));
 
 function CarregandoPagina() {
   return (
@@ -86,6 +87,7 @@ export default function App() {
           {/* rotas que exigem conta */}
           <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
           <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
+          <Route path="/admin" element={<ProtectedRoute><Admin /></ProtectedRoute>} />
           <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

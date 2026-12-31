@@ -324,17 +324,19 @@ export async function codeAuth(action, payload = {}, token = null) {
 }
 
 /** Chamadas da API nova de conta (função `auth`, v39+): /functions/v1/auth?action=… */
+const CONTA_ESCRITA = new Set(["logout","new-code","recovery-email","recovery-email-verify","recovery-request","apikey-new","apikey-revoke","admin-set-tier","admin-set-role","admin-novo-codigo","memory-save","memory-forget","support","login","access-code"]);
 export async function contaAuth(action, payload = {}, token = null) {
-  const temCorpo = payload && Object.keys(payload).length > 0;
-  const res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
+  const temCorpo = (payload && Object.keys(payload).length > 0) || CONTA_ESCRITA.has(action);
+  let res;
+  try { res = await fetchComTimeout(`${SUPA_URL}/functions/v1/auth?action=${encodeURIComponent(action)}`, {
     method: temCorpo ? "POST" : "GET",
     headers: {
       "Content-Type": "application/json",
       apikey: SUPA_ANON,
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    ...(temCorpo ? { body: JSON.stringify(payload) } : {}),
-  }, { timeoutMs: temCorpo ? 30000 : 20000 });
+    ...(temCorpo ? { body: JSON.stringify(payload ?? {}) } : {}),
+  }, { timeoutMs: temCorpo ? 30000 : 20000 }); } catch { return { ok: false, error: "Falha de conexão. Tente de novo." }; }
   const data = await res.json().catch(() => ({ ok: false, error: "Resposta inválida." }));
   return data;
 }

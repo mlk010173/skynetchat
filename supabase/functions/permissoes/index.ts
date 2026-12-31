@@ -60,12 +60,12 @@ Deno.serve(async (req) => {
       return json({ ok: false, error: "Informe 'ferramenta' e 'politica' (livre, leve, critico ou bloqueado)." }, 400);
     }
     const { error } = await db().from("acc_permissoes").upsert({
-      account_id: dono,
+      dono,
       ferramenta,
       politica,
       aprovado_em: politica === "leve" ? new Date().toISOString() : null,
       atualizado_em: new Date().toISOString(),
-    }, { onConflict: "account_id,ferramenta" });
+    }, { onConflict: "dono,ferramenta" });
     if (error) return json({ ok: false, error: "Não consegui salvar a política." }, 500);
     return json({ ok: true, ferramenta, politica, padrao: PADROES[ferramenta] ?? "livre" });
   }
@@ -78,7 +78,7 @@ Deno.serve(async (req) => {
   }
 
   if (acao === "reset") {
-    const { error } = await db().from("acc_permissoes").delete().eq("account_id", dono);
+    const { error } = await db().from("acc_permissoes").delete().eq("dono", dono);
     if (error) return json({ ok: false, error: "Não consegui restaurar." }, 500);
     return json({ ok: true, restaurado: true });
   }

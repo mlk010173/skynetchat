@@ -169,3 +169,16 @@
   .pm-modelo-linha { padding: 8px; gap: 8px; }
   .pm-fixar { min-height: 40px; }
 }
+
+/* painel/conta mobile 2026-12-31 */
+.auth-page,.tela-crm{height:100dvh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.auth-main{align-items:flex-start}
+.crm-topo{flex-wrap:wrap}
+.crm-abas button{flex:1;min-width:0;padding-inline:6px}
+.pro-tab{min-width:0;font-size:11.5px;padding-inline:4px}
+.nick-box,.code-box{display:flex;flex-direction:column;gap:8px}
+.nick-box .pro-btn,.code-box .pro-btn{width:100%}
+.pro-row{gap:12px}.pro-row>*{min-width:0;overflow-wrap:anywhere}
+.aa-feed-resumo{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.aa-feed-titulo{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:640px){.crm-acoes-topo{order:3;width:100%}.aa-feed-resumo{display:none}}
