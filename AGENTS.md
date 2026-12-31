@@ -63,6 +63,7 @@ Edge Functions em `supabase/functions/` (30 pastas em 2026-12-30). Principais:
 | `/functions/v1/conversations` | GET/POST | listar/criar conversas; `?id=` devolve mensagens (`id, role, content, created_at, payload`; coluna criada pela migration `20261231030000_messages_payload.sql` — sem ela a função cai para o select sem `payload` em vez de 500) |
 | `/functions/v1/auth-code` | POST | `{action: signup\|login\|recover\|newcode}` — código de 12 dígitos, devolve `code` + `session` |
 | `/functions/v1/auth` | GET/POST | conta (`?action=…`): cadastro/login/recuperação por e-mail |
+| `/functions/v1/conta-excluir` | POST | excluir a PRÓPRIA conta: `{confirmacao:"EXCLUIR"}` + sessão (JWT ou x-session); recusa id no corpo, chamada interna e admin; RPC `excluir_minha_conta` (só service_role) apaga accounts+auth.users+resíduos sem FK; espelho Firestore apaga antes ou aborta |
 | `/functions/v1/imagem` `/functions/v1/midia` `/functions/v1/video` | POST | geração de imagem/mídia/vídeo (503 honesto se o provedor não tiver o endpoint) |
 | `/functions/v1/agent` `/functions/v1/agent-exec` | POST | ponte autenticada para as ferramentas do agente (guarda o token do Render) |
 | `/functions/v1/memorias` | GET/POST | memória de longo prazo do usuário |

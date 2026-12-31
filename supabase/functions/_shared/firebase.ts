@@ -137,6 +137,30 @@ export async function firestoreGravar(
   }
 }
 
+/**
+ * Apaga um documento do espelho. Devolve true se apagou OU se ele não
+ * existia (404); false se o Firestore está ligado mas a remoção falhou —
+ * quem chama (conta-excluir) aborta a exclusão nesse caso, para não sobrar
+ * espelho órfão de conta apagada. Com o Firestore desligado, true (nada a
+ * apagar). Nunca lança.
+ */
+export async function firestoreApagar(colecao: string, id: string): Promise<boolean> {
+  const c = conta();
+  if (!c) return true;
+  try {
+    const t = await tokenAcesso();
+    if (!t) return false;
+    const r = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${c.project_id}/databases/(default)/documents/` +
+        `${encodeURIComponent(colecao)}/${encodeURIComponent(id)}`,
+      { method: "DELETE", headers: { Authorization: `Bearer ${t}` } },
+    );
+    return r.ok || r.status === 404;
+  } catch {
+    return false;
+  }
+}
+
 /** Lê um documento. Devolve null se não existir ou se o Firestore estiver desligado. */
 export async function firestoreLer(colecao: string, id: string): Promise<Record<string, unknown> | null> {
   const c = conta();
