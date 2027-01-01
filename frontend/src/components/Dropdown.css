@@ -1,7 +1,11 @@
 /* Dropdown + seção recolhível personalizados — identidade dark/red ALPHA.
    Um só visual para toda seleção/seção do app (nada de <select> nativo). */
-.dd { position: relative; display: inline-flex; max-width: 100%; }
+.dd { position: relative; display: inline-flex; max-width: 100%; min-width: 0; }
 .dd-botao {
+  /* preenche a largura que o pai der ao .dd (ex.: coluna fixa das
+     Configurações): sem isto cada dropdown media o próprio rótulo e a
+     fileira ficava desalinhada, um largo e outro estreito. */
+  flex: 1 1 auto; min-width: 0;
   display: inline-flex; align-items: center; gap: 8px; min-height: 48px;
   padding: 10px 14px; border-radius: 14px; cursor: pointer;
   background: var(--surface-2, #1b1b1f); color: var(--text, #f4f4f5);
@@ -11,12 +15,17 @@
 .dd-botao:hover { border-color: rgba(255,59,48,.55); }
 .dd-botao:focus-visible { outline: 2px solid var(--red, #ff3b30); outline-offset: 2px; }
 .dd-botao:disabled { opacity: .5; cursor: not-allowed; }
-.dd-valor { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dd-seta { margin-left: auto; color: var(--red, #ff3b30); transition: transform .18s ease; }
+.dd-valor { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-seta { flex: none; margin-left: auto; color: var(--red, #ff3b30); transition: transform .18s ease; }
 .dd-botao[aria-expanded="true"] .dd-seta { transform: rotate(180deg); }
 .dd-lista {
   position: absolute; z-index: 90; top: calc(100% + 6px); left: 0;
-  min-width: min(280px, 86vw); max-height: min(320px, 52dvh); overflow: auto;
+  /* nunca mais larga que a tela nem mais estreita que o botão; o teto
+     antigo (280px fixos) fazia a lista passar do controle e da borda
+     direita no mobile. Quem alinha à direita usa .dd-lista via pai. */
+  min-width: 100%; width: max-content;
+  max-width: min(320px, calc(100vw - 24px));
+  max-height: min(320px, 52dvh); overflow: auto;
   display: flex; flex-direction: column; padding: 6px; border-radius: 16px;
   background: #17171b; border: 1px solid rgba(255,255,255,.14);
   box-shadow: 0 18px 44px rgba(0,0,0,.55);
@@ -32,7 +41,7 @@
 .dd-opcao.foco, .dd-opcao:hover { background: rgba(255,255,255,.07); }
 .dd-opcao.on { background: rgba(255,59,48,.14); }
 .dd-opcao:disabled { opacity: .45; cursor: not-allowed; }
-.dd-opcao-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dd-opcao-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: break-word; }
 .dd-opcao-txt small { color: var(--muted, #a1a1aa); font-size: 12.5px; }
 .dd-check { margin-left: auto; color: var(--red, #ff3b30); font-weight: 700; }
 
@@ -43,8 +52,14 @@
   color: var(--text, #f4f4f5); font: inherit; font-size: 15.5px; font-weight: 600; text-align: left;
 }
 .secao-dd-topo:focus-visible { outline: 2px solid var(--red, #ff3b30); outline-offset: -2px; }
-.secao-dd-cont { margin-left: auto; color: var(--muted, #a1a1aa); font-size: 13px; font-weight: 500; }
-.secao-dd-seta { color: var(--red, #ff3b30); transition: transform .18s ease; }
+/* título ocupa o meio e trunca sozinho; contador e seta ficam fixos à
+   direita, na mesma linha em todas as seções */
+.secao-dd-topo > span:first-child {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.secao-dd-cont { flex: none; margin-left: auto; color: var(--muted, #a1a1aa); font-size: 13px; font-weight: 500; }
+.secao-dd-seta { flex: none; color: var(--red, #ff3b30); transition: transform .18s ease; }
 .secao-dd-cont + .secao-dd-seta { margin-left: 0; }
 .secao-dd-topo > .secao-dd-seta:last-child { margin-left: auto; }
 .secao-dd-cont ~ .secao-dd-seta { margin-left: 0; }

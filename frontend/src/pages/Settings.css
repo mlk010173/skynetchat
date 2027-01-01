@@ -1,0 +1,33 @@
+/* Configurações (prints mobile): lista agrupada estilo app.
+   Antes cada <label> era texto solto + dropdown inline medindo o próprio
+   rótulo ("Escuro" estreito, "Desativadas" largo, Inteligência solto),
+   então os controles não alinhavam entre si nem com as seções.
+   Agora: seção empilhada com respiro, linha = rótulo à esquerda e
+   controle numa coluna fixa à direita, mesma largura em todas as linhas. */
+
+.config-secoes { display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
+
+.config-linha {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; min-height: 56px; padding: 4px 6px;
+}
+.config-linha + .config-linha { border-top: 1px solid rgba(255, 255, 255, .06); }
+.config-rotulo {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 15px; color: var(--text, #f4f4f5);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* coluna do controle: largura única p/ Tema, Notificações e Inteligência */
+.config-dd { flex: 0 0 168px; width: 168px; max-width: 52vw; }
+/* a lista abre alinhada à borda direita do controle e com a largura dele:
+   não passa da tela nem fica mais larga que o botão que a abriu */
+.config-dd .dd-lista { left: auto; right: 0; width: 100%; min-width: 0; }
+
+.config-dica { margin: 2px 6px 6px; }
+.config-status { margin: 14px 2px 0; }
+
+/* telas bem estreitas: controle encolhe junto, sem espremer o rótulo */
+@media (max-width: 380px) {
+  .config-dd { flex-basis: 148px; width: 148px; }
+  .config-rotulo { font-size: 14.5px; }
+}

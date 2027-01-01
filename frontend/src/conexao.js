@@ -277,3 +277,44 @@ export function imagemDeResposta(d) {
 export function estaOnline() {
   return typeof navigator === "undefined" ? true : navigator.onLine !== false;
 }
+
+/**
+ * Quais Edge Functions aceitam o header de correlação `x-execucao-id` no
+ * CORS (preflight). Mandar o header para uma função que não o libera faz o
+ * NAVEGADOR barrar a requisição inteira antes de ela sair — o fetch só
+ * devolve TypeError genérico e a tela mostrava "Sem conexão com o
+ * servidor" com o servidor no ar (foi o bug do cartão "Autorizar e
+ * executar": api("permissoes…") nunca chegava ao backend).
+ * Conferido ao vivo em 2027-01-01 (OPTIONS): chat/conversations/memorias
+ * liberam; permissoes/imagem/models/agent/skills/status NÃO liberavam.
+ * permissoes/imagem já foram corrigidas no código, mas só entram aqui
+ * depois do deploy delas — até lá, não mandar é o que faz funcionar.
+ */
+const FUNCOES_COM_EXECUCAO_ID = new Set(["chat", "conversations", "memorias"]);
+
+export function funcaoAceitaExecucaoId(path) {
+  const nome = String(path ?? "").split(/[/?#]/)[0].trim().toLowerCase();
+  return FUNCOES_COM_EXECUCAO_ID.has(nome);
+}
+
+/**
+ * Erro honesto de uma chamada api(): distingue timeout, rede/bloqueio do
+ * navegador e recusa HTTP com status — sem mascarar tudo como
+ * "Sem conexão". O fetch do navegador não separa CORS de queda de rede
+ * (ambos TypeError), então a mensagem diz exatamente isso.
+ */
+export function erroDeChamadaApi(path, { status = null, timeout = false, detalhe = "" } = {}) {
+  const funcao = String(path ?? "").split(/[/?#]/)[0] || "servidor";
+  if (timeout) {
+    const msg = `O servidor demorou demais para responder (${funcao}). Tente de novo.`;
+    return { ok: false, codigo: "timeout", error: msg, erro: msg };
+  }
+  if (status) {
+    const msg = detalhe
+      ? `${detalhe} (HTTP ${status})`
+      : `O servidor recusou o pedido em ${funcao} (HTTP ${status}).`;
+    return { ok: false, codigo: "http", status, error: msg, erro: msg };
+  }
+  const msg = `Não consegui falar com o servidor (${funcao}): sem rede ou o navegador bloqueou a chamada. Verifique a conexão e tente de novo.`;
+  return { ok: false, codigo: "sem_conexao", error: msg, erro: msg };
+}

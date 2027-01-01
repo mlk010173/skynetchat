@@ -21,6 +21,8 @@ import {
 import {
   decidirTrocaEmail,
   formatarCodigo12,
+  respostaConfirmacaoEmail,
+  respostaErroConfirmacaoEmail,
   respostaMudancaAdmin,
   rotacaoPendente,
   validarMudancaAdmin,
@@ -715,10 +717,24 @@ Deno.serve(async (req) => {
           aviso: "Este e-mail já é o seu e-mail de recuperação verificado.",
         });
       }
+      // Só e-mail já VERIFICADO em outra conta bloqueia o envio, e a
+      // comparação é sem caixa (ilike escapado: _ e % do e-mail não são
+      // curingas) — antes, outra conta com o e-mail gravado em caixa
+      // mista passava aqui e só quebrava na confirmação. E-mail apenas
+      // gravado (não verificado) em outra conta NÃO bloqueia: quem
+      // provar a caixa com o código de 8 dígitos fica com ele (a RPC
+      // libera a reivindicação não verificada na confirmação).
+      const padraoEmail = email.replace(/[\\%_]/g, "\\$&");
       const { data: emUso } = await svc.from("accounts").select("id")
-        .eq("recovery_email", email).eq("recovery_email_verified", true)
+        .ilike("recovery_email", padraoEmail).eq("recovery_email_verified", true)
         .neq("id", conta.id).limit(1).maybeSingle();
-      if (emUso) return json({ ok: false, error: "Não foi possível usar este e-mail." }, 409);
+      if (emUso) {
+        return json({
+          ok: false,
+          codigo: "email_in_use",
+          error: "Este e-mail já está verificado em outra conta e não pode ser usado aqui. Use outro e-mail ou entre na conta antiga.",
+        }, 409);
+      }
 
       const codigo = novoCodigoVerificacao();
       const codeHash = await hashCodigoVerificacao(conta.id, email, codigo);
@@ -785,13 +801,18 @@ Deno.serve(async (req) => {
         p_email: email,
         p_code_hash: codeHash,
       });
-      if (error) return json({ ok: false, error: "Não foi possível confirmar o código." }, 500);
-      if (status === "verified") return json({ ok: true, verified: true, email });
-      if (status === "expired") return json({ ok: false, error: "Código expirado. Solicite outro." }, 410);
-      if (status === "locked") return json({ ok: false, error: "Limite de tentativas atingido. Solicite outro código." }, 429);
-      if (status === "email_in_use") return json({ ok: false, error: "Não foi possível usar este e-mail." }, 409);
-      if (status === "email_changed") return json({ ok: false, error: "O e-mail foi alterado. Solicite um novo código." }, 409);
-      return json({ ok: false, error: "Código inválido ou inexistente." }, 400);
+      if (error) {
+        // Só o SQLSTATE no log: message/detail do banco podem conter o
+        // e-mail. 23505 = colisão com o índice único de recovery_email
+        // (outra conta detém o e-mail) e vira recusa honesta, não 500
+        // genérico que faz redigitar o código certo em loop.
+        console.error("recovery-email-verify rpc erro", error.code ?? "sem_codigo");
+        const r = respostaErroConfirmacaoEmail(error);
+        return json({ ok: false, codigo: r.codigo, error: r.erro }, r.http);
+      }
+      const r = respostaConfirmacaoEmail(String(status ?? ""));
+      if (r.codigo === "verified") return json({ ok: true, verified: true, email, codigo: r.codigo });
+      return json({ ok: false, codigo: r.codigo, error: r.erro }, r.http);
     }
 
     // ---- novo código de segurança ----

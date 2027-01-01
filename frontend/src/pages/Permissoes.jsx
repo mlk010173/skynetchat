@@ -4,6 +4,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib.js";
 import EstadoVazio from "../components/EstadoVazio.jsx";
 import { IconTools } from "../components/Icons.jsx";
+import { resumoLegivel } from "../permissao-fluxo.js";
 
 const TEXTOS = {
   livre: { titulo: "Livre", desc: "roda sem perguntar", cor: "livre" },
@@ -115,7 +116,7 @@ export default function Permissoes() {
             <div key={p.id} className="pedido">
               <div>
                 <strong>{p.ferramenta}</strong>
-                <span>{p.resumo || "sem detalhe"}</span>
+                <span>{p.resumo ? resumoLegivel(p) : "sem detalhe"}</span>
               </div>
               {p.estado === "pendente" ? (
                 <div className="pedido-acoes">

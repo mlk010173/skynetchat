@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cacheSWR, esperaBackoff, fetchComTimeout, imagemDeResposta, lerChunkComOciosidade, limparCacheSWR } from "./conexao.js";
+import { cacheSWR, erroDeChamadaApi, esperaBackoff, fetchComTimeout, funcaoAceitaExecucaoId, imagemDeResposta, lerChunkComOciosidade, limparCacheSWR } from "./conexao.js";
 
 const semEspera = async () => {};
 const resposta = (status, corpo = {}) => ({
@@ -144,5 +144,34 @@ describe("esperaBackoff (reconexão do stream)", () => {
     expect(esperaBackoff(2, semJitter)).toBe(4800);
     expect(esperaBackoff(10, semJitter)).toBe(8000); // teto
     expect(esperaBackoff(0, { baseMs: 1200, aleatorio: () => 1 })).toBe(1450);
+  });
+});
+
+describe("x-execucao-id x CORS (bug do cartão Autorizar)", () => {
+  it("só manda correlação onde o preflight libera o header", () => {
+    // liberam (conferido ao vivo): chat/conversations/memorias
+    expect(funcaoAceitaExecucaoId("conversations")).toBe(true);
+    expect(funcaoAceitaExecucaoId("memorias")).toBe(true);
+    // NÃO liberavam no deploy: mandar barrava a chamada no navegador
+    expect(funcaoAceitaExecucaoId("permissoes?action=decidir")).toBe(false);
+    expect(funcaoAceitaExecucaoId("imagem")).toBe(false);
+    expect(funcaoAceitaExecucaoId("models")).toBe(false);
+    expect(funcaoAceitaExecucaoId("agent")).toBe(false);
+    expect(funcaoAceitaExecucaoId("")).toBe(false);
+    expect(funcaoAceitaExecucaoId(null)).toBe(false);
+  });
+
+  it("erro honesto: rede, timeout e HTTP são mensagens/códigos distintos", () => {
+    const rede = erroDeChamadaApi("permissoes?action=decidir");
+    expect(rede.codigo).toBe("sem_conexao");
+    expect(rede.error).toContain("permissoes");
+    expect(rede.error).not.toBe("Sem conexão com o servidor. Tente de novo.");
+    const timeout = erroDeChamadaApi("imagem", { timeout: true });
+    expect(timeout.codigo).toBe("timeout");
+    expect(timeout.error).toContain("demorou demais");
+    const http = erroDeChamadaApi("permissoes?action=decidir", { status: 401, detalhe: "Entre na sua conta" });
+    expect(http).toMatchObject({ codigo: "http", status: 401 });
+    expect(http.error).toContain("HTTP 401");
+    expect(erroDeChamadaApi("imagem", { status: 503 }).error).toContain("HTTP 503");
   });
 });

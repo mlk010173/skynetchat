@@ -56,7 +56,7 @@ import {
   buscarMensagensConversa, criarControleGeracao, deveRestaurarConversa,
   guardarConversaAtiva, lerConversaAtiva,
 } from "../conversas.js";
-import { aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, rotuloBotaoDecisao } from "../permissao-fluxo.js";
+import { aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, resumoLegivel, rotuloBotaoDecisao } from "../permissao-fluxo.js";
 import { atualizarMensagemImagem } from "../imagem-estado.js";
 import ImagemGeracao from "../components/ImagemGeracao.jsx";
 import { criarCoalescedor } from "../coalescer.js";
@@ -1938,7 +1938,7 @@ export default function Home() {
           <Simbolo tamanho={17} cor="var(--red)" />
           <Logotipo tamanho={17} />
           <span className="m-brand-tag">{rotuloInteligencia}</span>
-          <span className={`topbar-estado topbar-estado-movel ${estadoCabecalho.classe}`} role="status">
+          <span className={`topbar-estado topbar-estado-movel ${estadoCabecalho.classe}`} role="status" title={estadoCabecalho.rotulo}>
             <i aria-hidden="true" /><span>{estadoCabecalho.rotulo}</span>
           </span>
         </div>
@@ -2290,7 +2290,7 @@ export default function Home() {
                           <strong>{estadoPerm === "autorizado" ? "Autorizado" : estadoPerm === "negado" ? "Pedido negado" : "Autorização necessária"}</strong>
                           <span>{message.permissao.rotulo || message.permissao.ferramenta}</span>
                         </div>
-                        <p>{message.permissao.resumo || "o SKYNET quer executar esta ação"}</p>
+                        <p>{resumoLegivel(message.permissao)}</p>
                         {estadoPerm === "sem-id" && (
                           <p className="perm-erro" role="alert">Não consegui registrar este pedido no servidor, então não há o que autorizar aqui. Peça de novo no chat.</p>
                         )}

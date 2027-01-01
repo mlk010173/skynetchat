@@ -85,3 +85,29 @@ export function aplicarTransicao(messages, pedidoId, transicao, erro = null, esc
 export function destinoRetomada({ ocupado }) {
   return ocupado ? "enfileirar" : "retomar-agora";
 }
+
+/**
+ * Resumo legível do cartão, mesmo para pedido gravado antes da correção
+ * do backend (`Gerar imagem: {"prompt":"Lua roxa"}`): extrai o campo
+ * humano do JSON legado em vez de mostrar o JSON cru. Resumo já humano
+ * passa intacto; sem campo legível, cai no rótulo da ferramenta.
+ */
+const CAMPOS_LEGIVEIS = ["prompt", "consulta", "query", "titulo", "pedido", "texto", "nome", "url", "cidade", "expressao", "cmd", "alvo", "ferramenta"];
+const PREFIXO_LEGIVEL = { prompt: "imagem", cmd: "comando", consulta: "pesquisa", url: "página", cidade: "clima em" };
+
+export function resumoLegivel(perm) {
+  const bruto = String(perm?.resumo ?? "").replace(/\s+/g, " ").trim();
+  const rotulo = String(perm?.rotulo || perm?.ferramenta || "esta ação");
+  if (!bruto) return "o SKYNET quer executar esta ação";
+  const inicioJson = bruto.indexOf("{");
+  if (inicioJson < 0) return bruto;
+  try {
+    const dados = JSON.parse(bruto.slice(inicioJson));
+    for (const campo of CAMPOS_LEGIVEIS) {
+      const valor = String(dados?.[campo] ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+      if (valor) return `${PREFIXO_LEGIVEL[campo] ?? rotulo}: ${valor}`;
+    }
+  } catch { /* JSON truncado/ilegível: não mostrar cru */ }
+  const antes = bruto.slice(0, inicioJson).replace(/[:\-–]\s*$/, "").trim();
+  return antes || rotulo;
+}

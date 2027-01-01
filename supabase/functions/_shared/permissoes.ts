@@ -9,7 +9,7 @@ import {
 import { politicaEfetiva } from "./politica.ts";
 import { modoDaConta, type ModoConta } from "./plano.ts";
 
-export { aplicarPiso, PADROES, pisoPolitica, ROTULOS } from "./politica.ts";
+export { aplicarPiso, PADROES, pisoPolitica, resumoHumanoPedido, ROTULOS } from "./politica.ts";
 export { modoDaConta };
 export type { ModoConta, Politica };
 

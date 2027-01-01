@@ -11,7 +11,11 @@ import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, x-api-key, x-session, content-type, x-client-info",
+  // x-execucao-id/x-request-id: o api() do frontend manda correlação; sem
+  // liberar aqui o preflight do navegador barrava o POST inteiro (o cartão
+  // "Autorizar e executar" morria em "Sem conexão com o servidor").
+  "Access-Control-Allow-Headers": "authorization, apikey, x-api-key, x-session, content-type, x-client-info, x-execucao-id, x-request-id",
+  "Access-Control-Expose-Headers": "x-execucao-id",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 

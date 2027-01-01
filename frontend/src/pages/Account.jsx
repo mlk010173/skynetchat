@@ -158,6 +158,16 @@ export default function Account() {
       setSaved("e-mail verificado — recuperacao por e-mail liberada");
     } else {
       setErro(d?.error || "Codigo invalido.");
+      // Status terminais: o código digitado não confirma mais (expirou,
+      // travou, não há pendência ou o e-mail pendente mudou). Limpa o
+      // campo e a pendência para a tela não mandar redigitar o mesmo
+      // código — o caminho é "SALVAR E ENVIAR CÓDIGO" de novo. Em
+      // 'invalid'/'email_in_use'/'erro_interno' a pendência continua.
+      if (["expired", "locked", "not_found", "email_changed"].includes(d?.codigo)) {
+        setCode8("");
+        setCodigoEnviado(false);
+        setPendenteEmail("");
+      }
     }
   }
 
@@ -294,6 +304,7 @@ export default function Account() {
                   value={code8}
                   onChange={(e) => setCode8(e.target.value.replace(/\D/g, "").slice(0, 8))}
                   inputMode="numeric"
+                  autoComplete="one-time-code"
                   maxLength={8}
                   placeholder="00000000"
                   aria-label="Código de verificação de 8 dígitos"

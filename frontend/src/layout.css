@@ -205,8 +205,10 @@
 /* mobile: o estado continua visivel ao lado da marca (topbar-ctx e >=900px) */
 .topbar-estado-movel { display: none; }
 @media (max-width: 899px) {
-  .topbar-estado-movel { display: inline-flex; max-width: 34vw; }
-  .topbar-estado-movel span { overflow: hidden; text-overflow: ellipsis; }
+  /* sem truncar: "aguardando autorização" quebra em duas linhas em vez de
+     virar "aguardando…" cortado no topo (print do bug de autorização) */
+  .topbar-estado-movel { display: inline-flex; max-width: 46vw; white-space: normal; }
+  .topbar-estado-movel span { overflow: visible; text-overflow: clip; white-space: normal; text-align: center; line-height: 1.15; }
 }
 @media (prefers-reduced-motion: reduce) {
   .topbar-estado.processando i { animation: none; }
@@ -436,8 +438,39 @@
 @media (max-width: 640px) {
   .m-brand { flex-direction: column; gap: 2px; }
   .m-brand-tag { display: none; }
-  .topbar-estado-movel { max-width: 30vw; font-size: 10.5px; line-height: 1.2; }
+  .topbar-estado-movel { max-width: calc(100vw - 176px); font-size: 10.5px; line-height: 1.2; }
 }
 @media (max-width: 380px) {
-  .topbar-estado-movel { max-width: 26vw; }
+  .topbar-estado-movel { max-width: calc(100vw - 168px); font-size: 10px; }
 }
+
+/* ============================================================================
+   Frente 3 (prints mobile 2027-01-01): ações da mensagem, estado do header.
+   Causa da quebra letra a letra ("copia r"): .bubble tem
+   overflow-wrap:anywhere (acima), que é herdado pelos botões e reduz o
+   min-content do rótulo a 1 caractere; com flex-shrink padrão a fileira
+   espremia cada botão em vez de rolar. Correção: rótulo nunca quebra,
+   botão não encolhe e a fileira rola na horizontal se faltar largura.
+   ========================================================================== */
+.bubble-actions { flex-wrap: nowrap; min-width: 0; max-width: 100%; }
+.bubble-actions .worked { flex: none; white-space: nowrap; }
+.acoes-msg {
+  flex: 1 1 auto; min-width: 0; max-width: 100%;
+  flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+  -webkit-overflow-scrolling: touch; scrollbar-width: none;
+}
+.acoes-msg::-webkit-scrollbar { display: none; }
+.acoes-msg button, .bubble-actions > button {
+  flex: 0 0 auto; white-space: nowrap;
+  overflow-wrap: normal; word-break: normal; hyphens: none;
+}
+.acoes-voto { flex: 0 0 auto; flex-wrap: nowrap; }
+
+/* controle desativado não pode parecer ativo/clicável (prints: itens
+   inativos visíveis com o mesmo peso dos ativos). Continua visível e
+   rotulado — só perde destaque e o cursor de clique. */
+button:disabled, .dd-botao:disabled, .dd-opcao:disabled {
+  cursor: not-allowed;
+}
+.dd-botao:disabled:hover { border-color: var(--border, rgba(255,255,255,.12)); }
+.dd-opcao:disabled:hover { background: transparent; }

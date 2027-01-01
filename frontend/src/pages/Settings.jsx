@@ -5,6 +5,7 @@ import { getSession, supabase } from "../lib.js";
 import { MODOS_INTELIGENCIA, lerModoInteligencia, salvarModoInteligencia } from "../inteligencia.js";
 import { gravarLocal } from "../consentimento.js";
 import Dropdown, { SecaoDropdown } from "../components/Dropdown.jsx";
+import "./Settings.css";
 
 /** /settings — preferências reais persistidas no servidor (user_settings). */
 export default function Settings() {
@@ -52,38 +53,44 @@ export default function Settings() {
 
   return (
     <AuthShell title="CONFIGURAÇÕES" links={<Link to="/">VOLTAR AO CHAT</Link>}>
-      <SecaoDropdown titulo="Geral" abertoInicial>
-        <label>Tema de fundo{" "}
-          <Dropdown ariaLabel="Tema de fundo" value={theme} onChange={trocarTema}
-            opcoes={[{ value: "black", label: "Escuro" }, { value: "white", label: "Claro" }]} />
-        </label>
-        <label>Notificações{" "}
-          <Dropdown ariaLabel="Notificações" value={notifs ? "on" : "off"}
-            onChange={(v) => { const on = v === "on"; setNotifs(on); persist({ notifications_enabled: on }); }}
-            opcoes={[{ value: "on", label: "Ativadas" }, { value: "off", label: "Desativadas" }]} />
-        </label>
-      </SecaoDropdown>
+      <div className="config-secoes">
+        <SecaoDropdown titulo="Geral" abertoInicial>
+          <label className="config-linha">
+            <span className="config-rotulo">Tema de fundo</span>
+            <Dropdown className="config-dd" ariaLabel="Tema de fundo" value={theme} onChange={trocarTema}
+              opcoes={[{ value: "black", label: "Escuro" }, { value: "white", label: "Claro" }]} />
+          </label>
+          <label className="config-linha">
+            <span className="config-rotulo">Notificações</span>
+            <Dropdown className="config-dd" ariaLabel="Notificações" value={notifs ? "on" : "off"}
+              onChange={(v) => { const on = v === "on"; setNotifs(on); persist({ notifications_enabled: on }); }}
+              opcoes={[{ value: "on", label: "Ativadas" }, { value: "off", label: "Desativadas" }]} />
+          </label>
+        </SecaoDropdown>
 
-      <SecaoDropdown titulo="Inteligência">
-        <Dropdown ariaLabel="Modo de inteligência" value={inteligencia}
-          onChange={(v) => setInteligencia(salvarModoInteligencia(v))}
-          opcoes={MODOS_INTELIGENCIA.map((m) => ({ value: m.id, label: m.rotulo, desc: m.desc }))} />
-        <p className="hint">A preferência vale para o chat neste navegador e é enviada ao servidor a cada pedido.</p>
-      </SecaoDropdown>
+        <SecaoDropdown titulo="Inteligência">
+          <label className="config-linha">
+            <span className="config-rotulo">Modo</span>
+            <Dropdown className="config-dd" ariaLabel="Modo de inteligência" value={inteligencia}
+              onChange={(v) => setInteligencia(salvarModoInteligencia(v))}
+              opcoes={MODOS_INTELIGENCIA.map((m) => ({ value: m.id, label: m.rotulo, desc: m.desc }))} />
+          </label>
+          <p className="hint config-dica">A preferência vale para o chat neste navegador e é enviada ao servidor a cada pedido.</p>
+        </SecaoDropdown>
 
-
-      <SecaoDropdown titulo="Conta e painel">
-        <Link className="drawer-item plain" to="/account"><span className="di-title">Minha conta</span></Link>
-        <Link className="drawer-item plain" to="/dashboard"><span className="di-title">Meu painel</span></Link>
-        <Link className="drawer-item plain" to="/permissoes"><span className="di-title">Permissões do agente</span></Link>
-      </SecaoDropdown>
-      <SecaoDropdown titulo="Privacidade e ajuda">
-        <Link className="drawer-item plain" to="/privacidade"><span className="di-title">Privacidade</span></Link>
-        <Link className="drawer-item plain" to="/cookies"><span className="di-title">Cookies</span></Link>
-        <Link className="drawer-item plain" to="/terms"><span className="di-title">Termos</span></Link>
-      </SecaoDropdown>
-      {status && <p className="hint">{status}</p>}
-      <p className="hint">Preferências salvas no servidor e sincronizadas entre dispositivos.</p>
+        <SecaoDropdown titulo="Conta e painel">
+          <Link className="drawer-item plain" to="/account"><span className="di-title">Minha conta</span></Link>
+          <Link className="drawer-item plain" to="/dashboard"><span className="di-title">Meu painel</span></Link>
+          <Link className="drawer-item plain" to="/permissoes"><span className="di-title">Permissões do agente</span></Link>
+        </SecaoDropdown>
+        <SecaoDropdown titulo="Privacidade e ajuda">
+          <Link className="drawer-item plain" to="/privacidade"><span className="di-title">Privacidade</span></Link>
+          <Link className="drawer-item plain" to="/cookies"><span className="di-title">Cookies</span></Link>
+          <Link className="drawer-item plain" to="/terms"><span className="di-title">Termos</span></Link>
+        </SecaoDropdown>
+      </div>
+      {status && <p className="hint config-status">{status}</p>}
+      <p className="hint config-status">Preferências salvas no servidor e sincronizadas entre dispositivos.</p>
     </AuthShell>
   );
 }

@@ -17,7 +17,7 @@ import { infraTudo } from "../_shared/infra.ts";
 import { negacaoAvancado, podeAvancado, recursoDaFerramenta } from "../_shared/plano.ts";
 import { donoUnicoMemoria, emailsAdmin } from "../_shared/identidade.ts";
 import {
-  politicaDa, pedirAutorizacao, autorizacaoVale, PADROES, ROTULOS as ROTULOS_PERM,
+  politicaDa, pedirAutorizacao, autorizacaoVale, PADROES, resumoHumanoPedido, ROTULOS as ROTULOS_PERM,
   pareceAprovacao, pedidoParaContinuar, pedidoPorId, marcarContinuado,
 } from "../_shared/permissoes.ts";
 import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
@@ -2385,7 +2385,8 @@ Deno.serve(async (req) => {
             ferramenta: "retomando",
             titulo: "Retomando o que eu estava fazendo",
             estado: "concluida",
-            detalhe: `${ROTULOS_PERM[retomada.ferramenta] ?? retomada.ferramenta}: ${retomada.resumo || retomada.texto.slice(0, 80)}`,
+            // recalcula do payload: resumo gravado antes da correção pode ser JSON cru
+            detalhe: resumoHumanoPedido(retomada.ferramenta, retomada.payload),
           });
         }
 
@@ -2419,15 +2420,8 @@ Deno.serve(async (req) => {
         }
 
         let permissaoPendente: { id: string | null; ferramenta: string; rotulo: string; resumo: string } | null = null;
-        const resumoPedido = (t: DetectedTool) => {
-          const p: any = t.payload ?? {};
-          if (t.name === "terminal") return `comando: ${String(p.cmd ?? "").slice(0, 160)}`;
-          if (t.name === "deploy") return `deploy em ${String(p.alvo ?? "render/vercel")}`;
-          if (t.name === "arquivo") return `arquivo ${String(p.nome ?? p.pedido ?? "").slice(0, 100)}`;
-          if (t.name === "widget") return `widget ${String(p.pedido ?? p.tipo ?? "").slice(0, 100)}`;
-          if (t.name === "mcp") return `MCP ${String(p.ferramenta ?? "skynet_status")}`;
-          return `${ROTULOS_PERM[t.name] ?? t.name}: ${JSON.stringify(p).slice(0, 120)}`;
-        };
+        // texto humano, nunca JSON do payload (era `Gerar imagem: {"prompt":…}`)
+        const resumoPedido = (t: DetectedTool) => resumoHumanoPedido(t.name, t.payload);
 
         for (const tool of toolsToRun) {
           if (streamCancelado) break; // não começa ferramenta nova após cancelar

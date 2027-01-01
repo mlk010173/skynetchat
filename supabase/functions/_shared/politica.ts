@@ -180,3 +180,49 @@ export function escolhaPermitida(
   }
   return { ok: true };
 }
+
+/**
+ * Resumo HUMANO do pedido de autorização (cartão + texto do chat + painel).
+ * Nunca JSON do payload: antes o fallback era
+ * `Gerar imagem: {"prompt":"Lua roxa"}` na cara do usuário. Só campos
+ * legíveis entram, um por vez, com teto; sem campo legível, só o rótulo.
+ */
+const CAMPOS_RESUMO: Record<string, [string, string]> = {
+  // ferramenta -> [campo do payload, prefixo legível]
+  imagem: ["prompt", "imagem"],
+  terminal: ["cmd", "comando"],
+  sandbox: ["cmd", "comando no sandbox"],
+  deploy: ["alvo", "deploy em"],
+  arquivo: ["nome", "arquivo"],
+  widget: ["pedido", "widget"],
+  mcp: ["ferramenta", "MCP"],
+  web_pesquisar: ["consulta", "pesquisa"],
+  abrir: ["url", "página"],
+  navegar: ["url", "página"],
+  print: ["alvo", "captura de"],
+  clima: ["cidade", "clima em"],
+  calcular: ["expressao", "cálculo"],
+  lembrete: ["titulo", "lembrete"],
+  midia: ["titulo", "mídia"],
+  memoria: ["chave", "memória"],
+  habilidade: ["pedido", "habilidade"],
+};
+const CAMPOS_GENERICOS = ["prompt", "consulta", "query", "titulo", "pedido", "texto", "nome", "url", "cidade", "expressao", "cmd", "alvo", "ferramenta"];
+
+export function resumoHumanoPedido(ferramenta: string, payload: unknown): string {
+  const p = (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  const limpo = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
+  const especifico = CAMPOS_RESUMO[ferramenta];
+  if (especifico) {
+    const valor = limpo(p[especifico[0]]) || (ferramenta === "arquivo" ? limpo(p.pedido) : "")
+      || (ferramenta === "widget" ? limpo(p.tipo) : "")
+      || (ferramenta === "deploy" ? "render/vercel" : "")
+      || (ferramenta === "mcp" ? "skynet_status" : "");
+    if (valor) return `${especifico[1]}: ${valor}`;
+  }
+  for (const campo of CAMPOS_GENERICOS) {
+    const valor = limpo(p[campo]);
+    if (valor) return `${ROTULOS[ferramenta] ?? ferramenta}: ${valor}`;
+  }
+  return ROTULOS[ferramenta] ?? ferramenta;
+}
