@@ -29,11 +29,13 @@
 var API = "https://rkgwhhtenfozdwzpvxjj.supabase.co/functions/v1/manutencao";
 var ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA"; // chave anon pública (RLS protege), igual ao bundle
 function fmt(iso){ var d=new Date(iso); return isNaN(d)?null:d.toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}); }
+var emVoo=false;
 async function verificar(){
+  if(emVoo||document.visibilityState==="hidden")return; emVoo=true;
   var estado=document.getElementById("estado");
   estado.textContent="Verificando…";
   try{
-    var r=await fetch(API,{headers:{apikey:ANON,accept:"application/json"},cache:"no-store"});
+    var r=await fetch(API,{headers:{apikey:ANON,accept:"application/json"},cache:"no-store",signal:(window.AbortSignal&&AbortSignal.timeout)?AbortSignal.timeout(8000):undefined});
     var c=await r.json();
     if(!c || c.medido!==true || !c.modo){
       document.getElementById("mensagem").textContent="Estado do servidor não medido/indisponível agora. Tente de novo em instantes.";
@@ -43,6 +45,7 @@ async function verificar(){
       document.getElementById("mensagem").textContent="A manutenção acabou. Você já pode voltar ao SKYNETchat.";
       document.getElementById("previsao").textContent="";
     } else {
+      document.getElementById("titulo").textContent=c.modo==="degradado"?"Serviço degradado":c.modo==="somente_leitura"?"Somente leitura":"Manutenção em andamento";
       document.getElementById("mensagem").textContent=c.mensagem||"O SKYNETchat está em manutenção agora. Suas conversas e dados continuam guardados.";
       var p=c.previsao_retorno?fmt(c.previsao_retorno):null;
       document.getElementById("previsao").textContent=p?("Previsão de retorno informada pelo servidor: "+p+"."):"Previsão de retorno: não informada pelo servidor.";
@@ -50,7 +53,7 @@ async function verificar(){
     estado.textContent="Última verificação às "+new Date().toLocaleTimeString("pt-BR")+". Nova verificação automática em 30s.";
   }catch(e){
     estado.textContent="Não foi possível alcançar o servidor. Nova verificação automática em 30s.";
-  }
+  }finally{emVoo=false;}
 }
 document.getElementById("verificar").addEventListener("click",verificar);
 verificar(); setInterval(verificar,30000);

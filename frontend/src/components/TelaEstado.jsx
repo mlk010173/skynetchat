@@ -1,6 +1,6 @@
 // Apresentação pura das telas de estado (sem auth/rede): recebe o estado
 // real já medido por PortaoManutencao (TelasManutencao.jsx).
-import { formatarDataHora, formatarHora } from "../manutencao.js";
+import { formatarDataHora, formatarHora, tempoRestanteTexto } from "../manutencao.js";
 import "./TelasManutencao.css";
 
 const TEXTOS = {
@@ -52,13 +52,15 @@ function ListaComponentes({ componentes }) {
 /** Apresentação pura (testável): recebe o estado real já medido. */
 export function TelaEstado({
   tela, status = null, verificando = false, ultimo = null, segundosProxima = null,
-  podeBypass = false, onVerificar, onBypass, onSairBypass,
+  podeBypass = false, onVerificar, onBypass, onSairBypass, agoraMs = Date.now(),
 }) {
   const texto = TEXTOS[tela];
   if (!texto) return null;
   const bloqueia = tela === "manutencao";
   const inicio = formatarDataHora(status?.inicio);
   const previsao = formatarDataHora(status?.previsaoFim);
+  const faltaInicio = tela === "programada" ? tempoRestanteTexto(status?.inicio, agoraMs) : null;
+  const faltaPrevisao = bloqueia ? tempoRestanteTexto(status?.previsaoFim, agoraMs) : null;
   const resultado = ultimo
     ? ultimo.ok
       ? `Última verificação às ${formatarHora(ultimo.em)} · resposta em ${ultimo.ms} ms${ultimo.status ? ` · modo ${ultimo.status.modo}` : " · modo não informado pelo servidor"}`
@@ -79,10 +81,10 @@ export function TelaEstado({
         <p id="tm-descricao">{status?.mensagem ?? texto.padrao}</p>
         {(inicio || status?.modo === "manutencao") && (
           <p className="tm-datas">
-            {inicio && <>Início: <strong>{inicio}</strong>. </>}
+            {inicio && <>Início: <strong>{inicio}</strong>{faltaInicio ? <> (começa em <strong>{faltaInicio}</strong>)</> : null}. </>}
             {status?.modo === "manutencao" && (
               previsao
-                ? <>Previsão de término informada pelo servidor: <strong>{previsao}</strong>.</>
+                ? <>Previsão de término informada pelo servidor: <strong>{previsao}</strong>{faltaPrevisao ? <> (faltam <strong>{faltaPrevisao}</strong>)</> : null}.</>
                 : <>Previsão de término: <strong>não informada pelo servidor</strong>.</>
             )}
           </p>
@@ -103,12 +105,13 @@ export function TelaEstado({
             </button>
           )}
         </div>
-        <p className="tm-resultado" role="status" aria-live="polite">
-          {verificando
-            ? "Verificando o estado real do servidor…"
-            : [resultado, segundosProxima != null && segundosProxima > 0
-                ? `Nova verificação automática em ${segundosProxima}s.`
-                : null].filter(Boolean).join(" ")}
+        <p className="tm-resultado">
+          <span role="status" aria-live="polite">
+            {verificando ? "Verificando o estado real do servidor…" : resultado}
+          </span>
+          {!verificando && segundosProxima != null && segundosProxima > 0 ? (
+            <span aria-hidden="true"> Nova verificação automática em {segundosProxima}s.</span>
+          ) : null}
         </p>
       </div>
     </section>

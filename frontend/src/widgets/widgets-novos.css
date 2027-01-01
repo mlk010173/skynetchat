@@ -323,9 +323,9 @@
 .wx-chat-linha { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin-top: 12px; }
 .wx-chat-campo { display: flex; flex-direction: column; gap: 4px; flex: 1 1 90px; min-width: 0; }
 .wx-chat-campo span { font-size: 11px; color: var(--wx-fg3); }
-.wx-chat-campo input, .wx-chat-campo select { min-height: 40px; width: 100%; padding: 0 10px; border-radius: 8px;
+.wx-chat-campo input, .wx-chat-campo select { min-height: 48px; width: 100%; padding: 0 10px; border-radius: 8px;
   border: 1px solid var(--wx-line); background: var(--wx-surf2); }
-.wx-chat-inverter { width: 40px; height: 40px; flex: 0 0 auto; border-radius: 8px; cursor: pointer;
+.wx-chat-inverter { width: 48px; height: 48px; flex: 0 0 auto; border-radius: 8px; cursor: pointer;
   border: 1px solid var(--wx-line); background: var(--wx-surf2); }
 .wx-chat-inverter:disabled, .wx-chat .wx-btn:disabled { opacity: .55; cursor: progress; }
 .wx-chat-resultado { margin: 12px 0 0; font: 600 24px/1.15 var(--mono, monospace); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -333,15 +333,15 @@
 .wx-chat-data { margin: 4px 0 0; font-size: 13px; color: var(--wx-fg2); text-transform: capitalize; }
 .wx-chat-pe { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .wx-chat-pe span { font-size: 11px; color: var(--wx-fg3); overflow-wrap: anywhere; }
-.wx-chat-pe .wx-btn { min-height: 40px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+.wx-chat-pe .wx-btn { min-height: 48px; padding: 0 14px; border-radius: 8px; cursor: pointer;
   border: 1px solid var(--wx-line); background: var(--wx-surf2); color: var(--wx-fg); }
 .wx-chat-pe-clima { margin-top: 8px; }
-.wx-chat-pe-clima .wx-btn { min-height: 40px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+.wx-chat-pe-clima .wx-btn { min-height: 48px; padding: 0 14px; border-radius: 8px; cursor: pointer;
   border: 1px solid var(--sk-line, #262626); background: var(--sk-surface-2, #141414); color: var(--sk-fg, #f2f2f2); }
 .wx-chat-pe-clima span { font-size: 11px; color: var(--sk-fg-3, #8a8a8a); }
 .wx-chat-erro { margin-top: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .wx-chat-erro p, .wx-chat-erro-txt { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; margin: 0; font-size: 13px; color: var(--wx-fg2, var(--sk-fg-2, #b5b5b5)); }
-.wx-chat-erro .wx-btn { min-height: 40px; padding: 0 14px; border-radius: 8px; cursor: pointer;
+.wx-chat-erro .wx-btn { min-height: 48px; padding: 0 14px; border-radius: 8px; cursor: pointer;
   border: 1px solid var(--sk-line, #262626); background: var(--sk-surface-2, #141414); color: var(--sk-fg, #f2f2f2); }
 
 /* --- integração design20: alertas colapsáveis + widget minimizado --- */

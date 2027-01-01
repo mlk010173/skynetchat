@@ -1359,3 +1359,6 @@ button { font-family: inherit; color: inherit; }
 .clima-alertas-detalhe { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .clima-alertas-selo { color: #f2b03d; font-size: 11px; }
 .clima-abas-grupo { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; }
+
+@media (max-width:640px){.wg-card{grid-column:span 1 !important}}
+@media (min-width:641px) and (max-width:1024px){.wg-card{grid-column:span 2 !important}}

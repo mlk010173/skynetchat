@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buscarStatus, esperaPoll, normalizarStatus, telaDoEstado } from "./manutencao.js";
+import { buscarStatus, esperaPoll, normalizarStatus, telaDoEstado, tempoRestanteTexto } from "./manutencao.js";
 
 const AGORA = new Date("2026-12-31T18:30:00-03:00").getTime();
 
@@ -102,5 +102,16 @@ describe("buscarStatus (fetch real injetado só no teste)", () => {
       fetchImpl: async () => ({ ok: false, status: 500, json: async () => { throw new Error("html"); } }),
     });
     expect(http).toMatchObject({ ok: false, httpStatus: 500 });
+  });
+});
+
+describe("tempoRestanteTexto (contagem dinâmica honesta)", () => {
+  it("só com instante futuro válido; vencido/ausente = null", () => {
+    expect(tempoRestanteTexto(new Date(AGORA + 45000), AGORA)).toBe("45 s");
+    expect(tempoRestanteTexto(new Date(AGORA + 30 * 60000), AGORA)).toBe("30 min");
+    expect(tempoRestanteTexto(new Date(AGORA + 90 * 60000), AGORA)).toBe("1 h 30 min");
+    expect(tempoRestanteTexto(new Date(AGORA - 1000), AGORA)).toBeNull();
+    expect(tempoRestanteTexto(null, AGORA)).toBeNull();
+    expect(tempoRestanteTexto("lixo", AGORA)).toBeNull();
   });
 });

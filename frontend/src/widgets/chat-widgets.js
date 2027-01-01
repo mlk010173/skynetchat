@@ -206,3 +206,28 @@ export async function buscarClimaCidade(cidadeBruta, fetchImpl = globalThis.fetc
     fonte: "Open-Meteo",
   };
 }
+
+/**
+ * Resumo copiável do clima: só campos reais presentes no quadro.
+ * Sem cidade/temperatura válidas devolve null (nada para copiar).
+ */
+export function resumoClimaTexto(dados) {
+  const cidade = typeof dados?.cidade === "string" && dados.cidade.trim() ? dados.cidade.trim() : null;
+  const temp = numero(dados?.agora?.temp);
+  if (!cidade || temp === null) return null;
+  const partes = [`Clima em ${cidade}: ${Math.round(temp)}°C`];
+  const descricao = typeof dados.agora.descricao === "string" && dados.agora.descricao.trim()
+    ? dados.agora.descricao.trim() : null;
+  if (descricao) partes[0] += ` (${descricao})`;
+  const sensacao = numero(dados.agora.sensacao);
+  if (sensacao !== null) partes.push(`sensação ${Math.round(sensacao)}°C`);
+  const umidade = numero(dados.agora.umidade);
+  if (umidade !== null) partes.push(`umidade ${Math.round(umidade)}%`);
+  const vento = numero(dados.agora.vento);
+  if (vento !== null) partes.push(`vento ${Math.round(vento)} km/h`);
+  const min = numero(dados?.hoje?.min);
+  const max = numero(dados?.hoje?.max);
+  if (min !== null && max !== null) partes.push(`hoje mín ${Math.round(min)}° / máx ${Math.round(max)}°`);
+  partes.push(`fonte ${typeof dados.fonte === "string" && dados.fonte ? dados.fonte : "Open-Meteo"}`);
+  return partes.join(" · ");
+}

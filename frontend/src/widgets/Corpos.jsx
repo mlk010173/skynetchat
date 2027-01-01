@@ -44,16 +44,17 @@ export function StatusBody({ config, tick }) {
   useEffect(() => { buscar(); }, [buscar, tick]);
 
   if (!dados && !erro) return <Skeleton />;
-  if (erro) return <p className="wg-erro">{erro}</p>;
+  if (erro && !dados) return <p className="wg-erro" role="alert">{erro} <button type="button" onClick={buscar}>Tentar de novo</button></p>;
   const linhas = [
     { nome: "banco", ok: dados.banco === "ok", nota: dados.banco },
-    ...(dados.integracoes ?? []).map((i) => ({ nome: i.motor, ok: i.ok, nota: i.ms ? `${i.ms}ms` : i.erro })),
+    ...((dados.servicos?.length ? dados.servicos.map((s) => ({ nome: s.nome || s.id, ok: s.ok, nota: s.ok === null || s.ok === undefined ? "Não medido" : s.ms ? `${s.ms}ms` : s.erro || s.status }))
+      : (dados.integracoes ?? []).map((i) => ({ nome: i.motor, ok: i.ok, nota: i.ms ? `${i.ms}ms` : i.erro })))),
   ];
   return (
     <div className="wg-status">
       {linhas.map((l) => (
         <div key={l.nome} className="wg-linha">
-          <span className={`wg-dot ${l.ok ? "on" : "off"}`} />
+          <span className={`wg-dot ${l.ok === true ? "on" : l.ok === false ? "off" : ""}`} aria-hidden="true" />
           <span className="wg-nome">{l.nome}</span>
           <span className="wg-nota">{String(l.nota ?? "").slice(0, 26)}</span>
         </div>
@@ -61,6 +62,7 @@ export function StatusBody({ config, tick }) {
       {dados.numeros ? (
         <p className="wg-pe">{dados.numeros.contas} contas · {dados.numeros.conversas} conversas · {dados.numeros.mensagens} mensagens</p>
       ) : null}
+      {erro ? <p className="wg-erro" role="alert">Último dado mantido; atualização falhou: {erro} <button type="button" onClick={buscar}>Tentar de novo</button></p> : null}
       <p className="wg-pe">verificado {quando(dados.verificado_em)}</p>
     </div>
   );
@@ -177,10 +179,11 @@ export function MetricasBody({ config, tick }) {
       const d = await api("status");
       if (!ativo) return;
       if (!d?.ok) { setErro(d?.error || "sem resposta"); return; }
-      const valor = config.metrica === "chamadas" ? d.uso_24h?.chamadas_api ?? 0
-        : config.metrica === "erros" ? d.uso_24h?.erros ?? 0
-        : d.resposta_ms ?? 0;
-      setSerie((s) => [...s.slice(-39), { t: Date.now(), v: Number(valor) || 0 }]);
+      const valor = config.metrica === "chamadas" ? d.uso_24h?.chamadas_api
+        : config.metrica === "erros" ? d.uso_24h?.erros
+        : d.resposta_ms;
+      if (!Number.isFinite(Number(valor))) { setErro("Não medido nesta consulta"); return; }
+      setSerie((s) => [...s.slice(-39), { t: Date.now(), v: Number(valor) }]);
       setErro("");
     })();
     return () => { ativo = false; };
@@ -198,15 +201,15 @@ export function MetricasBody({ config, tick }) {
     }).join(" ");
   }, [serie, max, min]);
 
-  const ultimo = serie[serie.length - 1]?.v ?? 0;
+  const ultimo = serie[serie.length - 1]?.v;
   return (
     <div className="wg-metricas">
       <div className="wg-num">
-        <strong>{ultimo}</strong>
+        <strong>{ultimo === undefined ? "Não medido" : ultimo}</strong>
         <span>{config.rotulo || config.metrica}</span>
       </div>
       {pontos ? (
-        <svg viewBox="0 0 100 34" preserveAspectRatio="none" className="wg-spark" role="img" aria-label="série temporal">
+        <svg viewBox="0 0 100 34" preserveAspectRatio="none" className="wg-spark" role="img" aria-label={`série temporal: mínima ${min}, máxima ${max}, última ${ultimo ?? "não medida"}`}>
           <polyline points={pontos} fill="none" stroke="var(--wg-accent, #ff4d4d)" strokeWidth="1.4" vectorEffect="non-scaling-stroke" />
         </svg>
       ) : <p className="wg-pe">coletando…</p>}

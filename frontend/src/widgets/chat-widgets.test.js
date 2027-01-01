@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   agoraDoServidor, buscarClimaCidade, buscarTaxa, converterValor,
-  formatarMoeda, formatarRelogio, normalizarConversor, normalizarRelogio,
+  formatarMoeda, formatarRelogio, normalizarConversor, normalizarRelogio, resumoClimaTexto,
 } from "./chat-widgets.js";
 
 describe("conversor no chat", () => {
@@ -87,5 +87,21 @@ describe("clima no chat (atualizar)", () => {
       .rejects.toThrow(/não encontrei a cidade/);
     await expect(buscarClimaCidade("São Paulo", async () => { throw new Error("offline"); }))
       .rejects.toThrow(/não consegui consultar o clima/);
+  });
+});
+
+describe("resumo copiável do clima", () => {
+  it("só campos reais presentes; sem cidade/temp = null", () => {
+    const r = resumoClimaTexto({
+      cidade: "São Paulo", fonte: "Open-Meteo",
+      agora: { temp: 29.4, descricao: "céu limpo", sensacao: 31, umidade: 55, vento: 12 },
+      hoje: { min: 21, max: 33 },
+    });
+    expect(r).toContain("Clima em São Paulo: 29°C (céu limpo)");
+    expect(r).toContain("umidade 55%");
+    expect(r).toContain("hoje mín 21° / máx 33°");
+    expect(resumoClimaTexto({ cidade: "São Paulo", agora: {} })).toBeNull();
+    expect(resumoClimaTexto(null)).toBeNull();
+    expect(resumoClimaTexto({ cidade: "X", agora: { temp: 20 } })).toBe("Clima em X: 20°C · fonte Open-Meteo");
   });
 });
