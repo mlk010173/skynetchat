@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import Dropdown from "./Dropdown.jsx";
 import catalog from "../data/connectors.json";
 import { api } from "../lib.js";
 import "./ConnectorExplorer.css";
@@ -40,7 +41,6 @@ const FILTROS_STATUS = [
  * Props: onClose?: () => void
  */
 export default function ConnectorExplorer({ onClose }) {
-  const [query, setQuery] = useState("");
   const [category, setCategory] = useState("Todas as categorias");
   const [status, setStatus] = useState("todos");
   const [onlyWithDocs, setOnlyWithDocs] = useState(false);
@@ -59,15 +59,13 @@ export default function ConnectorExplorer({ onClose }) {
   );
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLocaleLowerCase("pt-BR");
     return catalog.connectors.filter((item) => {
-      const matchesText = !q || `${item.name} ${item.category} ${item.integrationMode} ${item.kind || ""} ${item.access || ""} ${item.usageNote || ""}`.toLocaleLowerCase("pt-BR").includes(q);
       const matchesCategory = category === "Todas as categorias" || item.category === category;
       const matchesStatus = status === "todos" || item.status === status;
       const matchesDocs = !onlyWithDocs || Boolean(item.officialDocsUrl);
-      return matchesText && matchesCategory && matchesStatus && matchesDocs;
+      return matchesCategory && matchesStatus && matchesDocs;
     });
-  }, [query, category, status, onlyWithDocs]);
+  }, [category, status, onlyWithDocs]);
 
   async function testar(item) {
     setTestando(item.id);
@@ -104,23 +102,19 @@ export default function ConnectorExplorer({ onClose }) {
       </header>
 
       <div className="skynet-connector-filters">
-        <label className="skynet-connector-search">
-          <span className="sr-only">Pesquisar serviços</span>
-          <input value={query} onChange={(e) => { setQuery(e.target.value); setLimite(60); }} placeholder="Buscar serviço, categoria ou tipo…" />
-        </label>
         <label className="skynet-connector-select-label">
           <span className="sr-only">Filtrar por categoria</span>
-          <select value={category} onChange={(e) => { setCategory(e.target.value); setLimite(60); }}>
+          <Dropdown value={category} onChange={(v) => { setCategory(v); setLimite(60); }}>
             {categories.map((item) => <option key={item} value={item}>{item}</option>)}
-          </select>
+          </Dropdown>
         </label>
         <label className="skynet-connector-select-label">
           <span className="sr-only">Filtrar por status</span>
-          <select value={status} onChange={(e) => { setStatus(e.target.value); setLimite(60); }}>
+          <Dropdown value={status} onChange={(v) => { setStatus(v); setLimite(60); }}>
             {FILTROS_STATUS.map(([valor, rotulo]) => (
               <option key={valor} value={valor}>{rotulo}{valor !== "todos" ? ` (${contagem[valor] ?? 0})` : ""}</option>
             ))}
-          </select>
+          </Dropdown>
         </label>
         <label className="skynet-connector-check">
           <input type="checkbox" checked={onlyWithDocs} onChange={(e) => { setOnlyWithDocs(e.target.checked); setLimite(60); }} />

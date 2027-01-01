@@ -1,0 +1,364 @@
+/* ==========================================================================
+   movimento.css — SKYNETchat · frente 14/20
+   Transições reais de colapsáveis + micro-interações discretas de
+   toggle/chevron + respeito global a prefers-reduced-motion.
+
+   INTEGRAÇÃO (coordenador): importar por ÚLTIMO em main.jsx, depois de
+   layout.css — o bloco de reduced-motion precisa vencer as transições
+   declaradas nos outros arquivos:
+       import "./movimento.css";
+
+   --------------------------------------------------------------------------
+   COMO USAR — colapsável (padrão recomendado)
+
+     <button class="sk-toggle" aria-expanded={aberto}
+             aria-controls="painel-x" onClick={...}>
+       Título
+       <svg class="sk-chevron" aria-hidden="true" ...>▾</svg>
+     </button>
+     <div id="painel-x" class="sk-colapsavel" data-aberto={aberto}>
+       <div class="sk-col-conteudo">
+         ...conteúdo (qualquer altura; sem max-height chutado)...
+       </div>
+     </div>
+
+   - O filho direto .sk-col-conteudo é OBRIGATÓRIO: é ele que tem
+     min-height:0 + overflow:hidden, o que permite a técnica moderna
+     grid-template-rows: 0fr -> 1fr animar até a altura natural do
+     conteúdo (sem medir em JS, sem max-height mágico que distorce a curva).
+   - Estado: data-aberto="true"|"false" no painel (em React, data-aberto={bool}
+     serializa certo). Sem o atributo = fechado. Alias por classe: .sk-aberto.
+   - Acessibilidade é do componente, não do CSS: aria-expanded no botão,
+     aria-controls apontando pro painel. Fechado, o painel ganha
+     visibility:hidden (sai da árvore de acessibilidade e da ordem de Tab)
+     só DEPOIS que a animação de fechar termina; ao abrir, volta na hora.
+     Se o foco estiver dentro do painel ao fechar, mova-o pro botão no JS.
+   - Ajuste fino por instância via variáveis, sem tocar neste arquivo:
+       style={{ "--sk-colapsavel-duracao": "180ms" }}
+       style={{ "--sk-colapsavel-max": "12rem" }}   (só p/ o fallback)
+
+   COMO USAR — chevron / toggle
+   - .sk-chevron dentro de [aria-expanded] ou [data-aberto]: gira 180°
+     quando aberto (pressupõe ícone apontando p/ baixo, ex. ▾).
+     Ícone apontando p/ direita (▸): some .sk-chevron--direita (gira 90°).
+   - .sk-toggle no botão: feedback discreto de hover/active/focus-visible.
+     Não define cor/fundo próprios além de realces translúcidos — herda o
+     visual do componente que já existe.
+   - Switch (role="switch"): .sk-interruptor + .sk-interruptor-pino,
+     estado por aria-checked="true"|"false" (ou data-aberto). Ver §4.
+
+   COMO USAR — <details> nativo (opcional, progressivo)
+     <details class="sk-detalhes"><summary>…</summary>…</details>
+   - Onde ::details-content + interpolate-size existem (Chromium 131+),
+     abre/fecha animado; nos demais navegadores, comportamento nativo
+     instantâneo. Nenhum JS envolvido.
+
+   REDUCED MOTION (§6): quem pede menos movimento no sistema operacional
+   tem animações/transições de TODA a página neutralizadas (duração ~0,
+   sem atrasos, scroll instantâneo) — inclusive as dos outros arquivos,
+   por isso a importação por último. Escape consciente e raro:
+   .sk-mov-essencial, só p/ movimento que comunica estado (ex.: progresso
+   indeterminado), nunca p/ decoração.
+   ========================================================================== */
+
+/* ------------------------------------------------------------- 1. tokens */
+:root {
+  --sk-mov-duracao: 260ms;          /* abrir/fechar colapsável */
+  --sk-mov-duracao-rapida: 140ms;   /* chevron, hover, active */
+  --sk-mov-curva: cubic-bezier(0.22, 1, 0.36, 1); /* ease-out suave, sem overshoot */
+  --sk-mov-curva-entrada: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ------------------------------------------------- 2. colapsável (base) */
+/* Fallback primeiro: navegadores sem grid 0fr/1fr animam via max-height.
+   A curva fica aproximada (depende de --sk-colapsavel-max), mas abre e
+   fecha corretamente em qualquer engine. */
+.sk-colapsavel {
+  --sk-colapsavel-duracao: var(--sk-mov-duracao);
+  --sk-colapsavel-max: 60rem;
+  max-height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  transition:
+    max-height var(--sk-colapsavel-duracao) var(--sk-mov-curva),
+    visibility 0s linear var(--sk-colapsavel-duracao);
+}
+
+.sk-colapsavel[data-aberto="true"],
+.sk-colapsavel.sk-aberto {
+  max-height: var(--sk-colapsavel-max);
+  visibility: visible;
+  transition:
+    max-height var(--sk-colapsavel-duracao) var(--sk-mov-curva),
+    visibility 0s;
+}
+
+.sk-col-conteudo {
+  min-height: 0;
+  opacity: 0;
+  transform: translateY(-4px);
+  transition:
+    opacity var(--sk-colapsavel-duracao, var(--sk-mov-duracao)) var(--sk-mov-curva),
+    transform var(--sk-colapsavel-duracao, var(--sk-mov-duracao)) var(--sk-mov-curva);
+}
+
+.sk-colapsavel[data-aberto="true"] > .sk-col-conteudo,
+.sk-colapsavel.sk-aberto > .sk-col-conteudo {
+  opacity: 1;
+  transform: none;
+}
+
+/* ------------------------------------------- 3. colapsável (moderno) */
+/* grid-template-rows 0fr->1fr: anima até a altura natural, qualquer que
+   seja o conteúdo, sem medir em JS. Engines que entendem a sintaxe mas
+   não interpolam fr simplesmente alternam sem animar (degradação limpa,
+   nunca conteúdo preso). */
+@supports (grid-template-rows: 0fr) {
+  .sk-colapsavel {
+    display: grid;
+    grid-template-rows: 0fr;
+    max-height: none;
+    overflow: visible; /* quem recorta é o filho, abaixo */
+    transition:
+      grid-template-rows var(--sk-colapsavel-duracao) var(--sk-mov-curva),
+      visibility 0s linear var(--sk-colapsavel-duracao);
+  }
+
+  .sk-colapsavel[data-aberto="true"],
+  .sk-colapsavel.sk-aberto {
+    grid-template-rows: 1fr;
+    max-height: none;
+    transition:
+      grid-template-rows var(--sk-colapsavel-duracao) var(--sk-mov-curva),
+      visibility 0s;
+  }
+
+  .sk-colapsavel > .sk-col-conteudo {
+    overflow: hidden; /* obrigatório p/ 0fr colapsar de verdade */
+  }
+}
+
+/* Variante rápida p/ listas densas (menus, linhas de configurações). */
+.sk-colapsavel--rapido {
+  --sk-colapsavel-duracao: 180ms;
+}
+
+/* ------------------------------------------------- 4. toggle e chevron */
+.sk-toggle {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  cursor: pointer;
+  transition:
+    background-color var(--sk-mov-duracao-rapida) ease,
+    color var(--sk-mov-duracao-rapida) ease,
+    transform var(--sk-mov-duracao-rapida) ease;
+}
+
+@media (hover: hover) {
+  .sk-toggle:hover {
+    background-color: rgba(127, 127, 127, 0.12);
+    background-color: color-mix(in oklab, currentColor 10%, transparent);
+  }
+}
+
+.sk-toggle:active {
+  transform: scale(0.985);
+}
+
+.sk-toggle:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.sk-toggle:disabled,
+.sk-toggle[aria-disabled="true"] {
+  cursor: default;
+  transform: none;
+}
+
+/* Chevron: gira conforme o estado de quem o contém. Aceita o estado no
+   próprio botão (aria-expanded), num ancestral (data-aberto) ou por
+   classe (.sk-aberto), p/ casar com o padrão que o componente já usa. */
+.sk-chevron {
+  display: inline-flex;
+  flex: none;
+  transform-origin: center;
+  transition: transform var(--sk-mov-duracao-rapida) var(--sk-mov-curva);
+}
+
+[aria-expanded="true"] .sk-chevron,
+[data-aberto="true"] .sk-chevron,
+.sk-aberto .sk-chevron,
+.sk-chevron.sk-aberto {
+  transform: rotate(180deg);
+}
+
+[aria-expanded="true"] .sk-chevron--direita,
+[data-aberto="true"] .sk-chevron--direita,
+.sk-aberto .sk-chevron--direita,
+.sk-chevron--direita.sk-aberto {
+  transform: rotate(90deg);
+}
+
+/* Switch: <button class="sk-interruptor" role="switch" aria-checked="…">
+              <span class="sk-interruptor-pino"></span></button>          */
+.sk-interruptor {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  width: 2.5rem;
+  height: 1.5rem;
+  padding: 0.1875rem;
+  border: 1px solid rgba(127, 127, 127, 0.45);
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.22);
+  background: color-mix(in oklab, currentColor 22%, transparent);
+  transition:
+    background-color var(--sk-mov-duracao-rapida) ease,
+    border-color var(--sk-mov-duracao-rapida) ease;
+}
+
+.sk-interruptor-pino {
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  background: currentColor;
+  transition: transform var(--sk-mov-duracao-rapida) var(--sk-mov-curva);
+}
+
+.sk-interruptor[aria-checked="true"],
+.sk-interruptor[data-aberto="true"] {
+  background: rgba(127, 127, 127, 0.55);
+  background: color-mix(in oklab, currentColor 55%, transparent);
+}
+
+.sk-interruptor[aria-checked="true"] .sk-interruptor-pino,
+.sk-interruptor[data-aberto="true"] .sk-interruptor-pino {
+  transform: translateX(1rem);
+}
+
+.sk-interruptor:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.sk-interruptor:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+@media (forced-colors: active) {
+  .sk-interruptor { border-color: ButtonText; }
+  .sk-interruptor-pino { background: ButtonText; forced-color-adjust: none; }
+  .sk-toggle:focus-visible,
+  .sk-interruptor:focus-visible { outline-color: Highlight; }
+}
+
+/* ------------------------------------- 5. <details> nativo (progressivo) */
+/* ::details-content + interpolate-size: allow-keywords permitem animar
+   height: 0 -> auto sem JS. Sem suporte, o <details> abre/fecha na hora,
+   como sempre — nada quebra. */
+@supports selector(::details-content) {
+  .sk-detalhes {
+    interpolate-size: allow-keywords;
+  }
+
+  .sk-detalhes::details-content {
+    height: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition:
+      height var(--sk-mov-duracao) var(--sk-mov-curva),
+      opacity var(--sk-mov-duracao) var(--sk-mov-curva),
+      content-visibility var(--sk-mov-duracao) allow-discrete;
+  }
+
+  .sk-detalhes[open]::details-content {
+    height: auto;
+    opacity: 1;
+  }
+
+  .sk-detalhes > summary .sk-chevron {
+    transition: transform var(--sk-mov-duracao-rapida) var(--sk-mov-curva);
+  }
+
+  .sk-detalhes[open] > summary .sk-chevron {
+    transform: rotate(180deg);
+  }
+
+  .sk-detalhes[open] > summary .sk-chevron--direita {
+    transform: rotate(90deg);
+  }
+}
+
+/* Entrada discreta p/ elementos que surgem (toast, linha nova, cartão).
+   Só fade + 4px; quem pede menos movimento não vê nada disso (§6). */
+@keyframes sk-entrar {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.sk-entrar {
+  animation: sk-entrar 200ms var(--sk-mov-curva-entrada) both;
+}
+
+/* ------------------------------------------- 6. prefers-reduced-motion */
+/* Global e seguro: em vez de `transition: none`, duração ~0 preserva os
+   eventos transitionend/animationend que algum JS possa aguardar, e
+   iteration-count:1 impede loop infinito de spinner decorativo.
+   Atrasos zerados p/ nada "aparecer depois" sem animação que justifique.
+   Scroll suave vira instantâneo. !important é intencional: esta é a
+   preferência do usuário vencendo qualquer regra de componente — e é o
+   motivo de este arquivo entrar por último na cascata. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+
+  html:focus-within {
+    scroll-behavior: auto;
+  }
+
+  /* Micro-interações de posição somem por completo (não só aceleram):
+     nada de scale/translate residual em hover/active/entrada. */
+  .sk-toggle:active,
+  .sk-col-conteudo,
+  .sk-entrar {
+    transform: none;
+  }
+
+  /* Escape consciente: movimento que comunica estado (progresso
+     indeterminado, gravação em curso). Uso raro e justificado; a
+     duração volta a ser a que o componente declarou via variável. */
+  .sk-mov-essencial,
+  .sk-mov-essencial::before,
+  .sk-mov-essencial::after {
+    animation-duration: var(--sk-mov-ess-dur, 1.2s) !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
+/* Impressão: colapsável marcado p/ imprimir aberto sai expandido, mesmo
+   fechado na tela. Sem a marca, imprime como está (fechado = oculto). */
+@media print {
+  .sk-col--imprimir {
+    grid-template-rows: 1fr;
+    max-height: none;
+    visibility: visible;
+  }
+
+  .sk-col--imprimir > .sk-col-conteudo {
+    opacity: 1;
+    transform: none;
+    overflow: visible;
+  }
+}

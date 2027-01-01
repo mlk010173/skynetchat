@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import Dropdown from "./Dropdown.jsx";
 import { api, getSession, supabase } from "../lib.js";
 import { IconClock, IconZap } from "./Icons.jsx";
 
@@ -246,9 +247,9 @@ export default function AutomationsPanel({ logged }) {
             <label style={{ fontSize: "11px", color: "#8d8d8d", display: "block", marginBottom: "3px" }}>
               Intervalo de execução
             </label>
-            <select
+            <Dropdown
               value={cronMinutos}
-              onChange={(e) => setCronMinutos(e.target.value)}
+              onChange={(v) => setCronMinutos(v)}
               disabled={creating}
               style={{
                 width: "100%",
@@ -267,7 +268,7 @@ export default function AutomationsPanel({ logged }) {
               <option value="60">A cada 1 hora</option>
               <option value="360">A cada 6 horas</option>
               <option value="1440">A cada 24 horas</option>
-            </select>
+            </Dropdown>
           </div>
 
           <button

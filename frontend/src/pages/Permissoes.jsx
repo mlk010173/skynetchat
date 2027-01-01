@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib.js";
 import EstadoVazio from "../components/EstadoVazio.jsx";
@@ -163,17 +164,17 @@ export default function Permissoes() {
                   <code>{f.ferramenta}</code>
                   {f.aprovado_em && <span className="aprovado">liberado até {new Date(f.aprovado_em).toLocaleString("pt-BR")}</span>}
                 </div>
-                <select
-                  aria-label={`Política de ${f.rotulo}`}
+                <Dropdown
+                  ariaLabel={`Política de ${f.rotulo}`}
                   value={f.politica}
                   disabled={salvando === f.ferramenta}
-                  onChange={(e) => mudar(f.ferramenta, e.target.value)}
+                  onChange={(v) => mudar(f.ferramenta, v)}
                 >
                   <option value="livre">Livre</option>
                   <option value="leve">Pedir 1x por dia</option>
                   <option value="critico">Pedir sempre</option>
                   <option value="bloqueado">Bloqueado</option>
-                </select>
+                </Dropdown>
               </li>
             ))}
           </ul>

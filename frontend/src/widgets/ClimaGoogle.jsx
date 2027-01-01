@@ -2,7 +2,8 @@
 // Identidade própria: hierarquia de leitura inspirada em apps de clima modernos, mas com
 // ícones geométricos, escala ESQUADRO (raios 8 a 14px, borda em vez de sombra) e sem
 // nenhum valor simulado. Falhou a rede? Mostra a última leitura marcada como desatualizada.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useColapsavel } from "../colapsavel.js";
 import "./widgets-novos.css";
 import {
   ICONES,
@@ -206,6 +207,10 @@ export default function ClimaGoogle({ config, onConfig, compacto = false, onMini
   const [aviso, setAviso] = useState("");
   const [atualizando, setAtualizando] = useState(false);
   const ultimaBusca = useRef(0);
+  // Alertas: resumo sempre visível, detalhe só sob toggle (fechado por padrão,
+  // preferência persistida). Alerta nunca some em silêncio.
+  const [alertasAbertos, alternarAlertas] = useColapsavel("clima-alertas", false);
+  const alertasId = useId();
 
   const persistir = useCallback((patch) => {
     const novo = salvarPreferenciasClima(patch);
@@ -372,7 +377,15 @@ export default function ClimaGoogle({ config, onConfig, compacto = false, onMini
       {erro ? <p className="wx-aviso wx-aviso-forte" role="status">{erro}</p> : null}
 
       {avisosUnicos.length ? (
-        <ul className="wx-alertas" aria-label="Alertas meteorológicos">
+        <div className="wx-alertas-wrap">
+          <button type="button" className="wx-alertas-resumo" aria-expanded={alertasAbertos} aria-controls={alertasId} onClick={() => alternarAlertas()}>
+            <span aria-hidden="true">⚠</span>
+            <span className="wx-alertas-resumo-txt">
+              {avisosUnicos.length} {avisosUnicos.length === 1 ? "alerta" : "alertas"} · {avisosUnicos[0].titulo}{avisosUnicos[0].severidade ? ` · ${avisosUnicos[0].severidade.toLowerCase()}` : ""}
+            </span>
+            <span aria-hidden="true">{alertasAbertos ? "Ocultar" : "Detalhes"}</span>
+          </button>
+        <ul className="wx-alertas" id={alertasId} hidden={!alertasAbertos} aria-label="Alertas meteorológicos">
           {avisosUnicos.map((x) => (
             <li key={x.chave} style={x.cor ? { borderColor: `${x.cor}66`, background: `${x.cor}14` } : undefined}>
               <b style={x.cor ? { color: x.cor } : undefined}>
@@ -386,6 +399,7 @@ export default function ClimaGoogle({ config, onConfig, compacto = false, onMini
             </li>
           ))}
         </ul>
+        </div>
       ) : null}
 
       <div className="wx-agora">

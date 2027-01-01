@@ -3,6 +3,7 @@
 // "atualizar" busca de novo na fonte sem chave. Estados explícitos:
 // carregando (aria-busy), erro honesto com "Tentar de novo", sucesso.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import ClimaCard from "../clima.jsx";
 import {
   MOEDAS_CONVERSOR, agoraDoServidor, buscarClimaCidade, buscarTaxa,
@@ -79,9 +80,9 @@ export function WidgetConversor({ dados }) {
         </label>
         <label className="wx-chat-campo">
           <span>De</span>
-          <select value={atual.de} disabled={carregando} onChange={(e) => atualizar(e.target.value, atual.para)} aria-label="Moeda de origem">
+          <Dropdown value={atual.de} disabled={carregando} onChange={(v) => atualizar(v, atual.para)} ariaLabel="Moeda de origem">
             {opcoes.map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
+          </Dropdown>
         </label>
         <button
           type="button" className="wx-chat-inverter" disabled={carregando}
@@ -90,9 +91,9 @@ export function WidgetConversor({ dados }) {
         >⇄</button>
         <label className="wx-chat-campo">
           <span>Para</span>
-          <select value={atual.para} disabled={carregando} onChange={(e) => atualizar(atual.de, e.target.value)} aria-label="Moeda de destino">
+          <Dropdown value={atual.para} disabled={carregando} onChange={(v) => atualizar(atual.de, v)} ariaLabel="Moeda de destino">
             {opcoes.map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
+          </Dropdown>
         </label>
       </div>
       <p className="wx-chat-resultado" aria-live="polite">

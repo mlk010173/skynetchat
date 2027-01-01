@@ -364,3 +364,80 @@
 }
 /* cota diária visível no composer (texto real, sem contador inventado) */
 .barra-cota { color: var(--sk-fg-3); }
+
+/* ============================================================================
+   Frente 04/20 — cabeçalho mobile alinhado + composer sem sobrepor conteúdo
+   (print mobile: ícones pequenos/desalinhados ao redor de SKYNET e composer
+   sobre o conteúdo). Só <=899px (mesmo corte em que topbar-ctx/modelo somem);
+   desktop não muda. Causas medidas na cascata:
+   - sistema.css troca o grid do .topbar por flex, então o
+     grid-template-columns daqui (pointer:coarse) era inerte e a marca
+     encostava à esquerda, espremida entre 1 botão e 3 botões de 48px
+     (regra fila C acima) num cabeçalho de 54px;
+   - .m-brand renderiza Simbolo + Logotipo (que já traz símbolo+palavra):
+     dois símbolos de 17px ao redor do wordmark de 13px.
+   ========================================================================== */
+@media (max-width: 899px) {
+  /* grid de verdade, logo no centro geométrico: colunas laterais iguais
+     (1fr/auto/1fr), menu à esquerda e ações à direita, tudo na mesma
+     linha de base. padding-top/height com safe-area já vêm da regra
+     .topbar.m-top acima — aqui só as laterais (notch em paisagem). */
+  .topbar.m-top {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 6px;
+    padding-left: max(8px, env(safe-area-inset-left, 0px));
+    padding-right: max(8px, env(safe-area-inset-right, 0px));
+  }
+  .topbar.m-top > .icon-btn { justify-self: start; }
+  .topbar-acoes { justify-self: end; gap: 2px; margin-left: 0; }
+
+  /* alvo de toque >=40px sem espremer a marca: 40px no lugar dos 48px
+     genéricos de pointer:coarse, com o glifo maior (20px) para não
+     parecer pequeno dentro da caixa. */
+  .topbar.m-top .icon-btn { width: 40px; height: 40px; flex: none; }
+  .topbar.m-top .icon-btn svg { width: 20px; height: 20px; }
+
+  /* marca enxuta e centrada: some o símbolo duplicado (filho direto),
+     fica o do Logotipo, um pouco maior; padding lateral do refino.css
+     sai para a coluna central medir só o logo. */
+  .m-brand {
+    justify-self: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 0;
+    min-width: 0;
+  }
+  .m-brand > svg { display: none; }
+  .m-brand .marca svg { width: 20px; height: 20px; }
+  /* font-size inline do Wordmark (13px) só cede com !important */
+  .m-brand .marca-palavra { font-size: 15px !important; line-height: 1; }
+
+  /* composer no fluxo, nunca sobre o conteúdo: quem encolhe é a área
+     rolável (.stage flex:1), o dock e a barra acima dele não comprimem
+     nem flutuam; o fim da conversa rola até acima do composer com
+     respiro + safe-area, e scrollIntoView respeita o mesmo respiro. */
+  .stage {
+    scroll-padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  }
+  .dock, .dock.m-dock, .barra-agente { flex: none; }
+  /* largura do composer desconta o notch lateral em paisagem */
+  .dock, .dock.m-dock {
+    width: min(var(--sk-col), calc(100% - 24px
+      - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  }
+}
+
+/* telas estreitas: a tag de inteligência sai (continua na folha de
+   opções/modelo) e o estado vai para baixo do logo, centrado — a marca
+   fica com a largura do logo e o centro não disputa com as ações. */
+@media (max-width: 640px) {
+  .m-brand { flex-direction: column; gap: 2px; }
+  .m-brand-tag { display: none; }
+  .topbar-estado-movel { max-width: 30vw; font-size: 10.5px; line-height: 1.2; }
+}
+@media (max-width: 380px) {
+  .topbar-estado-movel { max-width: 26vw; }
+}

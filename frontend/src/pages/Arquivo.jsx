@@ -33,15 +33,10 @@ const markdownDoItem = (item) => {
 
 export default function Arquivo() {
   const [versao, setVersao] = useState(0);
-  const [busca, setBusca] = useState("");
   const [aberto, setAberto] = useState(null);
 
   const itens = useMemo(() => lerArquivo(), [versao]);
-  const filtrados = useMemo(() => {
-    const q = busca.trim().toLowerCase();
-    if (!q) return itens;
-    return itens.filter((i) => `${i.titulo} ${i.pedido}`.toLowerCase().includes(q));
-  }, [itens, busca]);
+  const filtrados = itens;
 
   const reabrir = (item) => {
     window.location.hash = `#/?dossie=${item.id}`;
@@ -66,12 +61,6 @@ export default function Arquivo() {
           <p>{itens.length} no navegador · até 60 · nada sai do seu aparelho</p>
         </div>
         <div className="arquivo-topo-acoes">
-          <input
-            value={busca}
-            onChange={(e) => setBusca(e.target.value)}
-            placeholder="buscar por tema…"
-            aria-label="Buscar dossiê"
-          />
           {itens.length > 0 && <button type="button" className="ghost" onClick={apagarTudo}>limpar tudo</button>}
         </div>
       </header>

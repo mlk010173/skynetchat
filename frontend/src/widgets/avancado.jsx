@@ -1,5 +1,6 @@
 // Mídia avançada dos widgets: HLS ao vivo, imagem gerada por IA e ampliação.
 import { useCallback, useEffect, useRef, useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import { api, imagemDeResposta } from "../lib.js";
 
 const CDN_HLS = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js";
@@ -74,9 +75,9 @@ export function HlsPlayer({ src, poster, titulo }) {
           {estado === "carregando" ? "conectando…" : estado === "erro" ? erro : "ao vivo"}
         </span>
         <span className="hls-titulo" title={titulo}>{titulo || "transmissão"}</span>
-        <select aria-label="Velocidade" value={vel} onChange={(e) => setVel(Number(e.target.value))}>
+        <Dropdown ariaLabel="Velocidade" value={vel} onChange={(v) => setVel(Number(v))}>
           {[0.5, 0.75, 1, 1.25, 1.5, 2].map((x) => <option key={x} value={x}>{x}×</option>)}
-        </select>
+        </Dropdown>
         <button type="button" onClick={() => setMudo((m) => !m)} title="Som">{mudo ? "🔇" : "🔊"}</button>
         <button type="button" onClick={pip} title="Picture-in-picture">⧉</button>
         <button type="button" onClick={() => setTeatro((t) => !t)} title="Tamanho">{teatro ? "⤡" : "⤢"}</button>

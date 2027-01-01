@@ -9,6 +9,7 @@
 // exportados, não cada formato interno.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { api, API, getSession, SUPA_ANON } from "../lib.js";
+import { SecaoDropdown } from "./Dropdown.jsx";
 import { aoMudarConsentimento, permitido } from "../consentimento.js";
 import { formatarMs } from "../painel-saude.js";
 import {
@@ -848,8 +849,7 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
           <p className="telem-meta">Amostra de 24h possivelmente truncada pelo teto de leitura do backend.</p>
         ) : null}
         {apiTel.rotas.length ? (
-          <details className="telem-detalhes">
-            <summary>Rotas da API ({apiTel.rotas.length})</summary>
+          <SecaoDropdown titulo="Rotas da API" contador={apiTel.rotas.length}>
             <ul className="telem-lista">
               {apiTel.rotas.map((r) => (
                 <li key={r.id}>
@@ -862,7 +862,7 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
                 </li>
               ))}
             </ul>
-          </details>
+          </SecaoDropdown>
         ) : null}
       </div>
 

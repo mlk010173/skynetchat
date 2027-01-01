@@ -1,5 +1,6 @@
 // Ferramentas de engenharia: o mesmo motor que o agente usa no chat, com interface própria.
 import { useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import { Link } from "react-router-dom";
 import { api } from "../lib.js";
 import { useAuth } from "../auth.jsx";
@@ -99,9 +100,9 @@ export default function Devtool() {
         {ferramenta.extra.length ? (
           <label className="dev-campo dev-campo-mini">
             <span>modo</span>
-            <select value={extra || ferramenta.extra[0]} onChange={(e) => setExtra(e.target.value)}>
+            <Dropdown value={extra || ferramenta.extra[0]} onChange={(v) => setExtra(v)}>
               {ferramenta.extra.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
+            </Dropdown>
           </label>
         ) : null}
         <button type="submit" className="dev-rodar" disabled={busy}>{busy ? "Executando…" : "Executar"}</button>

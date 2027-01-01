@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib.js";
 
@@ -39,7 +40,6 @@ export default function Crm() {
   const [carregando, setCarregando] = useState(true);
   const [erro, setErro] = useState(null);
   const [aviso, setAviso] = useState(null);
-  const [busca, setBusca] = useState("");
   const [aberto, setAberto] = useState(null); // contato em detalhe
   const [form, setForm] = useState(null); // {tipo:'contato'|'negocio'|'atividade', editando}
   const [salvando, setSalvando] = useState(false);
@@ -59,13 +59,7 @@ export default function Crm() {
 
   useEffect(() => { carregar(); }, [carregar]);
 
-  const contatosFiltrados = useMemo(() => {
-    const lista = painel?.contatos ?? [];
-    const t = busca.trim().toLowerCase();
-    if (!t) return lista;
-    return lista.filter((c) =>
-      [c.nome, c.empresa, c.email, c.telefone].filter(Boolean).some((v) => String(v).toLowerCase().includes(t)));
-  }, [painel, busca]);
+  const contatosFiltrados = painel?.contatos ?? [];
 
   const abrirContato = useCallback(async (id) => {
     setAberto({ carregando: true, id });
@@ -183,13 +177,13 @@ export default function Crm() {
                       <i style={{ width: `${Math.max(4, Math.min(100, Number(n.probabilidade ?? 0)))}%` }} />
                     </div>
                     <div className="crm-card-acoes">
-                      <select
-                        aria-label={`Etapa de ${n.titulo}`}
+                      <Dropdown
+                        ariaLabel={`Etapa de ${n.titulo}`}
                         value={n.etapa}
-                        onChange={(e) => mover(n.id, e.target.value)}
+                        onChange={(v) => mover(n.id, v)}
                       >
                         {ETAPAS.map((e) => <option key={e.chave} value={e.chave}>{e.titulo}</option>)}
-                      </select>
+                      </Dropdown>
                       <button type="button" onClick={() => setForm({ tipo: "negocio", editando: n })}>editar</button>
                     </div>
                   </article>
@@ -202,16 +196,9 @@ export default function Crm() {
 
       {!carregando && aba === "contatos" && (
         <section className="crm-contatos" aria-label="Contatos">
-          <input
-            className="crm-busca"
-            value={busca}
-            onChange={(e) => setBusca(e.target.value)}
-            placeholder="buscar por nome, empresa, e-mail ou telefone"
-            aria-label="Buscar contato"
-          />
           {contatosFiltrados.length === 0 && (
             <p className="crm-vazio">
-              {busca ? `Nenhum contato com “${busca}”.` : "Nenhum contato ainda. Comece com + Contato."}
+              "Nenhum contato ainda. Comece com + Contato."
             </p>
           )}
           <ul className="crm-lista">
@@ -351,18 +338,18 @@ export default function Crm() {
                 <label>Título<input name="titulo" defaultValue={form.editando?.titulo ?? ""} required maxLength={140} /></label>
                 <label>Valor (R$)<input name="valor" inputMode="decimal" defaultValue={form.editando?.valor ?? ""} placeholder="4800" /></label>
                 <label>Etapa
-                  <select name="etapa" defaultValue={form.editando?.etapa ?? "novo"}>
+                  <Dropdown name="etapa" defaultValue={form.editando?.etapa ?? "novo"}>
                     {ETAPAS.map((e) => <option key={e.chave} value={e.chave}>{e.titulo}</option>)}
-                  </select>
+                  </Dropdown>
                 </label>
                 <label>Previsão de fechamento
                   <input name="previsao" type="date" defaultValue={form.editando?.previsao ?? ""} />
                 </label>
                 <label>Contato
-                  <select name="contato_id" defaultValue={form.editando?.contato_id ?? form.contato_id ?? ""}>
+                  <Dropdown name="contato_id" defaultValue={form.editando?.contato_id ?? form.contato_id ?? ""}>
                     <option value="">sem contato</option>
                     {(painel?.contatos ?? []).map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
-                  </select>
+                  </Dropdown>
                 </label>
                 <label>Notas<textarea name="notas" defaultValue={form.editando?.notas ?? ""} rows={2} maxLength={4000} /></label>
               </>
@@ -372,16 +359,16 @@ export default function Crm() {
               <>
                 <label>Título<input name="titulo" required maxLength={160} /></label>
                 <label>Tipo
-                  <select name="tipo" defaultValue="ligacao">
+                  <Dropdown name="tipo" defaultValue="ligacao">
                     {TIPOS.map((t) => <option key={t} value={t}>{ROTULO_TIPO[t]}</option>)}
-                  </select>
+                  </Dropdown>
                 </label>
                 <label>Quando<input name="quando" type="datetime-local" /></label>
                 <label>Contato
-                  <select name="contato_id" defaultValue={form.contato_id ?? ""}>
+                  <Dropdown name="contato_id" defaultValue={form.contato_id ?? ""}>
                     <option value="">sem contato</option>
                     {(painel?.contatos ?? []).map((c) => <option key={c.id} value={c.id}>{c.nome}</option>)}
-                  </select>
+                  </Dropdown>
                 </label>
                 <label>Detalhes<textarea name="descricao" rows={3} maxLength={4000} /></label>
               </>

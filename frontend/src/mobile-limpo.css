@@ -1,0 +1,54 @@
+/* Mobile limpo (app, não site) — pedido do Pedro 2026-12-31 a partir dos
+   prints: sem busca nas abas, sem poluição, coisas unificadas, dropdown
+   personalizado. Só reorganiza/esconde duplicado no mobile; função real
+   continua acessível (menu +, opções, grupos recolhíveis). */
+@media (max-width: 820px) {
+  /* topo: menu · SKYNET · nova conversa · opções (tema/modelo já estão
+     no sheet de opções e no motor do composer — duplicado sai) */
+  .m-top .topbar-modelo, .m-top .topbar-acoes .icon-btn[aria-label="Alternar tema claro e escuro"],
+  .m-top .topbar-ctx, .m-brand-tag { display: none !important; }
+  .m-top { padding-inline: 10px; }
+
+  /* hero enxuto: sem eyebrow/sub/dica longa; sugestões viram lista limpa */
+  .hero-eyebrow, .hero-sub, .hero-dica { display: none !important; }
+  .hero { padding-top: 18px; }
+  .hero h1 { font-size: clamp(26px, 7.4vw, 34px); margin-bottom: 14px; }
+  .hero-cards { display: flex; flex-direction: column; gap: 2px; }
+  .hero-card {
+    min-height: 56px; padding: 10px 12px; border-radius: 16px;
+    background: transparent; border: 0; box-shadow: none; text-align: left;
+  }
+  .hero-card:active { background: rgba(255,255,255,.06); }
+  .hero-card-texto small { display: none; }
+  .hero-card-seta { margin-left: auto; opacity: .45; }
+
+  /* faixas duplicadas acima do composer somem no app */
+  .barra-agente, .pro-link, .dev-selo { display: none !important; }
+
+  /* composer em pílula única, como app de chat */
+  .m-dock { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .m-campo { border-radius: 26px; }
+  .plus-menu, .painel-motor {
+    border-radius: 22px; border: 1px solid rgba(255,255,255,.13);
+    background: #1a1a1e; box-shadow: 0 18px 44px rgba(0,0,0,.55);
+  }
+  .plus-menu button { min-height: 52px; font-size: 15.5px; }
+
+  /* drawer: grupos como cartões recolhíveis, item só título (desc polui) */
+  .drawer-list { padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .dl-grupo-bloco {
+    border-radius: 18px; background: rgba(255,255,255,.035);
+    border: 1px solid rgba(255,255,255,.08); overflow: hidden; padding: 4px;
+  }
+  .dl-grupo-btn { width: 100%; min-height: 50px; display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; font-size: 15.5px; }
+  .drawer-item { min-height: 52px; border-radius: 13px; }
+  .drawer-item .di-text small { display: none; }
+  .drawer-foot { padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
+  .drawer-foot .account-line { display: none; }
+
+  /* páginas internas: lista agrupada limpa, sem cartão dentro de cartão */
+  .pagina, .page { padding-inline: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hero-card, .drawer-item { transition: none !important; }
+}
