@@ -8,7 +8,6 @@
 // A identidade do payload (email) é SEMPRE sobrescrita pela autenticada,
 // para ninguém ler/gravar memória de outra conta informando o e-mail dela.
 import { acessoAvancado, corsAutenticado, planoHeaders, resolverIdentidade } from "../_shared/identidade.ts";
-import { acessoAvancado, corsAutenticado, resolverIdentidade } from "../_shared/identidade.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { negacaoAvancado } from "../_shared/plano.ts";
 import { AVISO_CONTEUDO_EXTERNO, contratoDa, validarPayload } from "../_shared/tool-engine.ts";
