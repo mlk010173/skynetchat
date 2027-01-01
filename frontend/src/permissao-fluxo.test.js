@@ -82,9 +82,58 @@ describe("resumoLegivel (JSON cru do print)", () => {
     expect(resumoLegivel({ ferramenta: "imagem", resumo: "imagem: Lua roxa" })).toBe("imagem: Lua roxa");
     expect(resumoLegivel({ ferramenta: "imagem", resumo: "" })).toContain("executar esta ação");
   });
-  it("JSON truncado/ilegível nunca aparece cru", () => {
+  it("JSON truncado/ilegível nunca aparece cru, mas avisa que escondeu detalhe", () => {
     const r = resumoLegivel({ ferramenta: "imagem", rotulo: "Gerar imagem", resumo: 'Gerar imagem: {"prompt":"Lua' });
-    expect(r).toBe("Gerar imagem");
+    expect(r).toBe("Gerar imagem (detalhe truncado ou ilegível)");
     expect(r).not.toContain("{");
+  });
+  it("chave em comando humano não é JSON legado: comando passa inteiro", () => {
+    // antes: "comando: echo" (a cauda com o rm sumia do cartão)
+    expect(resumoLegivel({ ferramenta: "terminal", resumo: "comando: echo {a,b} && rm -rf /tmp/x" }))
+      .toBe("comando: echo {a,b} && rm -rf /tmp/x");
+    // antes: "imagem: oi" (o curl inteiro sumia)
+    expect(resumoLegivel({ ferramenta: "terminal", resumo: 'comando: curl x {"prompt":"oi"} && rm -rf /tmp/x' }))
+      .toBe('comando: curl x {"prompt":"oi"} && rm -rf /tmp/x');
+  });
+  it("legado válido mostra vários campos legíveis, sem campo interno", () => {
+    const r = resumoLegivel({
+      ferramenta: "devtool", rotulo: "Ferramentas de engenharia",
+      resumo: 'Ferramentas de engenharia: {"acao":"hash","extra":"sha256","texto":"abc","pedido":"hash de abc","interno":"nao-vaza"}',
+    });
+    expect(r).toBe("devtool hash/sha256: abc · pedido: hash de abc");
+    expect(r).not.toContain("nao-vaza");
+  });
+  it("legado MCP (JSON puro) mostra ferramenta, pedido e args da allowlist", () => {
+    const r = resumoLegivel({
+      ferramenta: "mcp",
+      resumo: '{"ferramenta":"skynet_imagem","pedido":"gera lua","args":{"prompt":"lua roxa","token":"nao-vaza","interno":"x"}}',
+    });
+    expect(r).toBe("MCP skynet_imagem: gera lua · args.prompt: lua roxa");
+    expect(r).not.toContain("nao-vaza");
+  });
+  it("legado sem campo legível cai no rótulo, sem vazar o payload", () => {
+    const r = resumoLegivel({ ferramenta: "imagem", rotulo: "Gerar imagem", resumo: 'Gerar imagem: {"segredoInterno":"nao-vaza"}' });
+    expect(r).toBe("Gerar imagem");
+    expect(r).not.toContain("nao-vaza");
+  });
+  it("valor longo legado trunca com cabeça, cauda e indicação, dentro do teto", () => {
+    const cmd = `echo ${"a".repeat(300)} && rm -rf /tmp/x`;
+    const r = resumoLegivel({
+      ferramenta: "terminal", rotulo: "Executar comando no servidor",
+      resumo: `Executar comando no servidor: {"cmd":${JSON.stringify(cmd)}}`,
+    });
+    expect(r).toContain("comando: echo");
+    expect(r).toContain("rm -rf /tmp/x"); // a cauda aparece
+    expect(r).toMatch(/…\[\+\d+ caracteres\]…/);
+    expect(r.length).toBeLessThanOrEqual(240);
+  });
+  it("segredo óbvio em resumo humano gravado é redigido, resto fica", () => {
+    const r = resumoLegivel({
+      ferramenta: "terminal",
+      resumo: 'comando: curl -H "Authorization: Bearer abcdefghij" https://x.test && echo ok',
+    });
+    expect(r).not.toContain("abcdefghij");
+    expect(r).toContain("[oculto]");
+    expect(r).toContain("echo ok");
   });
 });
