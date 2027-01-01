@@ -2242,12 +2242,40 @@
   background:var(--sk-surface);border:1px solid rgba(127,127,127,.2);
   box-shadow:0 -10px 34px rgba(0,0,0,.55);
 }
-.m-tools{display:flex;gap:6px;overflow-x:auto;padding:0 2px 8px;scrollbar-width:none}
-.m-tools::-webkit-scrollbar{display:none}
-.m-tool{
-  flex:none;height:26px;padding:0 9px;border-radius:8px;font-size:11px;font-weight:500;
-  color: var(--sk-fg-3);border:1px solid rgba(127,127,127,.2);background:rgba(255,255,255,.03);
-  white-space:nowrap;cursor:pointer;transition:color .14s ease,border-color .14s ease,background .14s ease;
+/* chips do composer: uma linha só, rolagem horizontal com snap suave.
+   scrollbar oculta, mas o foco por teclado rola a linha (scroll-padding
+   reserva o respiro do outline de 2px+2px do refino.css, sem corte).
+   padding vertical 4+4 = mesma altura de antes (0+8): outline não é
+   cortado pelo overflow e o composer não cresce. */
+.dock.m-dock .m-tools{
+  display:flex;flex-wrap:nowrap;gap:5px;
+  overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;
+  -webkit-overflow-scrolling:touch;
+  padding:4px 4px;scrollbar-width:none;
+  scroll-snap-type:x proximity;scroll-behavior:smooth;
+  scroll-padding-inline:16px;
+}
+.dock.m-dock .m-tools::-webkit-scrollbar{display:none}
+/* seletor qualificado: padding/fonte compactos vencem o .m-tool de
+   refino.css (camada posterior); cor/borda seguem de lá. Sem min-height
+   aqui de propósito: 32px (refino) e 44px em toque (layout) prevalecem. */
+.dock.m-dock .m-tool{
+  flex:0 0 auto;scroll-snap-align:start;
+  display:inline-flex;align-items:center;gap:5px;
+  height:30px;padding:0 9px;border-radius:8px;font-size:11.5px;font-weight:500;
+  white-space:nowrap;cursor:pointer;
+}
+/* mobile: a linha sangra até a borda do composer (margin -8 cancela o
+   padding do .m-dock; especificidade maior vence o margin:-2px de
+   sistema.css) e o fade das bordas fica sobre o padding-inline de 12px,
+   então em repouso o 1º/último chip não nasce desbotado — só desbota
+   quem está entrando/saindo durante a rolagem ("Invest…" sem corte seco). */
+@media (max-width:759px){
+  form.dock.m-dock > .m-tools{
+    margin-inline:-8px;padding-inline:12px;
+    -webkit-mask-image:linear-gradient(to right,transparent,#000 12px,#000 calc(100% - 12px),transparent);
+    mask-image:linear-gradient(to right,transparent,#000 12px,#000 calc(100% - 12px),transparent);
+  }
 }
 .m-tool:hover,.m-tool:active{color: var(--sk-fg);border-color:rgba(220,38,38,.45);background:rgba(220,38,38,.1)}
 

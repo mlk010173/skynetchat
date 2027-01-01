@@ -2,6 +2,7 @@
 // - ArtefatoFrame: transforma um bloco ```html/svg em interface rodando em iframe isolado.
 // - NavegadorAoVivo: captura a página de tempos em tempos e mostra o quadro atualizado.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Dropdown from "./components/Dropdown.jsx";
 import { gravarLocal } from "./consentimento.js";
 import { SANDBOX_ARTEFATO, documentoArtefato } from "./artefato-doc.js";
 import { apagarChaveDoUsuario, chavePorUsuario } from "./dono-local.js";
@@ -152,9 +153,9 @@ export function NavegadorAoVivo({ alvo, inicial, provedor = "" }) {
         <span className={`nav-selo ${rodando ? "ligado" : ""}`}>{rodando ? "AO VIVO" : "PAUSADO"}</span>
         <span className="nav-alvo" title={alvo}>{alvo?.replace(/^https?:\/\//, "")}</span>
         <button type="button" onClick={capturar} disabled={carregando}>{carregando ? "…" : "atualizar"}</button>
-        <select aria-label="Intervalo" value={intervalo} onChange={(e) => setIntervalo(Number(e.target.value))}>
+        <Dropdown ariaLabel="Intervalo" value={intervalo} onChange={(v) => setIntervalo(Number(v))}>
           {[5, 10, 30, 60].map((s) => <option key={s} value={s}>{s}s</option>)}
-        </select>
+        </Dropdown>
         <button type="button" onClick={() => setRodando((v) => !v)}>{rodando ? "❚❚" : "▶"}</button>
         <button type="button" onClick={() => setCheio(true)} title="Tela cheia">⤢</button>
       </div>

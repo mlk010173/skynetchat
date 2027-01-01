@@ -4,6 +4,7 @@ import AuthShell from "../components/AuthShell.jsx";
 import { getSession, supabase } from "../lib.js";
 import { MODOS_INTELIGENCIA, lerModoInteligencia, salvarModoInteligencia } from "../inteligencia.js";
 import { gravarLocal } from "../consentimento.js";
+import Dropdown, { SecaoDropdown } from "../components/Dropdown.jsx";
 
 /** /settings — preferências reais persistidas no servidor (user_settings). */
 export default function Settings() {
@@ -51,45 +52,36 @@ export default function Settings() {
 
   return (
     <AuthShell title="CONFIGURAÇÕES" links={<Link to="/">VOLTAR AO CHAT</Link>}>
-      <div className="form-block">
-        <div className="form-title">TEMA DE FUNDO</div>
-        <div className="theme-picker">
-          <button type="button" className={theme === "black" ? "on" : ""} onClick={() => trocarTema("black")}>BLACK</button>
-          <button type="button" className={theme === "white" ? "on" : ""} onClick={() => trocarTema("white")}>WHITE</button>
-        </div>
-      </div>
+      <SecaoDropdown titulo="Geral" abertoInicial>
+        <label>Tema de fundo{" "}
+          <Dropdown ariaLabel="Tema de fundo" value={theme} onChange={trocarTema}
+            opcoes={[{ value: "black", label: "Escuro" }, { value: "white", label: "Claro" }]} />
+        </label>
+        <label>Notificações{" "}
+          <Dropdown ariaLabel="Notificações" value={notifs ? "on" : "off"}
+            onChange={(v) => { const on = v === "on"; setNotifs(on); persist({ notifications_enabled: on }); }}
+            opcoes={[{ value: "on", label: "Ativadas" }, { value: "off", label: "Desativadas" }]} />
+        </label>
+      </SecaoDropdown>
 
-      <div className="form-block">
-        <div className="form-title">INTELIGÊNCIA</div>
-        <div className="theme-picker" role="group" aria-label="Modo de inteligência">
-          {MODOS_INTELIGENCIA.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className={inteligencia === m.id ? "on" : ""}
-              aria-pressed={inteligencia === m.id}
-              title={m.desc}
-              onClick={() => setInteligencia(salvarModoInteligencia(m.id))}
-            >
-              {m.rotulo.toUpperCase()}
-            </button>
-          ))}
-        </div>
-        <p className="hint">
-          {MODOS_INTELIGENCIA.find((m) => m.id === inteligencia)?.desc
-            || "Modelo fixado na área avançada do chat; escolha um modo para voltar ao roteamento."}
-          {" "}A preferência vale para o chat neste navegador e é enviada ao servidor a cada pedido.
-        </p>
-      </div>
+      <SecaoDropdown titulo="Inteligência">
+        <Dropdown ariaLabel="Modo de inteligência" value={inteligencia}
+          onChange={(v) => setInteligencia(salvarModoInteligencia(v))}
+          opcoes={MODOS_INTELIGENCIA.map((m) => ({ value: m.id, label: m.rotulo, desc: m.desc }))} />
+        <p className="hint">A preferência vale para o chat neste navegador e é enviada ao servidor a cada pedido.</p>
+      </SecaoDropdown>
 
-      <div className="form-block">
-        <div className="form-title">NOTIFICAÇÕES</div>
-        <button type="button" className={notifs ? "on" : ""} onClick={() => { setNotifs(!notifs); persist({ notifications_enabled: !notifs }); }}>
-          {notifs ? "ATIVADAS" : "DESATIVADAS"}
-        </button>
-        <p className="hint">O sino na barra superior mostra avisos da conta quando ativo.</p>
-      </div>
 
+      <SecaoDropdown titulo="Conta e painel">
+        <Link className="drawer-item plain" to="/account"><span className="di-title">Minha conta</span></Link>
+        <Link className="drawer-item plain" to="/dashboard"><span className="di-title">Meu painel</span></Link>
+        <Link className="drawer-item plain" to="/permissoes"><span className="di-title">Permissões do agente</span></Link>
+      </SecaoDropdown>
+      <SecaoDropdown titulo="Privacidade e ajuda">
+        <Link className="drawer-item plain" to="/privacidade"><span className="di-title">Privacidade</span></Link>
+        <Link className="drawer-item plain" to="/cookies"><span className="di-title">Cookies</span></Link>
+        <Link className="drawer-item plain" to="/terms"><span className="di-title">Termos</span></Link>
+      </SecaoDropdown>
       {status && <p className="hint">{status}</p>}
       <p className="hint">Preferências salvas no servidor e sincronizadas entre dispositivos.</p>
     </AuthShell>

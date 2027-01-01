@@ -56,6 +56,32 @@
 }
 .aa-manager.aa-compacto { gap: 6px; font-size: 0.875rem; }
 
+/* --- minimizar/expandir a Activity UI (toggle ghost, sem card extra) ---
+   Recolhido sobra só a linha de status real + chevron; progresso e
+   feed desmontam. Expandido, o corpo entra com o mesmo aa-expand do
+   feed (desligado em prefers-reduced-motion, abaixo). */
+.aa-manager-cabecalho {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+}
+.aa-manager-cabecalho .aa-status { flex: 1; min-width: 0; }
+.aa-manager-toggle {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  min-width: 32px; min-height: 32px; padding: 0;
+  background: none; border: 0; border-radius: 8px; cursor: pointer;
+  color: var(--aa-muted);
+}
+@media (hover: hover) {
+  .aa-manager-toggle:hover { background: var(--aa-surface); color: var(--aa-text); }
+}
+.aa-manager-toggle:focus-visible { outline: 2px solid var(--aa-waiting); outline-offset: -2px; }
+.aa-manager-chevron { display: inline-flex; transition: transform 0.25s ease; }
+.aa-manager.aa-aberto .aa-manager-chevron { transform: rotate(180deg); }
+.aa-manager-corpo {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  animation: aa-expand 0.25s ease both;
+}
+.aa-manager.aa-compacto .aa-manager-corpo { gap: 6px; }
+
 /* --- texto dinâmico de status --- */
 .aa-status {
   display: flex;
@@ -285,11 +311,11 @@
 
 /* --- movimento reduzido: sem animação, estado continua legível --- */
 @media (prefers-reduced-motion: reduce) {
-  .aa-manager, .aa-status-titulo, .aa-status-icone, .aa-feed-lista, .aa-item, .aa-toast,
+  .aa-manager, .aa-manager-corpo, .aa-status-titulo, .aa-status-icone, .aa-feed-lista, .aa-item, .aa-toast,
   .aa-thinking i, .aa-spinner, .aa-badge.aa-running::before,
   .aa-skeleton-linha, .aa-progresso.aa-indeterminado .aa-progresso-barra {
     animation: none;
   }
-  .aa-progresso-barra, .aa-feed-chevron { transition: none; }
+  .aa-progresso-barra, .aa-feed-chevron, .aa-manager-chevron { transition: none; }
   .aa-progresso.aa-indeterminado .aa-progresso-barra { width: 100%; opacity: 0.5; }
 }

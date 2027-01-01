@@ -1,10 +1,30 @@
-/** Ícones SVG (stroke) no estilo do site: 24x24, traço 1.6, cor via currentColor. */
+import { useId } from "react";
+
+/**
+ * Ícones SVG (stroke) no estilo do site — contrato único para todos:
+ * viewBox 0 0 24 24, tamanho padrão 22x22, traço 1.6 com pontas/junções
+ * redondas, fill none e cor via currentColor (herda do contexto; ajuste
+ * com className/style no chamador, como já fazem Sidebar/Home/painéis).
+ *
+ * Decorativos por padrão: aria-hidden e focusable="false" (não entram na
+ * árvore de acessibilidade nem recebem foco; o nome acessível fica no
+ * botão/link que os envolve). Qualquer prop do chamador sobrescreve o
+ * padrão — width/height/className/style/aria-hidden etc. Se o chamador
+ * rotular o próprio ícone (aria-label/aria-labelledby/role), o
+ * aria-hidden padrão cai para o rótulo não ficar escondido.
+ * Exceção de marca: IconInstagram é badge preenchido com gradiente
+ * (sem currentColor), mas segue tamanho/viewBox/acessibilidade acima.
+ */
 const base = {
   width: 22, height: 22, viewBox: "0 0 24 24", fill: "none",
   stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round",
 };
+const acessibilidade = (props) => ({
+  "aria-hidden": props["aria-label"] || props["aria-labelledby"] || props.role ? undefined : true,
+  focusable: "false",
+});
 const make = (paths) => (props) => (
-  <svg {...base} {...props} aria-hidden="true">{paths}</svg>
+  <svg {...base} {...acessibilidade(props)} {...props}>{paths}</svg>
 );
 export const IconEdit = make(<><path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.4 2.6a2 2 0 0 1 2.9 2.9L12 14.8 8 16l1.2-4z"/></>);
 export const IconGift = make(<><rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/></>);
@@ -32,15 +52,19 @@ export const IconPlug = make(<><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M
 export const IconMail = make(<><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></>);
 export const IconDatabase = make(<><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></>);
 export const IconServer = make(<><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></>);
-export const IconInstagram = (props) => (
-  <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" {...props}>
-    <defs><linearGradient id="ig" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stopColor="#fd5"/><stop offset=".5" stopColor="#ff543e"/><stop offset="1" stopColor="#c837ab"/></linearGradient></defs>
-    <rect x="1" y="1" width="22" height="22" rx="6" fill="url(#ig)"/>
-    <rect x="6" y="6" width="12" height="12" rx="3.5" fill="none" stroke="#fff" strokeWidth="1.8"/>
-    <circle cx="12" cy="12" r="2.8" fill="none" stroke="#fff" strokeWidth="1.8"/>
-    <circle cx="16.2" cy="7.8" r=".9" fill="#fff"/>
-  </svg>
-);
+export const IconInstagram = (props) => {
+  // id único por instância: "ig" fixo duplicava no DOM com 2+ badges.
+  const gradiente = `ig-${useId().replace(/:/g, "")}`;
+  return (
+    <svg width={22} height={22} viewBox="0 0 24 24" {...acessibilidade(props)} {...props}>
+      <defs><linearGradient id={gradiente} x1="0" y1="1" x2="1" y2="0"><stop offset="0" stopColor="#fd5"/><stop offset=".5" stopColor="#ff543e"/><stop offset="1" stopColor="#c837ab"/></linearGradient></defs>
+      <rect x="1" y="1" width="22" height="22" rx="6" fill={`url(#${gradiente})`}/>
+      <rect x="6" y="6" width="12" height="12" rx="3.5" fill="none" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+      <circle cx="12" cy="12" r="2.8" fill="none" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
+      <circle cx="16.2" cy="7.8" r=".9" fill="#fff"/>
+    </svg>
+  );
+};
 
 export const IconClock = make(<><circle cx="12" cy="12" r="9"/><polyline points="12 6 12 12 16 14"/></>);
 export const IconZap = make(<><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></>);

@@ -6,14 +6,9 @@ import { chaveStorage, criarWidget, carregarWidgets, daSpec, porPalavras, salvar
 import { IconBell, IconBrain, IconChatPlus, IconChevron, IconCode, IconEdit, IconGlobe, IconImage, IconMenu, IconMic, IconMoon, IconPlus, IconSearch, IconSpark, IconStop, IconSun, IconTheme, IconTools, IconWave } from "../components/Icons.jsx";
 import Sidebar from "../components/Sidebar.jsx";
 import AcaoSheet, { ACOES } from "../components/AcaoSheet.jsx";
+import Dropdown, { SecaoDropdown } from "../components/Dropdown.jsx";
 
-const PLACEHOLDERS = [
-  "Pesquise fontes e fatos em tempo real...",
-  "Escreva, depure e execute código...",
-  "Automatize fluxos, envie e-mails e consulte memórias...",
-  "Analise documentos e extraia dados precisos...",
-  "Consulte clima, cotações e inteligência ao vivo...",
-];
+const PLACEHOLDERS = ["Perguntar ao SKYNET"];
 import { useAuth } from "../auth.jsx";
 import { api, buscarModelos, buscarTools, getSession, imagemDeResposta, preaquecerAgente, setModelList, streamChatAuto, supabase } from "../lib.js";
 import { responderLocal } from "../fallback.js";
@@ -89,9 +84,7 @@ const actions = [
   { label: "Pesquisar na web agora", icon: IconGlobe, color: "#60a5fa", desc: "fontes primárias e notícias ao vivo" },
   { label: "Abrir um site e ler a página", icon: IconGlobe, color: "#a78bfa", desc: "leitura profunda e extração" },
   { label: "Gerar uma imagem", icon: IconImage, color: "#fbbf24", desc: "geração direta sob comando" },
-  { label: "Tocar uma música ou vídeo", icon: IconWave, color: "#f472b6", desc: "player integrado no chat" },
-  { label: "Clima de hoje com gráfico", icon: IconBrain, color: "#34d399", desc: "previsão horária e 5 dias interativo" },
-  { label: "Criar um widget para o painel", icon: IconCode, color: "#ff6b6b", desc: "painel dinâmico em /widgets" },
+  { label: "Clima de hoje com gráfico", icon: IconBrain, color: "#34d399", desc: "previsão horária e 5 dias" },
 ];
 
 function formatHora(isoStr) {
@@ -290,7 +283,6 @@ export default function Home() {
     setAgenteSelecionado(salvarAgenteSelecionado(id));
   }, []);
   const [habilidades, setHabilidades] = useState([]);
-  const [habBusca, setHabBusca] = useState("");
   const [habPacote, setHabPacote] = useState("todos");
   const [plusOpen, setPlusOpen] = useState(false);
   const [limitHit, setLimitHit] = useState(false);
@@ -2568,33 +2560,6 @@ export default function Home() {
             )}
           </div>
         )}
-        <div className="m-tools" role="toolbar" aria-label="Pesquisa e recursos">
-          <button type="button" className="m-tool" onClick={() => setAcaoSheet("Pesquisar na web agora")}><IconSearch width={13} height={13} /> Pesquisar web</button>
-          <button type="button" className="m-tool" onClick={() => setAcaoSheet("Gerar uma imagem")}><IconImage width={13} height={13} /> Criar imagem</button>
-          <button
-            type="button"
-            className={`m-tool${ferramentaAtiva?.nome === "web_pesquisar" ? " on" : ""}`}
-            aria-pressed={ferramentaAtiva?.nome === "web_pesquisar"}
-            title="Arma a pesquisa web real para o próximo envio"
-            onClick={() => {
-              setFerramentaAtiva((atual) => (atual?.nome === "web_pesquisar" ? null : { nome: "web_pesquisar", args: {}, rotulo: "Pesquisa web" }));
-              say(ferramentaAtiva?.nome === "web_pesquisar" ? "Pesquisa web desarmada." : "Pesquisa web armada: o próximo envio pesquisa de verdade, com fontes.");
-            }}
-          ><IconGlobe width={13} height={13} /> Investigar</button>
-          <button
-            type="button"
-            className={`m-tool${agenteSelecionado === "programador" ? " on" : ""}`}
-            aria-pressed={agenteSelecionado === "programador"}
-            title="Seleciona o agente Programador no backend"
-            onClick={() => {
-              const novo = agenteSelecionado === "programador" ? "auto" : "programador";
-              trocarAgente(novo);
-              say(novo === "programador" ? "Agente Programador selecionado." : "Agente voltou para Automático.");
-            }}
-          ><IconCode width={13} height={13} /> Código</button>
-          <button type="button" className="m-tool" onClick={() => { window.location.hash = "#/ferramentas"; }}><IconTools width={13} height={13} /> Ferramentas</button>
-        </div>
-
         <div className={`m-campo${expandido ? " expandido" : ""}`}>
         {expandido ? (
           <textarea
@@ -2763,8 +2728,7 @@ export default function Home() {
                 )}
                 {notaInteligencia && <p className="pm-dica" role="note">{notaInteligencia}</p>}
 
-                <details className="pm-avancado">
-                  <summary>Área avançada · modelos habilitados e uso</summary>
+                <SecaoDropdown titulo="Área avançada · modelos e uso">
                   {avancado.estado === "carregando" && (
                     <>
                       <p className="pm-vazio" aria-live="polite">Consultando /models e /status…</p>
@@ -2815,37 +2779,22 @@ export default function Home() {
                       <button type="button" className="pm-retry" onClick={carregarAvancado}>Atualizar modelos e uso</button>
                     </>
                   )}
-                </details>
+                </SecaoDropdown>
               </div>
             )}
 
             {abaMotor === "habilidades" && (
               <div className="pm-corpo">
-                <input
-                  className="pm-busca"
-                  type="search"
-                  value={habBusca}
-                  onChange={(e) => setHabBusca(e.target.value)}
-                  placeholder="buscar habilidade (cpf, cep, juros, qr code…)"
-                  aria-label="Buscar habilidade"
+                <Dropdown
+                  ariaLabel="Pacote de habilidades"
+                  value={habPacote}
+                  onChange={setHabPacote}
+                  opcoes={["todos", ...Array.from(new Set(habilidades.map((h) => h.pacote)))].map((pac) => ({ value: pac, label: pac }))}
                 />
-                <div className="pm-pacotes">
-                  {["todos", ...Array.from(new Set(habilidades.map((h) => h.pacote)))].map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      className={`pm-pacote${habPacote === p ? " on" : ""}`}
-                      onClick={() => setHabPacote(p)}
-                    >
-                      {p}
-                    </button>
-                  ))}
-                </div>
                 <div className="pm-habs">
                   {habilidades
                     .filter((h) => habPacote === "todos" || h.pacote === habPacote)
-                    .filter((h) => !habBusca.trim() || `${h.nome} ${h.descricao} ${h.id}`.toLowerCase().includes(habBusca.trim().toLowerCase()))
-                    .map((h) => (
+                                        .map((h) => (
                       <button
                         key={h.id}
                         type="button"

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import Dropdown from "../components/Dropdown.jsx";
 import { getSession, contaAuth, api } from "../lib.js";
 import {
   ROLES,
@@ -24,7 +25,7 @@ export default function Admin() {
   const [auditoria, setAuditoria] = useState(null); // null = carregando
   const [auditoriaErro, setAuditoriaErro] = useState("");
   const [pendente, setPendente] = useState(null); // {alvo, campo, de, para}
-  const [busca, setBusca] = useState("");
+  const [filtroPlano, setFiltroPlano] = useState("todos");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [erro, setErro] = useState("");
@@ -115,13 +116,8 @@ export default function Admin() {
       <h1>Painel ADM</h1>
       {estado !== "ok" ? <p>{estado}</p> : <>
         <p>{contas.length} conta(s) listadas. Mudar plano/papel pede confirmação e fica na auditoria.</p>
-        <label>
-          Buscar conta{" "}
-          <input
-            type="search" value={busca} onChange={(e) => setBusca(e.target.value)}
-            placeholder="apelido, e-mail, plano ou papel" aria-label="Buscar conta"
-          />
-        </label>
+        <Dropdown ariaLabel="Filtrar por plano" value={filtroPlano} onChange={setFiltroPlano}
+          opcoes={[{ value: "todos", label: "Todos os planos" }, ...TIERS.map((t) => ({ value: t, label: t }))]} />
         {msg && <p className="aviso-ok" role="status">{msg}</p>}
         {erro && <p className="erro" role="alert">{erro}</p>}
         <div style={{overflowX:"auto"}}><table className="sk-table">
@@ -129,38 +125,32 @@ export default function Admin() {
             <th>Apelido</th><th>E-mail de recuperação</th><th>Plano</th><th>Papel</th>
             <th>Mensagens hoje</th><th>Visitas</th><th>Criada</th>
           </tr></thead>
-          <tbody>{contas.filter((c) => {
-            const q = busca.trim().toLowerCase();
-            if (!q) return true;
-            return [c.nickname, c.recoveryEmail, c.tier, c.role, c.id]
-              .some((v) => String(v ?? "").toLowerCase().includes(q));
-          }).map((c) => {
+          <tbody>{contas.filter((c) => filtroPlano === "todos" || c.tier === filtroPlano).map((c) => {
             const souEu = c.id === euId;
             return (<tr key={c.id}>
               <td>{c.nickname || "—"}{souEu ? " (você)" : ""}</td>
               <td>{c.recoveryEmail || "—"}{c.recoveryEmail ? (c.recoveryEmailVerified ? " ✓" : " (não verificado)") : ""}</td>
               <td>
-                <select
-                  aria-label={`Plano de ${rotuloConta(c)}`}
+                <Dropdown
+                  ariaLabel={`Plano de ${rotuloConta(c)}`}
                   value={c.tier}
                   disabled={busy}
-                  onChange={(e) => pedirMudanca(c, "tier", e.target.value)}
+                  onChange={(v) => pedirMudanca(c, "tier", v)}
                 >
                   {TIERS.map((t) => <option key={t} value={t}>{t}</option>)}
                   {!TIERS.includes(c.tier) && <option value={c.tier}>{c.tier}</option>}
-                </select>
+                </Dropdown>
               </td>
               <td>
-                <select
-                  aria-label={`Papel de ${rotuloConta(c)}`}
+                <Dropdown
+                  ariaLabel={`Papel de ${rotuloConta(c)}`}
                   value={c.role ?? "user"}
                   disabled={busy || souEu}
-                  title={souEu ? "Você não pode mudar o próprio papel" : undefined}
-                  onChange={(e) => pedirMudanca(c, "role", e.target.value)}
+                  onChange={(v) => pedirMudanca(c, "role", v)}
                 >
                   {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
                   {!ROLES.includes(c.role ?? "user") && <option value={c.role}>{c.role}</option>}
-                </select>
+                </Dropdown>
               </td>
               <td>{c.mensagensHoje ?? 0}</td><td>{c.visits ?? 0}</td>
               <td>{c.createdAt ? new Date(c.createdAt).toLocaleDateString("pt-BR") : "—"}</td>
@@ -176,13 +166,13 @@ export default function Admin() {
         </p>
         <p>Defaults: prazo opcional com teto de 7 dias; só admin entra durante a manutenção; suporte/e-mail pausado para não-admin.</p>
         <label>Modo{" "}
-          <select aria-label="Modo de manutenção" value={manutModo} disabled={manutBusy}
-            onChange={(e) => setManutModo(e.target.value)}>
+          <Dropdown ariaLabel="Modo de manutenção" value={manutModo} disabled={manutBusy}
+            onChange={(v) => setManutModo(v)}>
             <option value="manutencao">manutenção (bloqueia uso)</option>
             <option value="somente_leitura">somente leitura</option>
             <option value="degradado">degradado (só aviso)</option>
             <option value="normal">normal (desligar)</option>
-          </select>
+          </Dropdown>
         </label>{" "}
         {manutModo !== "normal" && <>
           <label>Mensagem{" "}

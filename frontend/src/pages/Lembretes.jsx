@@ -26,7 +26,6 @@ export default function Lembretes() {
   const [erro, setErro] = useState("");
   const [titulo, setTitulo] = useState("");
   const [quando, setQuando] = useState("");
-  const [filtro, setFiltro] = useState("");
 
   const carregar = useCallback(async (estado = aba) => {
     setBusy(true);
@@ -59,10 +58,7 @@ export default function Lembretes() {
     setBusy(false);
   };
 
-  const visiveis = useMemo(() => {
-    const t = filtro.trim().toLowerCase();
-    return t ? lista.filter((l) => `${l.titulo} ${l.detalhe ?? ""}`.toLowerCase().includes(t)) : lista;
-  }, [lista, filtro]);
+  const visiveis = lista;
 
   const vencidos = visiveis.filter(atrasado);
   const resto = visiveis.filter((l) => !atrasado(l));
@@ -128,13 +124,6 @@ export default function Lembretes() {
             {a === "abertos" ? "Em aberto" : a === "hoje" ? "Hoje" : a === "vencidos" ? "Atrasados" : "Todos"}
           </button>
         ))}
-        <input
-          className="lem-busca"
-          value={filtro}
-          onChange={(e) => setFiltro(e.target.value)}
-          placeholder="filtrar…"
-          aria-label="Filtrar lembretes"
-        />
       </div>
 
       {erro ? <p className="lem-erro">{erro}</p> : null}

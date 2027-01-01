@@ -2,6 +2,7 @@
 // `Artefato` renderiza a spec; `montarArtefato` busca os dados quando o pedido
 // pede notícias, vídeos, Instagram, fontes ou clima.
 import { useCallback, useEffect, useMemo, useState } from "react";
+import Dropdown from "./components/Dropdown.jsx";
 import { clima, noticias, resumo, social, videos, web } from "./pesquisa.js";
 import { pesquisarProfundo, relatorio } from "./agente.js";
 import { cambio, cripto, github, hackernews, pacote, papers, stackoverflow } from "./fontes-extra.js";
@@ -379,11 +380,11 @@ function Fontes({ spec }) {
           ))}
         </div>
         <div className="art-acoes">
-          <select value={ordem} onChange={(e) => setOrdem(e.target.value)} aria-label="ordenar fontes">
+          <Dropdown value={ordem} onChange={(v) => setOrdem(v)} ariaLabel="ordenar fontes">
             <option value="relevancia">relevância</option>
             <option value="recentes">mais recentes</option>
             <option value="alfabetica">A–Z</option>
-          </select>
+          </Dropdown>
           <button type="button" onClick={() => {
             const proximo = {};
             visiveis.forEach((f, i) => { if (f.excerto) proximo[i] = !todosAbertos; });
@@ -436,15 +437,15 @@ function Fontes({ spec }) {
           <div className="art-comparar-topo">
             <label>
               fonte A
-              <select value={comparando.a} onChange={(e) => setComparando({ ...comparando, a: Number(e.target.value) })}>
+              <Dropdown value={comparando.a} onChange={(v) => setComparando({ ...comparando, a: Number(v) })}>
                 {itens.map((f, i) => <option key={i} value={i}>{i + 1}. {limpar(f.titulo).slice(0, 42)}</option>)}
-              </select>
+              </Dropdown>
             </label>
             <label>
               fonte B
-              <select value={comparando.b} onChange={(e) => setComparando({ ...comparando, b: Number(e.target.value) })}>
+              <Dropdown value={comparando.b} onChange={(v) => setComparando({ ...comparando, b: Number(v) })}>
                 {itens.map((f, i) => <option key={i} value={i}>{i + 1}. {limpar(f.titulo).slice(0, 42)}</option>)}
-              </select>
+              </Dropdown>
             </label>
             <em>{dupla.diff.semelhanca}% de vocabulário em comum</em>
           </div>

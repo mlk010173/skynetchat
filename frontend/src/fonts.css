@@ -5,3 +5,86 @@
 @font-face { font-family: "SK Mono"; src: url("/fonts/mono-700.woff2") format("woff2"); font-weight: 600 700; font-display: swap; }
 @font-face { font-family: "SK Display"; src: url("/fonts/display-500.woff2") format("woff2"); font-weight: 500; font-display: swap; }
 @font-face { font-family: "SK Display"; src: url("/fonts/display-700.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+
+/* ==========================================================================
+   Escala tipográfica fluida (frente 10/20 — tipografia/espaçamento limpos)
+
+   Tokens --sk-text-* com clamp(): crescem suavemente com a viewport, sem
+   salto de breakpoint. Cada nível tem line-height (--sk-leading-*) e
+   letter-spacing (--sk-tracking-*) próprios: texto pequeno respira mais
+   (leading maior, tracking neutro); título aperta (leading menor, tracking
+   negativo, como já fazem .hero h1 e .auth-lado-titulo).
+
+   Opt-in de propósito: nenhum seletor global/elemento aqui, então nada muda
+   na tela até uma tela adotar a classe ou a variável. Os tokens --sk-t-* de
+   sistema.css seguem intactos (compatibilidade); estes são a escala nova.
+   Como fonts.css entra primeiro no main.jsx, folhas posteriores podem
+   sobrescrever qualquer token/utilitário sem !important.
+   ========================================================================== */
+:root {
+  /* tamanho fluido: mínimo (mobile) → máximo (desktop) */
+  --sk-text-xs: clamp(0.6875rem, 0.67rem + 0.08vw, 0.75rem);   /* 11 → 12px · legenda/meta */
+  --sk-text-sm: clamp(0.75rem, 0.73rem + 0.1vw, 0.8125rem);    /* 12 → 13px · apoio/UI densa */
+  --sk-text-base: clamp(0.875rem, 0.85rem + 0.12vw, 0.9375rem);/* 14 → 15px · corpo/chat */
+  --sk-text-lg: clamp(1rem, 0.96rem + 0.2vw, 1.125rem);        /* 16 → 18px · destaque/lead */
+  --sk-text-xl: clamp(1.125rem, 1.05rem + 0.35vw, 1.375rem);   /* 18 → 22px · subtítulo */
+  --sk-text-2xl: clamp(1.375rem, 1.2rem + 0.8vw, 1.875rem);    /* 22 → 30px · título de seção */
+  --sk-text-3xl: clamp(1.75rem, 1.45rem + 1.4vw, 2.625rem);    /* 28 → 42px · título de página */
+  --sk-text-display: clamp(2.25rem, 1.8rem + 2.2vw, 3.5rem);   /* 36 → 56px · hero */
+
+  /* altura de linha por nível (sem unidade: escala junto com a fonte) */
+  --sk-leading-xs: 1.45;
+  --sk-leading-sm: 1.5;
+  --sk-leading-base: 1.55;
+  --sk-leading-lg: 1.5;
+  --sk-leading-xl: 1.35;
+  --sk-leading-2xl: 1.2;
+  --sk-leading-3xl: 1.12;
+  --sk-leading-display: 1.05;
+
+  /* espaçamento entre letras por nível */
+  --sk-tracking-xs: 0.01em;
+  --sk-tracking-sm: 0;
+  --sk-tracking-base: -0.01em;
+  --sk-tracking-lg: -0.015em;
+  --sk-tracking-xl: -0.02em;
+  --sk-tracking-2xl: -0.025em;
+  --sk-tracking-3xl: -0.03em;
+  --sk-tracking-display: -0.035em;
+  --sk-tracking-overline: 0.12em; /* rótulo em caixa-alta (.sk-overline) */
+
+  /* respiro de leitura: largura de linha confortável + ritmo vertical */
+  --sk-measure: 65ch;        /* parágrafo padrão */
+  --sk-measure-narrow: 45ch; /* legenda, card estreito */
+  --sk-measure-wide: 75ch;   /* texto longo/documento */
+  --sk-flow-space: 1em;      /* espaço entre blocos irmãos (.sk-flow) */
+}
+
+/* Utilitários mínimos: um por nível, já com leading+tracking do nível.
+   Não definem cor/peso/família (exceto display) para compor com o resto. */
+.sk-text-xs { font-size: var(--sk-text-xs); line-height: var(--sk-leading-xs); letter-spacing: var(--sk-tracking-xs); }
+.sk-text-sm { font-size: var(--sk-text-sm); line-height: var(--sk-leading-sm); letter-spacing: var(--sk-tracking-sm); }
+.sk-text-base { font-size: var(--sk-text-base); line-height: var(--sk-leading-base); letter-spacing: var(--sk-tracking-base); }
+.sk-text-lg { font-size: var(--sk-text-lg); line-height: var(--sk-leading-lg); letter-spacing: var(--sk-tracking-lg); }
+.sk-text-xl { font-size: var(--sk-text-xl); line-height: var(--sk-leading-xl); letter-spacing: var(--sk-tracking-xl); }
+.sk-text-2xl { font-size: var(--sk-text-2xl); line-height: var(--sk-leading-2xl); letter-spacing: var(--sk-tracking-2xl); }
+.sk-text-3xl { font-size: var(--sk-text-3xl); line-height: var(--sk-leading-3xl); letter-spacing: var(--sk-tracking-3xl); }
+.sk-text-display {
+  font-family: var(--display, "SK Display", "SK Inter", system-ui, sans-serif);
+  font-size: var(--sk-text-display); line-height: var(--sk-leading-display); letter-spacing: var(--sk-tracking-display);
+}
+
+/* Rótulo curto em caixa-alta (eyebrow de seção, meta de card). */
+.sk-overline {
+  font-size: var(--sk-text-xs); line-height: var(--sk-leading-xs);
+  letter-spacing: var(--sk-tracking-overline); font-weight: 600; text-transform: uppercase;
+}
+
+/* Quebra de linha: títulos equilibrados, parágrafos sem órfã no fim.
+   text-wrap é progressivo — navegador sem suporte simplesmente ignora. */
+.sk-balance { text-wrap: balance; }
+.sk-pretty { text-wrap: pretty; }
+
+/* Largura de leitura e ritmo vertical entre blocos de texto. */
+.sk-measure { max-width: var(--sk-measure); }
+.sk-flow > * + * { margin-block-start: var(--sk-flow-space); }
