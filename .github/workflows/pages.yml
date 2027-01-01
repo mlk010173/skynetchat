@@ -1,6 +1,13 @@
 name: pages
+# Deploy gated pelo CI (auditoria 30, agente 19 P1-1): push na main NÃO
+# publica direto; publica quando o workflow "ci" termina verde na main
+# (checkout no head_sha testado). Manual continua possível p/ emergência.
+# Vercel/Render auto-deployam por fora do Actions: gate deles é branch
+# protection/required checks no painel (decisão do dono, não deste arquivo).
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 permissions:
@@ -9,20 +16,28 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   build:
+    # workflow_run: só com CI verde; workflow_dispatch: decisão manual
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
       - name: Testes do app (o codigo segue no repo)
         working-directory: frontend
         run: |
-          npm install
+          npm ci --no-audit --no-fund
           npm test
+      - name: Verificar segredos no espelho publicado
+        run: node scripts/verificar-bundle.mjs site
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

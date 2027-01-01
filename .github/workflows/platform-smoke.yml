@@ -17,6 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Check Render health
         shell: bash
         run: |
@@ -40,6 +44,10 @@ jobs:
           code="$(curl --silent --show-error --location --retry 3 --retry-delay 3 --retry-all-errors --max-time 25 -o /dev/null -w '%{http_code}' https://mlk010173.github.io/skynetchat/)"
           echo "GitHub Pages HTTP $code"
           test "$code" = "200"
+      # Todos os chunks referenciados 200 nos dois hosts (o homepage 200
+      # sozinho deixava o site preso no skeleton passar — agente 19 P1-3)
+      - name: Smoke de chunks (Vercel + GitHub Pages)
+        run: node scripts/smoke-chunks.mjs
       - name: Check Vercel only when explicitly configured
         if: ${{ vars.VERCEL_SMOKE_URL != '' }}
         env:
