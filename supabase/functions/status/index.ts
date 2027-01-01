@@ -18,7 +18,9 @@ import {
   classificarErroProbe,
   contarBytesComTeto,
   derivarIncidentesEDiagnostico,
+  incidentesPublicos,
   naoMedido,
+  statusOkDerivado,
   telemetriaApiLog,
   telemetriaUsoModelos,
   type ServicoMedido,
@@ -104,11 +106,14 @@ async function medirServicos(): Promise<ServicoMedido[]> {
       // REST raiz com anon key (pública): prova PostgREST de pé sem ler dado.
       id: "supabase-rest", nome: "Supabase REST",
       url: supabaseUrl && anonKey ? `${supabaseUrl}/rest/v1/` : null, timeoutMs: 4000,
-      init: { headers: { apikey: anonKey } },
+      init: { headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` } },
+      vivoSe: [401, 403], // 401 = vivo exigindo chave, não queda
     },
     {
       id: "supabase-auth", nome: "Supabase Auth",
       url: supabaseUrl ? `${supabaseUrl}/auth/v1/health` : null, timeoutMs: 4000,
+      init: anonKey ? { headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` } } : undefined,
+      vivoSe: [401, 403],
     },
     { id: "render-agente", nome: "Agente (Render)", url: `${agenteUrl}/health`, timeoutMs: 4000 },
     {
@@ -124,6 +129,7 @@ async function medirServicos(): Promise<ServicoMedido[]> {
     {
       id: "fallback-imagem", nome: "Fallback de imagem (Pollinations)",
       url: "https://image.pollinations.ai/", timeoutMs: 800, init: { method: "HEAD" },
+      vivoSe: [429], // limitando = vivo
     },
   ];
   const dados = await Promise.all(defs.map(medirProbe));
@@ -257,8 +263,9 @@ async function montarStatus(detalhado = false): Promise<Record<string, unknown>>
     .filter((s) => legado[s.id])
     .map((s) => ({ motor: legado[s.id], ok: s.ok === true, ms: s.ms }));
 
+  const okGeral = statusOkDerivado(bancoOk, listaServicos);
   const publico = {
-    ok: true,
+    ok: okGeral,
     verificado_em: verificado_em,
     resposta_ms: Math.round(performance.now() - inicio),
     banco: bancoOk ? "ok" : "falha",
@@ -267,12 +274,12 @@ async function montarStatus(detalhado = false): Promise<Record<string, unknown>>
     uso_24h: api.medido ? { chamadas_api: api.chamadas, erros: api.erros, taxa_erro: api.taxa_erro ?? null } : { chamadas_api: null, erros: null, taxa_erro: null },
     servicos: listaServicos.map(({ id, nome, ok, medido_em }) => ({ id, nome, ok, medido_em })),
     telemetria: { detalhado: false, rotulo: "Detalhe operacional restrito a admin/dev; público mostra só estado agregado." },
-    incidentes: incidentes.filter((i: any) => i.severidade === "critico").map(({ severidade, titulo }: any) => ({ severidade, titulo })),
+    incidentes: incidentesPublicos(incidentes).map(({ severidade, titulo }: any) => ({ severidade, titulo })),
     diagnostico: [],
   };
   if (!detalhado) return publico;
   return {
-    ok: true,
+    ok: okGeral,
     verificado_em: verificado_em,
     resposta_ms: Math.round(performance.now() - inicio),
     banco: bancoOk ? "ok" : "falha",

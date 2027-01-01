@@ -10,6 +10,7 @@ import { negacaoAvancado } from "../_shared/plano.ts";
 import { urlPublicaHttps } from "../_shared/ssrf.ts";
 import { ipDe, liberar } from "../_shared/limite.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { ferramentaBloqueada } from "../_shared/permissoes.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -34,7 +35,7 @@ const db = () =>
  * conta). A chave da pasta preserva o comportamento antigo: sessão/interna
  * usam accounts.id; JWT usa o uid do Auth (arquivos antigos não somem).
  */
-async function dono(req: Request): Promise<{ conta: string; tier: string; liberado: boolean } | null> {
+async function dono(req: Request): Promise<{ conta: string; tier: string; liberado: boolean; donos: string[] } | null> {
   const ident = await resolverIdentidade(req).catch(() => null);
   if (!ident) return null;
   // interno sem conta não tem pasta própria: sem x-conta-id não executa
@@ -45,7 +46,10 @@ async function dono(req: Request): Promise<{ conta: string; tier: string; libera
   const conta = viaSessao || ident.interno
     ? (ident.contaId ?? ident.id)
     : (ident.authUserId ?? ident.contaId ?? ident.id);
-  return { conta, tier: ident.tier, liberado: acessoAvancado(ident) };
+  return {
+    conta, tier: ident.tier, liberado: acessoAvancado(ident),
+    donos: [ident.id, ident.contaId ?? "", ident.authUserId ?? ""].filter(Boolean),
+  };
 }
 
 /** Normaliza um caminho dentro da pasta virtual. Nunca sai da raiz. */
@@ -310,6 +314,13 @@ Deno.serve(async (req) => {
 
   const url = new URL(req.url);
   const acao = url.searchParams.get("action") ?? (req.method === "GET" ? "listar" : "exec");
+  // "bloqueado" vale no botão direto: executar/limpar 403 (listar a
+  // própria pasta continua, p/ não prender os arquivos do dono).
+  if (acao !== "listar" &&
+      await ferramentaBloqueada(donoDaChamada.donos, "sandbox").catch(() => true)) {
+    return json({ ok: false, codigo: "permissao_bloqueada",
+      error: "Sandbox está bloqueado nas suas Permissões. Libere em Permissões para usar." }, 403);
+  }
 
   if (acao === "listar") {
     const lista = await arquivos(conta);

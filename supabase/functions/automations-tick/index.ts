@@ -1,6 +1,7 @@
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "https://rkgwhhtenfozdwzpvxjj.supabase.co";
+const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") || "").replace(/\/+$/, "");
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
-const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA";
+import { executarPromptAutomacao } from "../_shared/automacoes.ts";
+const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") || "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 const TICK_TOKEN = Deno.env.get("TICK_TOKEN") || ""; // sem fallback no codigo: token hardcoded no repo e token vazado (fail-closed sem o secret)
 
@@ -26,62 +27,6 @@ interface AutomationRun {
   iniciado_em: string;
   status: string;
   resultado: string;
-}
-
-async function executePrompt(prompt: string): Promise<string> {
-  const chatUrl = "https://rkgwhhtenfozdwzpvxjj.supabase.co/functions/v1/chat";
-  const anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJrZ3doaHRlbmZvemR3enB2eGpqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NTY2OTQsImV4cCI6MjEwODUzMjY5NH0.FRwfO66wi1ADFmSboCCwH1NWuz-212dDrIcuuiZ-0HA";
-
-  const res = await fetch(chatUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "apikey": anonKey,
-      "Authorization": `Bearer ${anonKey}`,
-    },
-    body: JSON.stringify({ conversationId: null, content: prompt }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Chat API HTTP ${res.status}: ${errText}`);
-  }
-
-  const rawText = await res.text();
-  let fullText = "";
-
-  const lines = rawText.split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-
-    if (trimmed.startsWith("0:")) {
-      try {
-        const str = JSON.parse(trimmed.slice(2));
-        if (typeof str === "string") fullText += str;
-      } catch (_) {}
-      continue;
-    }
-
-    if (trimmed.startsWith("data:")) {
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(jsonStr);
-        if (typeof parsed === "string") {
-          fullText += parsed;
-        } else if (parsed && typeof parsed.delta === "string") {
-          fullText += parsed.delta;
-        }
-      } catch (_) {}
-    }
-  }
-
-  if (!fullText.trim()) {
-    return `[RAW: status=${res.status}, len=${rawText.length}, sample=${JSON.stringify(rawText.slice(0, 300))}]`;
-  }
-
-  return fullText.trim();
 }
 
 function segredoConfere(recebido: string, esperado: string): boolean {
@@ -134,6 +79,8 @@ Deno.serve(async (req: Request) => {
     const automations: Automation[] = await autoRes.json();
     const now = new Date();
     const executedRuns: any[] = [];
+    const MAX_POR_TICK = 10; // restante roda no próximo tick, contado na resposta
+    let adiadas = 0;
 
     for (const auto of automations) {
       const runRes = await fetch(
@@ -166,38 +113,42 @@ Deno.serve(async (req: Request) => {
       if (!shouldRun) {
         continue;
       }
+      if (executedRuns.length >= MAX_POR_TICK) { adiadas++; continue; }
 
+      // Claim atômico ANTES de executar: índice único parcial
+      // automations_runs_one_executing_idx — tick sobreposto perde o
+      // insert e pula, em vez de executar a mesma automação duas vezes.
+      // Claim velho (>15min, processo morreu) é encerrado como erro.
+      const stale = new Date(Date.now() - 15 * 60_000).toISOString();
+      await fetch(
+        `${SUPABASE_URL}/rest/v1/automations_runs?automation_id=eq.${auto.id}&status=eq.executando&iniciado_em=lt.${stale}`,
+        { method: "PATCH", headers: { apikey: dbApiKey, Authorization: dbAuthHeader, "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "erro", resultado: "execução interrompida (claim expirado)" }) },
+      ).catch(() => null);
       const startTime = new Date().toISOString();
+      const claimRes = await fetch(`${SUPABASE_URL}/rest/v1/automations_runs`, {
+        method: "POST",
+        headers: { apikey: dbApiKey, Authorization: dbAuthHeader, "Content-Type": "application/json", Prefer: "return=representation" },
+        body: JSON.stringify({ automation_id: auto.id, iniciado_em: startTime, status: "executando", resultado: "" }),
+      });
+      if (!claimRes.ok) continue; // outro tick já está executando esta
+      const claimData = await claimRes.json().catch(() => null);
+      let runRecord = Array.isArray(claimData) ? claimData[0] : claimData;
+
       let status = "sucesso";
       let resultado = "";
-
       try {
-        resultado = await executePrompt(auto.prompt);
+        resultado = await executarPromptAutomacao(auto.prompt, auto.user_id, { timeoutMs: 60_000 });
       } catch (err: any) {
         status = "erro";
         resultado = `Erro na execução: ${err.message || String(err)}`;
       }
-
-      const saveRunRes = await fetch(`${SUPABASE_URL}/rest/v1/automations_runs`, {
-        method: "POST",
-        headers: {
-          "apikey": dbApiKey,
-          "Authorization": dbAuthHeader,
-          "Content-Type": "application/json",
-          "Prefer": "return=representation",
-        },
-        body: JSON.stringify({
-          automation_id: auto.id,
-          iniciado_em: startTime,
-          status,
-          resultado,
-        }),
-      });
-
-      let runRecord = null;
-      if (saveRunRes.ok) {
-        const savedData = await saveRunRes.json();
-        runRecord = Array.isArray(savedData) ? savedData[0] : savedData;
+      if (runRecord?.id) {
+        await fetch(`${SUPABASE_URL}/rest/v1/automations_runs?id=eq.${runRecord.id}`, {
+          method: "PATCH",
+          headers: { apikey: dbApiKey, Authorization: dbAuthHeader, "Content-Type": "application/json" },
+          body: JSON.stringify({ status, resultado }),
+        }).catch(() => null);
       }
 
       const notifBody = resultado.length > 250 ? resultado.slice(0, 250) + "..." : resultado;
@@ -240,6 +191,7 @@ Deno.serve(async (req: Request) => {
         ok: true,
         total_ativas: automations.length,
         executadas: executedRuns.length,
+        adiadas,
         runs: executedRuns,
         service_role_available: Boolean(SUPABASE_SERVICE_ROLE_KEY),
       }),

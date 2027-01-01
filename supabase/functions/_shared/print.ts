@@ -1,6 +1,7 @@
 // Captura de tela de página web sem chave de API.
 // Ordem: Microlink (melhor qualidade, devolve JSON) -> thum.io (imagem direta).
 import { lancarSeCancelado, sinalComTimeout } from "./cancelamento.ts";
+import { urlPublicaHttps } from "./ssrf.ts";
 
 const UA = "Mozilla/5.0 (compatible; SKYNETbot/1.0)";
 
@@ -14,13 +15,13 @@ function normalizar(alvo: string): string {
 }
 
 export async function capturarTela(alvo: string, largura = 1280, altura = 800, sinal?: AbortSignal | null): Promise<Captura> {
-  const url = normalizar(alvo);
-  if (!url) return { ok: false, erro: "informe o endereço da página" };
-  try {
-    new URL(url);
-  } catch {
-    return { ok: false, erro: "endereço inválido" };
-  }
+  const bruta = normalizar(alvo);
+  if (!bruta) return { ok: false, erro: "informe o endereço da página" };
+  // Anti-SSRF delegado: provedor de captura não busca host privado/local
+  // nem http com credencial embutida por nós.
+  const segura = urlPublicaHttps(bruta);
+  if (!segura.ok) return { ok: false, erro: "endereço não público bloqueado (anti-SSRF)" };
+  const url = segura.url;
 
   // 1. Microlink
   try {

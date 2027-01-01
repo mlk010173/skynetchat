@@ -96,7 +96,9 @@ test("contratos: toda aceitação de JWT confere a invalidação", () => {
   assert.match(auth, /provider_id: viaGmail\.id \? `gmail:/);
   const chat = ler("supabase/functions/chat/index.ts");
   assert.match(chat, /jwtAceitoParaConta\(authHeader\.slice\(7\)/);
-  for (const fn of ["conversations", "crm", "lembretes", "permissoes", "conta-excluir", "automations-run", "auth-code"]) {
+  // permissoes usa resolverIdentidade (que confere jwtAceitoParaConta acima)
+  assert.match(ler("supabase/functions/permissoes/index.ts"), /resolverIdentidade\(req\)/);
+  for (const fn of ["conversations", "crm", "lembretes", "conta-excluir", "automations-run", "auth-code"]) {
     assert.match(ler(`supabase/functions/${fn}/index.ts`), /jwtInvalidadoParaAuthUser/, fn);
   }
   // auth-code rotaciona ANTES de cunhar a sessão nova

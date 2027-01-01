@@ -11,9 +11,13 @@ function aplicarQuadro(linha: string, acc: Acumulado) {
   if (linha.startsWith("data:")) {
     try {
       const ev = JSON.parse(linha.slice(5).trim());
-      if (ev.delta) acc.resposta += String(ev.delta);
+      // O chat emite o quadro canônico (type:*.delta, com raciocínio) E o
+      // texto (0: no AI SDK, data:{delta} no legado). Contar os dois
+      // duplicava a resposta e vazava raciocínio p/ api/mcp/automações.
+      if (!ev.type && ev.delta) acc.resposta += String(ev.delta);
       if (ev.model) acc.modelo = String(ev.model);
       if (ev.conversationId) acc.conversa = String(ev.conversationId);
+      if (ev.response?.conversationId) acc.conversa = String(ev.response.conversationId);
       if (ev.error) acc.erro = String(ev.error);
     } catch { /* quadro parcial */ }
     return;
@@ -44,11 +48,19 @@ function aplicarQuadro(linha: string, acc: Acumulado) {
   } catch { /* quadro parcial */ }
 }
 
+/** Acumula um stream do chat (puro, testável): texto uma vez, sem raciocínio. */
+export function acumularRespostaChat(textoStream: string, modelo = "auto"): Resposta & { erro: string | null } {
+  const acc: Acumulado = { resposta: "", modelo, conversa: null, erro: null };
+  for (const bruta of String(textoStream ?? "").split("\n")) aplicarQuadro(bruta.trim(), acc);
+  return { answer: acc.resposta, model: acc.modelo, conversationId: acc.conversa, erro: acc.erro };
+}
+
 export async function perguntar(
   content: string,
   model = "auto",
   conversation: string | null = null,
   conta: string | null = null,
+  opts: { authUserId?: string | null; sinal?: AbortSignal; execucaoId?: string } = {},
 ): Promise<Resposta> {
   const url = `${Deno.env.get("SUPABASE_URL")}/functions/v1/chat`;
   const chaveServico = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -59,8 +71,13 @@ export async function perguntar(
       Authorization: `Bearer ${chaveServico}`,
       apikey: chaveServico,
       ...(conta ? { "x-conta-id": conta } : {}),
+      ...(!conta && opts.authUserId ? { "x-auth-user-id": opts.authUserId } : {}),
     },
-    body: JSON.stringify({ content, model, conversationId: conversation }),
+    body: JSON.stringify({
+      content, model, conversationId: conversation,
+      ...(opts.execucaoId ? { execucaoId: opts.execucaoId } : {}),
+    }),
+    signal: opts.sinal,
   });
   if (!r.ok || !r.body) {
     const texto = await r.text().catch(() => "");

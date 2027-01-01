@@ -49,8 +49,9 @@ test("contrato: replay de autorização fechado (expiração + continuado + clai
 
 test("contrato: decidir/autorizacaoVale com claim atômico de estado", () => {
   const s = ler("supabase/functions/_shared/permissoes.ts");
-  assert.match(s, /\.eq\("estado", "pendente"\)\s*\n\s*\.select\("id"\)/);
-  assert.match(s, /\.eq\("estado", "autorizado"\)\s*\n\s*\.select\("id"\)/);
+  // claim inclui expiração/continuado: expirado ou já retomado não consome
+  assert.match(s, /\.eq\("estado", "pendente"\)\s*\n\s*\.gt\("expira_em", new Date\(\)\.toISOString\(\)\)\s*\n\s*\.select\("id"\)/);
+  assert.match(s, /\.eq\("estado", "autorizado"\)\s*\n\s*\.is\("continuado_em", null\)/);
   // autorizar não rebaixa política própria critico/bloqueado
   assert.match(s, /atual\.politica === "leve"/);
 });

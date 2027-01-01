@@ -7,6 +7,9 @@ import {
   sessaoOpacaAnteriorAInvalidacao,
   sessaoOpacaExpirada,
 } from "./sessao-invalidacao.ts";
+import { ehHashTokenSessao, hashTokenSessao, valoresTokenSessao } from "./sessao-token.ts";
+
+export { hashTokenSessao };
 
 export { iatDoJwt, jwtAnteriorAInvalidacao };
 
@@ -17,6 +20,7 @@ export type Conta = {
   nickname: string | null;
   recovery_email: string | null;
   recovery_email_verified?: boolean;
+  auth_user_id?: string | null;
   created_at?: string;
   last_seen?: string | null;
   visits?: number;
@@ -37,22 +41,29 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
     "";
   if (!token || token.length < 32) return null;
   const db = svc();
+  const valores = await valoresTokenSessao(token);
   const { data: sess } = await db
     .from("acc_sessions")
-    .select("account_id, revoked, created_at, last_used")
-    .eq("token", token)
+    .select("token, account_id, revoked, created_at, last_used")
+    .in("token", valores)
     .maybeSingle();
+  // Migração legada: linha em texto puro vira hash no primeiro uso.
+  const tokenGravado = (sess as any)?.token as string | undefined;
+  if (sess && tokenGravado && !ehHashTokenSessao(tokenGravado)) {
+    await db.from("acc_sessions").update({ token: valores[0] }).eq("token", tokenGravado)
+      .then(() => {}, () => {});
+  }
   if (!sess || sess.revoked) return null;
   // Mesma expiração por inatividade (30d) de functions/auth: sem isto a
   // sessão opaca valia para sempre nas funções que usam este resolvedor.
   if (sessaoOpacaExpirada((sess as any).last_used)) {
-    await db.from("acc_sessions").update({ revoked: true }).eq("token", token)
+    await db.from("acc_sessions").update({ revoked: true }).in("token", valores)
       .then(() => {}, () => {});
     return null;
   }
   let { data: conta, error: erroConta } = await db
     .from("accounts")
-    .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked, sessions_invalidated_at")
+    .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked, sessions_invalidated_at, auth_user_id")
     .eq("id", sess.account_id)
     .maybeSingle();
   if (erroConta && /sessions_invalidated_at/.test(erroConta.message)) {
@@ -60,7 +71,7 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
     // (o revoked acima continua valendo).
     ({ data: conta } = await db
       .from("accounts")
-      .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked")
+      .select("id, tier, role, nickname, recovery_email, recovery_email_verified, created_at, last_seen, visits, blocked, auth_user_id")
       .eq("id", sess.account_id)
       .maybeSingle());
   }
@@ -68,7 +79,7 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
   // Rotação mata também a sessão opaca criada antes dela, mesmo se o
   // revoked não tiver sido gravado (defesa em profundidade, item 4).
   if (sessaoOpacaAnteriorAInvalidacao((sess as any).created_at, (conta as any).sessions_invalidated_at)) {
-    await db.from("acc_sessions").update({ revoked: true }).eq("token", token)
+    await db.from("acc_sessions").update({ revoked: true }).in("token", valores)
       .then(() => {}, () => {});
     return null;
   }
@@ -77,7 +88,7 @@ export async function contaDaSessao(req: Request): Promise<Conta | null> {
   const ultimoUsoMs = Date.parse(String((sess as any).last_used ?? ""));
   if (!Number.isFinite(ultimoUsoMs) || Date.now() - ultimoUsoMs > 60 * 60 * 1000) {
     await db.from("acc_sessions")
-      .update({ last_used: new Date().toISOString() }).eq("token", token)
+      .update({ last_used: new Date().toISOString() }).in("token", valores)
       .then(() => {}, () => {});
   }
   return (conta as Conta) ?? null;

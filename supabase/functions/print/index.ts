@@ -2,24 +2,13 @@
 // Público, com limite simples por IP para não virar gerador de carga.
 import { capturarTela } from "../_shared/print.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { ipDe, liberar } from "../_shared/limite.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info, x-session",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
-const janelas = new Map<string, { n: number; ate: number }>();
-const LIMITE = 40; // capturas por minuto por IP
-
-function liberado(ip: string): boolean {
-  const agora = Date.now();
-  const j = janelas.get(ip);
-  if (!j || agora > j.ate) { janelas.set(ip, { n: 1, ate: agora + 60_000 }); return true; }
-  if (j.n >= LIMITE) return false;
-  j.n += 1;
-  return true;
-}
-
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
 
@@ -40,13 +29,14 @@ Deno.serve(async (req) => {
       status: 400, headers: { ...cors, "content-type": "application/json" },
     });
   }
-  const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "sem-ip";
-  if (!liberado(ip)) {
+  if (!(await liberar("print:" + ipDe(req), 20, "minute"))) {
     return new Response(JSON.stringify({ ok: false, erro: "muitas capturas em pouco tempo, aguarde um minuto" }), {
       status: 429, headers: { ...cors, "content-type": "application/json" },
     });
   }
-  const r = await capturarTela(alvo, Math.min(Math.max(largura, 320), 1920), Math.min(Math.max(altura, 240), 1200));
+  const w = Number.isFinite(largura) ? Math.min(Math.max(largura, 320), 1920) : 1280;
+  const h = Number.isFinite(altura) ? Math.min(Math.max(altura, 240), 1200) : 800;
+  const r = await capturarTela(alvo, w, h);
   return new Response(JSON.stringify({ ...r, em: new Date().toISOString() }), {
     status: r.ok ? 200 : 502,
     headers: { ...cors, "content-type": "application/json", "cache-control": "no-store" },

@@ -5,6 +5,9 @@
 // Auth: sessão por código (x-session), JWT do Supabase Auth ou chamada interna
 // (service role + x-conta-id) do próprio chat.
 import { resolverIdentidade } from "../_shared/identidade.ts";
+import { ferramentaBloqueada } from "../_shared/permissoes.ts";
+import { ipDe, liberar } from "../_shared/limite.ts";
+import { guardManutencao } from "../_shared/manutencao-guard.ts";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -36,8 +39,8 @@ const ACOES: Record<string, string> = {
 // o fechamento PRO/dev/admin é do Computador/Codex (_shared/plano.ts).
 // A identidade é a do resolverIdentidade: o caminho antigo aceitava qualquer
 // Bearer + x-conta-id porque listUsers com a service key sempre passava.
-async function autorizado(req: Request): Promise<boolean> {
-  return Boolean(await resolverIdentidade(req).catch(() => null));
+async function autorizado(req: Request) {
+  return await resolverIdentidade(req).catch(() => null);
 }
 
 async function sha(algo: "SHA-1" | "SHA-256" | "SHA-512", texto: string): Promise<string> {
@@ -118,12 +121,24 @@ Deno.serve(async (req) => {
   if (req.method === "GET" && !url.searchParams.get("acao")) {
     return json({ ok: true, acoes: ACOES });
   }
-  if (!(await autorizado(req))) return json({ ok: false, error: "Entre na sua conta para usar as ferramentas." }, 401);
+  const bloqueioManut = await guardManutencao(req, { cors: CORS, escrita: req.method !== "GET" && req.method !== "HEAD" });
+  if (bloqueioManut) return bloqueioManut;
+  const ident = await autorizado(req);
+  if (!ident) return json({ ok: false, error: "Entre na sua conta para usar as ferramentas." }, 401);
+  const donos = [ident.id, ident.contaId ?? "", ident.authUserId ?? ""].filter(Boolean);
+  if (await ferramentaBloqueada(donos, "devtool").catch(() => true)) {
+    return json({ ok: false, codigo: "permissao_bloqueada",
+      error: "Ferramentas de engenharia estão bloqueadas nas suas Permissões." }, 403);
+  }
+  if (!(await liberar(`devtool:${ident.id}:${ipDe(req)}`, 60, "minute"))) {
+    return json({ ok: false, error: "muitas chamadas em pouco tempo", retry_after: 60 }, 429);
+  }
   if (req.method !== "POST" && req.method !== "GET") return json({ ok: false, error: "Método não suportado." }, 405);
 
   const corpo = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   const acao = (url.searchParams.get("acao") ?? String((corpo as Record<string, unknown>)?.acao ?? "")).toLowerCase();
   const texto = String((corpo as Record<string, unknown>)?.texto ?? url.searchParams.get("texto") ?? "");
+  if (texto.length > 20000) return json({ ok: false, error: "texto longo demais (máx. 20000 caracteres)" }, 400);
   const extra = String((corpo as Record<string, unknown>)?.extra ?? url.searchParams.get("extra") ?? "");
 
   try {
@@ -155,6 +170,7 @@ Deno.serve(async (req) => {
         return json({ ok: true, acao, uuids: Array.from({ length: n }, () => crypto.randomUUID()) });
       }
       case "regex": {
+        if (texto.length > 200) return json({ ok: false, acao, erro: "padrão regex longo demais (máx. 200 caracteres)" }, 400);
         const re = new RegExp(texto, extra.includes("g") ? extra : extra + "g");
         const alvo = String((corpo as Record<string, unknown>)?.alvo ?? "");
         const achados = [...alvo.matchAll(re)].slice(0, 50).map((m) => ({ match: m[0], index: m.index, grupos: m.slice(1) }));

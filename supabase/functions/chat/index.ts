@@ -1256,16 +1256,51 @@ Deno.serve(async (req) => {
   // p/ a identidade única — sem ela, JWT de A não acompanha x-session de B.
   let contaDoJwtId: string | null = null;
 
+  // ---- corpo ANTES de identidade/cota: JSON inválido, mensagem vazia ou
+  // longa demais respondem 400 sem queimar cota diária nem limite anônimo
+  // (antes a cota era consumida antes de ler o corpo).
+  let body: {
+    conversationId?: string; content?: string; model?: string; modo?: string;
+    continuar?: string; execucaoId?: string;
+    anexos?: unknown;
+    ferramenta?: unknown;
+    agente?: unknown;
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return json({ ok: false, error: "Corpo inválido." }, 400);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json({ ok: false, error: "Corpo inválido." }, 400);
+  }
+  const content = String(body.content ?? "")
+    .replace(/\n*\[orienta[cç][oõ]es do painel\][\s\S]*$/i, "")
+    .trim();
+  const { anexos, recusados: anexosRecusados } = normalizarAnexos(body.anexos);
+  if (!content && !anexos.length) return json({ ok: false, error: "Mensagem vazia." }, 400);
+  if (content.length > 4000) return json({ ok: false, error: "Mensagem longa demais (máx. 4000 caracteres)." }, 400);
+  const agenteEscolhido = normalizarAgente(body.agente);
+  const forcada = ferramentaForcada(body.ferramenta, content);
+  const execucaoCliente = chaveValida(body.execucaoId) ? body.execucaoId : null;
+  if (execucaoCliente) execucaoId = execucaoCliente;
+
   // ---- autenticação (opcional: modo anônimo) ----
+  // Identidade canônica: donoCanonico = accounts.id quando há conta
+  // vinculada (qualquer login), senão o uid do Auth. donosPermissao traz
+  // os dois ids p/ leitura dupla das políticas/pedidos já gravados —
+  // "bloqueado" vale nos dois logins e pedido de um login decide no outro.
+  // userId/contaId mantêm o namespace histórico de conversas.
   let userId: string | null = null;
   let contaId: string | null = null;
+  let donoCanonico: string | null = null;
+  let donosPermissao: string[] = [];
   let nickname: string | null = null;
   let papel: "dev" | "user" = "user";
   let tierConta = "free";
   let roleConta = "user";
-  // cota diária medida ao consumir a mensagem; vai no done/429 p/ a UI
-  // mostrar "usado de limite" real (fila C: contador visível, nada simulado)
   let cotaDia: { usado: number; limite: number } | null = null;
+  let cotaPendente: { chave: string; tier: string; plano: string } | null = null;
   const authHeader = req.headers.get("Authorization") ?? "";
   let jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
   // ADM por e-mail VERIFICADO em ADMIN_EMAILS vale no chat igual às outras
@@ -1274,21 +1309,17 @@ Deno.serve(async (req) => {
     verificado === true && typeof email === "string" &&
     emailsAdmin().includes(email.trim().toLowerCase());
   let emailAdminJwt = false;
+  let contaVinculadaJwt: string | null = null;
   if (authHeader.startsWith("Bearer ") && authHeader.length > 30) {
     const { data } = await svc.auth.getUser(authHeader.slice(7));
     userId = data?.user?.id ?? null;
     authUserIdObs = userId;
     const meta: any = data?.user ?? {};
-    // Só app_metadata: user_metadata é gravável pelo cliente (signUp options.data)
-    // e permitia o próprio usuário se declarar "dev" e escapar da cota.
     const papelBruto = String(meta?.app_metadata?.role ?? "").toLowerCase();
     if (["admin", "dev", "owner", "dono"].includes(papelBruto)) papel = "dev";
     emailAdminJwt = ehEmailAdmin(data?.user?.email, Boolean((data?.user as any)?.email_confirmed_at));
     const nick = data?.user?.user_metadata?.nickname;
     if (typeof nick === "string" && nick.trim()) nickname = nick.trim().slice(0, 40);
-    // Item 4: JWT emitido antes da rotação de código perde a identidade
-    // (cai para anônimo: sem cota, papel ou histórico da conta). A
-    // sessão opaca nova, se houver, continua valendo pelo caminho dela.
     if (userId) {
       const donoJwt = await contaPorAuthUserId(userId).catch(() => null);
       contaDoJwtId = donoJwt?.id ?? null;
@@ -1305,98 +1336,97 @@ Deno.serve(async (req) => {
         papel = "user";
         emailAdminJwt = false;
         nickname = null;
+      } else if (donoJwt) {
+        contaVinculadaJwt = donoJwt.id;
       }
     }
   }
 
   // ---- sessão do login por código secreto ----
   const conta = await contaDaSessao(req);
-  if (!conta && userId) {
-    // A cota é da CONTA (accounts.id). Usar o uid do Auth gravava órfãos em
-    // acc_uso e, quando a conta ainda não existia, o upsert falhava calado.
-    // Quem entra por e-mail/senha normalmente ainda NÃO tem linha em accounts
-    // (só o login por código cria). Nesse caso a cota é chaveada pelo uid do
-    // Auth — que é o que já acontece hoje — em vez de barrar o usuário.
-    const dono = await contaPorAuthUserId(userId).catch(() => null);
-    if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
-    const chaveCota = dono?.id ?? userId;
-    const tierCota = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free"; tierConta = tierCota;
-    if (dono?.role) roleConta = dono.role;
-    if (["admin", "dev", "owner", "dono"].includes(String(dono?.role ?? "").toLowerCase())) papel = "dev";
-    if (emailAdminJwt) { papel = "dev"; tierConta = "admin"; roleConta = "admin"; }
-    const usoEmail = papel === "dev"
-      ? { pode: true, usado: 0, limite: 0 }
-      : await consumirMensagem(chaveCota, tierCota);
-    cotaDia = { usado: usoEmail.usado, limite: usoEmail.limite };
-    if (!usoEmail.pode) {
-      return json({
-        ok: false,
-        cota: cotaDia,
-        error: `Você usou as ${usoEmail.limite} mensagens de hoje. Amanhã libera de novo.`,
-      }, 429);
-    }
-  }
   if (conta) {
+    contaVinculadaJwt = conta.id;
     contaId = conta.id;
     userId = conta.id;
     // identidade única também no apelido: sem nickname na conta da sessão,
     // não herda o do JWT (pode ser de outra pessoa no mesmo pedido).
     nickname = conta.nickname ?? null;
-    // identidade única: com x-session, o papel é o da conta — um JWT de
-    // outra conta no mesmo pedido não empresta dev/PRO para esta sessão.
+    donoCanonico = conta.id;
+    // JWT de OUTRA pessoa no mesmo pedido não empresta memória/permissão:
+    // com x-session, só o uid vinculado a ESTA conta conta como o mesmo dono.
+    if (authUserIdObs && conta.auth_user_id && authUserIdObs !== conta.auth_user_id) {
+      authUserIdObs = null;
+      emailAdminJwt = false;
+      jwtDoUsuario = null;
+    }
+    if (!authUserIdObs && conta.auth_user_id) authUserIdObs = conta.auth_user_id;
+    donosPermissao = [conta.id, authUserIdObs ?? ""].filter(Boolean);
     papel = ["admin", "dev", "owner", "dono"].includes(String(conta.role ?? "").toLowerCase()) ? "dev" : "user";
     tierConta = conta.role === "admin" ? "admin" : conta.tier;
     roleConta = conta.role ?? "user";
     if (ehEmailAdmin(conta.recovery_email, conta.recovery_email_verified)) {
       papel = "dev"; tierConta = "admin"; roleConta = "admin";
     }
-    const uso = papel === "dev"
-      ? { pode: true, usado: 0, limite: 0 }
-      : await consumirMensagem(conta.id, conta.role === "admin" ? "admin" : conta.tier);
-    if (uso.limite > 0) cotaDia = { usado: uso.usado, limite: uso.limite };
-    if (!uso.pode) {
-      return json({
-        ok: false,
-        cota: cotaDia,
-        error: `Você usou as ${uso.limite} mensagens de hoje do plano ${conta.tier}. Amanhã libera de novo` +
-          (conta.tier === "free" ? " ou ative o PRO para conversar sem esperar." : "."),
-      }, 429);
-    }
+    cotaPendente = { chave: conta.id, tier: tierConta, plano: conta.tier };
+  } else if (userId) {
+    // Login por e-mail: cota/permissão da conta vinculada quando existe;
+    // sem linha em accounts, a chave histórica é o uid do Auth.
+    const dono = await contaPorAuthUserId(userId).catch(() => null);
+    if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
+    contaVinculadaJwt = dono?.id ?? contaVinculadaJwt;
+    donoCanonico = dono?.id ?? userId;
+    donosPermissao = [donoCanonico, userId].filter((v, i, a) => a.indexOf(v) === i);
+    tierConta = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free";
+    if (dono?.role) roleConta = dono.role;
+    if (["admin", "dev", "owner", "dono"].includes(String(dono?.role ?? "").toLowerCase())) papel = "dev";
+    if (emailAdminJwt) { papel = "dev"; tierConta = "admin"; roleConta = "admin"; }
+    cotaPendente = { chave: dono?.id ?? userId, tier: tierConta, plano: dono?.tier ?? "free" };
   }
 
-  // ---- chamada interna (api/mcp): a conta vem assinada pelo service role ----
-  // Só vale quando o Authorization é exatamente a chave de serviço do projeto,
-  // então ninguém de fora consegue forjar "sou a conta X".
+  // ---- chamada interna (api/mcp/automações): conta assinada pelo service role ----
   const chaveServico = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   const chamadaInterna = chaveServico.length > 20 && authHeader === `Bearer ${chaveServico}`;
   const contaDoHeader = chamadaInterna ? (req.headers.get("x-conta-id") ?? "").trim() : "";
+  const authDoHeader = chamadaInterna ? (req.headers.get("x-auth-user-id") ?? "").trim() : "";
   if (!conta && contaDoHeader) {
     const { data: c } = await svc
       .from("accounts")
-      .select("id, tier, role, nickname, blocked, recovery_email, recovery_email_verified")
+      .select("id, tier, role, nickname, blocked, recovery_email, recovery_email_verified, auth_user_id")
       .eq("id", contaDoHeader)
       .maybeSingle();
     if (c && !c.blocked) {
       contaId = c.id;
       userId = c.id;
+      donoCanonico = c.id;
+      authUserIdObs = (c as any).auth_user_id ?? null;
+      donosPermissao = [c.id, authUserIdObs ?? ""].filter(Boolean);
       if (["admin", "dev", "owner", "dono"].includes(String(c.role ?? "").toLowerCase())) papel = "dev";
-      // sem isto, PRO via api/mcp caía no gate de avançadas como free
       tierConta = c.role === "admin" ? "admin" : (c.tier ?? "free");
       roleConta = c.role ?? "user";
       if (ehEmailAdmin((c as any).recovery_email, (c as any).recovery_email_verified)) {
         papel = "dev"; tierConta = "admin"; roleConta = "admin";
       }
       if (c.nickname) nickname = c.nickname;
-      const uso = await consumirMensagem(c.id, c.role === "admin" ? "admin" : c.tier);
-      if (!uso.pode) {
-        return json({
-          ok: false,
-          error: `Você usou as ${uso.limite} mensagens de hoje do plano ${c.tier}.`,
-        }, 429);
-      }
+      cotaPendente = { chave: c.id, tier: tierConta, plano: c.tier ?? "free" };
     }
+  } else if (!conta && !userId && authDoHeader) {
+    // Automação de dono só-e-mail (sem accounts): executa como o dono,
+    // com cota/memória dele — nunca como visitante anônimo.
+    const dono = await contaPorAuthUserId(authDoHeader).catch(() => null);
+    if (dono?.bloqueada) return json({ ok: false, error: "Esta conta está bloqueada." }, 403);
+    userId = authDoHeader;
+    authUserIdObs = authDoHeader;
+    donoCanonico = dono?.id ?? authDoHeader;
+    donosPermissao = [donoCanonico, authDoHeader].filter((v, i, a) => a.indexOf(v) === i);
+    tierConta = dono ? (dono.role === "admin" ? "admin" : dono.tier) : "free";
+    roleConta = dono?.role ?? "user";
+    if (["admin", "dev", "owner", "dono"].includes(String(dono?.role ?? "").toLowerCase())) papel = "dev";
+    cotaPendente = { chave: dono?.id ?? authDoHeader, tier: tierConta, plano: dono?.tier ?? "free" };
   }
 
+  // Chamada interna assinada: authUserIdObs veio de accounts.auth_user_id
+  // da própria conta (ou x-auth-user-id validado) — vínculo comprovado.
+  if (chamadaInterna && contaId && authUserIdObs) contaDoJwtId = contaId;
   // ---- identidade única (P0 memória): JWT de A + x-session/interna de B
   // nunca misturam. Havendo conta, ela manda; o uid do JWT só acompanha
   // com vínculo comprovado (contaDoJwtId === contaId). Sem isso,
@@ -1429,51 +1459,77 @@ Deno.serve(async (req) => {
   // Computador/Codex: só PRO/dev/admin (free = cota 0, _shared/plano.ts).
   const avancadoLiberado = papel === "dev" || podeAvancado({ tier: tierConta, role: roleConta });
 
-  // ---- visitante sem conta: limite por IP para não virar torneira de graça ----
-  // conta por codigo (x-session) OU usuario logado no Supabase nao entram no limite anonimo por IP
-  if (!conta && !userId && !(await liberar("chat-anon:" + ipDe(req), ANON_LIMIT, "hour"))) return respostaLimite();
-
-  // ---- corpo ----
-  // `modo` é só a preferência do cliente (automatico|leve|maximo); quem decide
-  // tiers/orçamento/revisão é o backend (Agent Core). Ausente = automático.
-  let body: {
-    conversationId?: string; content?: string; model?: string; modo?: string;
-    continuar?: string; execucaoId?: string;
-    /** anexos do composer (imagem multimodal / texto lido / metadados) */
-    anexos?: unknown;
-    /** atalho do composer: ferramenta real forçada (allowlist no _shared) */
-    ferramenta?: unknown;
-    /** agente especialista escolhido na tela (auto = classificação) */
-    agente?: unknown;
+  // ---- idempotência escopada e persistida (antes da cota) ----
+  // Memória do isolate = trava rápida; chat_execucoes = garantia entre
+  // instâncias. Chave no banco é hash(dono|execucaoId): mesmo id de outra
+  // conta não colide, e o id cru do cliente não vira chave global.
+  let chaveExecucaoBanco: string | null = null;
+  const escopoMemoria = execucaoCliente
+    ? `${donoCanonico ?? "anon:" + ipDe(req)}:${execucaoCliente}` : null;
+  const liberarExecucao = () => {
+    if (escopoMemoria) EXECUCOES.liberar(escopoMemoria);
+    if (chaveExecucaoBanco) {
+      const chave = chaveExecucaoBanco;
+      chaveExecucaoBanco = null;
+      segundoPlano(Promise.resolve(
+        svc.from("chat_execucoes").delete().eq("execucao_id", chave).eq("estado", "em_andamento"),
+      ).then(() => {}, () => {}));
+    }
   };
-  try {
-    body = await req.json();
-  } catch {
-    return json({ ok: false, error: "Corpo inválido." }, 400);
-  }
-  // o painel do usuario anexa "orientacoes do painel" ao texto; elas nao fazem
-  // parte do pedido e quebravam comandos como /sandbox ls e a deteccao de ferramentas
-  const content = String(body.content ?? "")
-    .replace(/\n*\[orienta[cç][oõ]es do painel\][\s\S]*$/i, "")
-    .trim();
-  // Anexos reais: imagem vira parte multimodal, texto lido entra delimitado,
-  // binário sem leitura vira metadado honesto (ver _shared/anexos.ts).
-  const { anexos, recusados: anexosRecusados } = normalizarAnexos(body.anexos);
-  if (!content && !anexos.length) return json({ ok: false, error: "Mensagem vazia." }, 400);
-  if (content.length > 4000) return json({ ok: false, error: "Mensagem longa demais (máx. 4000 caracteres)." }, 400);
-  const agenteEscolhido = normalizarAgente(body.agente);
-  const forcada = ferramentaForcada(body.ferramenta, content);
-
-  // idempotência: o mesmo execucaoId não processa (nem cobra) duas vezes.
-  // A correlação (log/uso/resposta) usa a chave do cliente quando válida e
-  // gera uma própria quando não — sem transformar ID gerado em idempotência.
-  const execucaoCliente = chaveValida(body.execucaoId) ? body.execucaoId : null;
-  if (execucaoCliente) execucaoId = execucaoCliente;
-  if (execucaoCliente && !EXECUCOES.reservar(execucaoCliente)) {
-    return json({ ok: false, duplicado: true, error: "Esta mensagem já está sendo processada." }, 409);
+  const concluirExecucao = () => {
+    if (escopoMemoria) EXECUCOES.concluir(escopoMemoria);
+    if (chaveExecucaoBanco) {
+      const chave = chaveExecucaoBanco;
+      segundoPlano(Promise.resolve(
+        svc.from("chat_execucoes")
+          .update({ estado: "concluido", atualizado_em: new Date().toISOString() })
+          .eq("execucao_id", chave),
+      ).then(() => {}, () => {}));
+    }
+  };
+  if (execucaoCliente && escopoMemoria) {
+    if (!EXECUCOES.reservar(escopoMemoria)) {
+      return json({ ok: false, duplicado: true, error: "Esta mensagem já está sendo processada." }, 409);
+    }
+    try {
+      const bruto = `${donoCanonico ?? "anon:" + ipDe(req)}|${execucaoCliente}`;
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bruto));
+      chaveExecucaoBanco = Array.from(new Uint8Array(buf))
+        .map((b) => b.toString(16).padStart(2, "0")).join("");
+      await svc.from("chat_execucoes").delete()
+        .eq("execucao_id", chaveExecucaoBanco).lt("expira_em", new Date().toISOString());
+      const linhaExec: Record<string, unknown> = {
+        execucao_id: chaveExecucaoBanco,
+        user_id: authUserIdObs,
+        conversa_id: /^[0-9a-f-]{36}$/i.test(String(body.conversationId ?? ""))
+          ? body.conversationId : null,
+        estado: "em_andamento",
+        expira_em: new Date(Date.now() + 10 * 60_000).toISOString(),
+        origem: "chat",
+      };
+      let { error: erroExec } = await svc.from("chat_execucoes")
+        .insert({ ...linhaExec, account_id: contaId ?? contaVinculadaJwt });
+      if (erroExec && /account_id|origem/.test(erroExec.message)) {
+        // migration de account_id ainda não aplicada: reserva sem a coluna
+        ({ error: erroExec } = await svc.from("chat_execucoes").insert(linhaExec));
+      }
+      if (erroExec) {
+        chaveExecucaoBanco = null;
+        if ((erroExec as any).code === "23505") {
+          EXECUCOES.liberar(escopoMemoria);
+          return json({ ok: false, duplicado: true, error: "Esta mensagem já está sendo processada." }, 409);
+        }
+        // Tabela indisponível não derruba o chat: fica a trava de memória
+        // (declarado no log, sem fingir garantia entre instâncias).
+        console.error("[chat] idempotência no banco indisponível", erroExec.message);
+      }
+    } catch (e) {
+      chaveExecucaoBanco = null;
+      console.error("[chat] idempotência no banco falhou", (e as Error).message);
+    }
   }
   if (sinalExecucao.aborted) {
-    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    liberarExecucao();
     return respostaCancelado();
   }
   const inicioExecucao = Date.now();
@@ -1482,11 +1538,35 @@ Deno.serve(async (req) => {
     autenticado: Boolean(userId || contaId), conteudo_chars: content.length,
   });
 
-  // ---- rate-limit anônimo por IP (persistido no banco) ----
-  if (!userId) {
-    const ip = (req.headers.get("x-forwarded-for") ?? "desconhecido").split(",")[0].trim();
+  // ---- cota diária: uma vez, depois de validar e deduplicar ----
+  if (cotaPendente && papel !== "dev") {
+    const uso = await consumirMensagem(cotaPendente.chave, cotaPendente.tier);
+    cotaDia = { usado: uso.usado, limite: uso.limite };
+    if (!uso.pode) {
+      liberarExecucao();
+      return json({
+        ok: false,
+        cota: cotaDia,
+        error: `Você usou as ${uso.limite} mensagens de hoje do plano ${cotaPendente.plano}. Amanhã libera de novo` +
+          (cotaPendente.plano === "free" ? " ou ative o PRO para conversar sem esperar." : "."),
+      }, 429);
+    }
+  } else if (cotaPendente) {
+    cotaDia = { usado: 0, limite: 0 };
+  }
+
+  // ---- visitante sem conta: limite por IP (depois da validação) ----
+  if (!conta && !userId) {
+    if (!(await liberar("chat-anon:" + ipDe(req), ANON_LIMIT, "hour"))) {
+      liberarExecucao();
+      return respostaLimite();
+    }
+    const ip = ipDe(req);
     const { error: insErr } = await svc.from("anon_requests").insert({ ip });
-    if (insErr) return json({ ok: false, error: "Falha ao registrar requisição." }, 500);
+    if (insErr) {
+      liberarExecucao();
+      return json({ ok: false, error: "Falha ao registrar requisição." }, 500);
+    }
     const since = new Date(Date.now() - 3_600_000).toISOString();
     const { count } = await svc
       .from("anon_requests")
@@ -1494,6 +1574,7 @@ Deno.serve(async (req) => {
       .eq("ip", ip)
       .gte("created_at", since);
     if ((count ?? 0) > ANON_LIMIT) {
+      liberarExecucao();
       return json({
         ok: false,
         error: `Limite de ${ANON_LIMIT} mensagens por hora atingido no modo anônimo. Crie uma conta gratuita (40 mensagens por dia).`,
@@ -1504,6 +1585,7 @@ Deno.serve(async (req) => {
   // ---- provedor de IA configurado? (antes de qualquer persistência) ----
   const apiKey = Deno.env.get("OPENAI_API_KEY");
   if (!apiKey) {
+    liberarExecucao();
     return json({
       ok: false,
       configured: false,
@@ -1565,10 +1647,11 @@ Deno.serve(async (req) => {
 
   const rota = await rotaP;
   if (sinalExecucao.aborted) {
-    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    liberarExecucao();
     return respostaCancelado();
   }
   if (!rota.fila.length) {
+    liberarExecucao();
     return json({
       ok: false,
       configured: false,
@@ -1623,7 +1706,7 @@ Deno.serve(async (req) => {
       .order("created_at", { ascending: false })
       .limit(30)
     : Promise.resolve({ data: [] as { role: string; content: string }[] });
-  const minhasP = userId ? memoriasDaConta(userId) : Promise.resolve([] as string[]);
+  const minhasP = donoCanonico ? memoriasDaConta(donoCanonico) : Promise.resolve([] as string[]);
   // Memory Engine (memoria_itens): recuperação contextual com isolamento e
   // expiração no núcleo puro; teto de 800ms e fail-soft — sem a tabela/
   // migration, o chat segue com acc_memory + memória vetorial de mensagens.
@@ -1723,8 +1806,17 @@ Deno.serve(async (req) => {
   // ---- RETOMADA: continua o que estava fazendo assim que houver autorização ----
   let retomada: { id: string; ferramenta: string; payload: Record<string, unknown>; texto: string; resumo: string } | null = null;
   if (userId) {
-    if (body.continuar) retomada = await pedidoPorId(userId, body.continuar);
-    else if (pareceAprovacao(content)) retomada = await pedidoParaContinuar(userId, convId);
+    if (body.continuar) retomada = await pedidoPorId(donosPermissao, body.continuar);
+    else if (pareceAprovacao(content)) retomada = await pedidoParaContinuar(donosPermissao, convId);
+    if (retomada) {
+      // Gate ANTES do claim: bloqueado/plano não queima a autorização.
+      const recursoRetomada = recursoDaFerramenta(retomada.ferramenta);
+      if ((recursoRetomada || ["infra", "deploy"].includes(retomada.ferramenta)) && !avancadoLiberado) {
+        retomada = null;
+      } else if ((await politicaDa(donosPermissao, retomada.ferramenta)) === "bloqueado") {
+        retomada = null;
+      }
+    }
     if (retomada) {
       // claim atômico: replay do mesmo continuar (ou dois "pode" simultâneos)
       // não executa a ferramenta autorizada uma segunda vez
@@ -1751,7 +1843,7 @@ Deno.serve(async (req) => {
   // Anexo persiste em payload.anexos (imagem redimensionada volta no
   // histórico); sem a coluna payload, grava sem o extra em vez de 500.
   if (sinalExecucao.aborted) {
-    if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+    liberarExecucao();
     return respostaCancelado();
   }
   if (userId && convId) {
@@ -1812,11 +1904,9 @@ Deno.serve(async (req) => {
 
   // ---- memoria automatica legada (agent_memory): PORTÃO DE ESCRITA ----
   // Só com pedido explícito de guardar E sem conteúdo sensível
-  // (podeGravarMemoriaAutomatica). Antes a regex ampla gravava o texto
-  // cru ("minha senha é ...", CPF, token) sem filtro nem consentimento.
-  // Fato implícito segue coberto pela extração de candidatos abaixo.
-  if (!sinalExecucao.aborted && userId && podeGravarMemoriaAutomatica(content).pode) {
-    try { await svc.from("agent_memory").insert({ email: userId, texto: content.slice(0, 500) }); } catch { /* opcional */ }
+  // (podeGravarMemoriaAutomatica), sob o dono canônico (P1).
+  if (!sinalExecucao.aborted && donoCanonico && podeGravarMemoriaAutomatica(content).pode && !detectarSensivel(content).sensivel) {
+    try { await svc.from("agent_memory").insert({ email: donoCanonico, texto: content.slice(0, 500) }); } catch { /* opcional */ }
   }
 
   // ---- Memory Engine: candidatos duráveis -> memoria_itens ----
@@ -2139,7 +2229,7 @@ Deno.serve(async (req) => {
       const enviaErro = (e: string) => {
         if (streamCancelado || terminalEntregue) return; // cancelado nunca vira falhou
         terminalEntregue = true;
-        if (execucaoCliente) EXECUCOES.liberar(execucaoCliente); // falhou sem resposta: pode reenviar
+        liberarExecucao(); // falhou sem resposta: pode reenviar
         metricas.registrar({ operacao: "chat", ok: false, duracaoMs: Date.now() - inicioRequisicao });
         registrarLog({
           servico: "chat", evento: "erro", nivel: "warn", execucaoId,
@@ -2163,7 +2253,7 @@ Deno.serve(async (req) => {
       const enviaFim = (meta: Record<string, unknown>) => {
         if (streamCancelado || terminalEntregue) return; // terminal já é agent.cancelled
         terminalEntregue = true;
-        if (execucaoCliente) EXECUCOES.concluir(execucaoCliente);
+        concluirExecucao();
         try {
           // métrica real por mensagem (estimativa de tokens; o provedor não devolve contagem no stream)
           const uso = montarUso({
@@ -2366,7 +2456,7 @@ Deno.serve(async (req) => {
             );
             continue;
           }
-          const base = await politicaDa(userId ?? "", tool.name);
+          const base = await politicaDa(donosPermissao, tool.name);
           if (streamCancelado) break;
           const politica = papel === "dev" && base === "leve" ? "livre" : base;
           if (politica === "bloqueado") {
@@ -2392,11 +2482,11 @@ Deno.serve(async (req) => {
               });
               continue;
             }
-            const vale = await autorizacaoVale(userId, tool.name, tool.payload);
+            const vale = await autorizacaoVale(donosPermissao, tool.name, tool.payload);
             if (streamCancelado) break;
             if (!vale.autorizado) {
               const resumo = resumoPedido(tool);
-              const pedido = await pedirAutorizacao(userId, tool.name, tool.payload, resumo, {
+              const pedido = await pedirAutorizacao(donosPermissao, tool.name, tool.payload, resumo, {
                 conversa: convId,
                 texto: content,
               });
@@ -3020,8 +3110,8 @@ Deno.serve(async (req) => {
             if (recursoDaFerramenta(nome) && !avancadoLiberado) continue;
             // consentimento vale também p/ ferramenta pedida pelo modelo:
             // bloqueado/leve/crítico não executa sem o cartão (ex.: imagem)
-            const politicaModelo = papel === "dev" && (await politicaDa(userId ?? "", nome)) === "leve"
-              ? "livre" : await politicaDa(userId ?? "", nome);
+            const baseModelo = await politicaDa(donosPermissao, nome);
+            const politicaModelo = papel === "dev" && baseModelo === "leve" ? "livre" : baseModelo;
             if (politicaModelo !== "livre") {
               llmMessages.push({ role: "system",
                 content: `A ferramenta ${nome} NÃO foi executada: política "${politicaModelo}" exige autorização do usuário no cartão. Diga isso em uma frase, sem afirmar que executou.` });
@@ -3257,7 +3347,7 @@ Deno.serve(async (req) => {
         await fecharStream();
       } catch (err) {
         if (streamCancelado) {
-          if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+          liberarExecucao();
           await aoCancelarStream?.();
           await fecharStream();
           return;
@@ -3270,7 +3360,7 @@ Deno.serve(async (req) => {
           servico: "chat", evento: "falha_stream", nivel: "error", execucaoId,
           erroCodigo: nome.slice(0, 60), duracaoMs: Date.now() - inicioRequisicao,
         });
-        if (execucaoCliente) EXECUCOES.liberar(execucaoCliente);
+        liberarExecucao();
         enviaErro(`Sem conexão com o provedor de IA (${nome}: ${msg}).`);
         await fecharStream();
       }

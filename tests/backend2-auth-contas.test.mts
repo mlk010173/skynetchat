@@ -29,7 +29,7 @@ test("sessaoOpacaExpirada: 30d de inatividade, ilegível expira", () => {
 
 test("contaDaSessao expira, revoga e renova last_used com teto de 1x/hora", () => {
   const sessao = ler("supabase/functions/_shared/sessao.ts");
-  assert.match(sessao, /select\("account_id, revoked, created_at, last_used"\)/);
+  assert.match(sessao, /select\("token, account_id, revoked, created_at, last_used"\)/);
   assert.match(sessao, /sessaoOpacaExpirada\(\(sess as any\)\.last_used\)/);
   assert.match(sessao, /Date\.now\(\) - ultimoUsoMs > 60 \* 60 \* 1000/);
 });

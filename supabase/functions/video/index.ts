@@ -18,6 +18,8 @@
 // separado do de imagem, sem migration nova).
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { resolverIdentidade } from "../_shared/identidade.ts";
+import { ferramentaBloqueada } from "../_shared/permissoes.ts";
 import {
   classificarErroVideo,
   corpoVideoCosmos,
@@ -88,6 +90,17 @@ Deno.serve(async (req) => {
   }
   const prompt = String(body.prompt ?? body.p ?? "").trim().slice(0, 1200);
   if (!prompt) return json(400, { ok: false, error: "prompt obrigatorio" });
+
+  // Vídeo é geração cara: exige login (antes qualquer anônimo gastava a
+  // quota/chave, só limitado por IP) e respeita "bloqueado" do dono.
+  const ident = await resolverIdentidade(req).catch(() => null);
+  if (!ident) return json(401, { ok: false, codigo: "login_necessario", error: "Entre na sua conta para gerar vídeo." });
+  if (!(ident.interno && !ident.contaId)) {
+    const donos = [ident.id, ident.contaId ?? "", ident.authUserId ?? ""].filter(Boolean);
+    if (await ferramentaBloqueada(donos, "video").catch(() => true)) {
+      return json(403, { ok: false, codigo: "permissao_bloqueada", error: "Gerar vídeo está bloqueado nas suas Permissões." });
+    }
+  }
 
   const aspectoPedido = String(body.aspect_ratio ?? body.aspecto ?? "16:9");
   const aspecto = ["1:1", "16:9", "9:16", "4:3", "3:4"].includes(aspectoPedido) ? aspectoPedido : "16:9";
