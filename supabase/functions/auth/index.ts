@@ -35,7 +35,8 @@ import {
   enviarGmail,
   gmailConfigurado,
 } from "../_shared/gmail.ts";
-import { enviarResend } from "../_shared/resend.ts";
+import { enviarResend, resolverDestinoSuporte, resolverRemetente } from "../_shared/resend.ts";
+import { detectarSensivel } from "../_shared/memoria.ts";
 
 const CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -256,12 +257,20 @@ async function enviarEmail(
   // recusarem, o erro dos dois fica gravado e volta no motivo — a
   // entrega nunca é fingida.
   const erros: string[] = [];
-  const viaResend = await enviarResend(fetch, {
-    apiKey: Deno.env.get("RESEND_API_KEY") ?? "",
-    from: Deno.env.get("MAIL_FROM") ?? Deno.env.get("RESEND_FROM") ?? "SKYNETchat <suporte@skynetchat.net>",
-    to: opts.to, subject: opts.subject, body: opts.body,
-    idempotencyKey: `email_outbox:${linha.id}`,
+  // Sem default de domínio de terceiro: sem MAIL_FROM/RESEND_FROM válido
+  // o Resend nem é tentado (erro honesto abaixo) e o Gmail assume.
+  const remetente = resolverRemetente({
+    MAIL_FROM: Deno.env.get("MAIL_FROM"),
+    RESEND_FROM: Deno.env.get("RESEND_FROM"),
   });
+  const viaResend = remetente
+    ? await enviarResend(fetch, {
+      apiKey: Deno.env.get("RESEND_API_KEY") ?? "",
+      from: remetente,
+      to: opts.to, subject: opts.subject, body: opts.body,
+      idempotencyKey: `email_outbox:${linha.id}`,
+    })
+    : { enviado: false, motivo: "Resend: MAIL_FROM/RESEND_FROM ausente ou invalido (sem remetente padrao)" };
   if (viaResend.enviado) {
     await svc.from("email_outbox").update({
       status: "sent",
@@ -811,7 +820,17 @@ Deno.serve(async (req) => {
       const email = String(corpo.email ?? conta?.recovery_email ?? "").trim().toLowerCase();
       const mensagem = String(corpo.message ?? corpo.mensagem ?? "").slice(0, 4000);
       if (!mensagem) return json({ ok: false, error: "Escreva sua mensagem." }, 400);
-      const suporte = Deno.env.get("MAIL_SUPPORT") ?? "suporte@skynetchat.net";
+      // Sem default: MAIL_SUPPORT ausente = suporte não configurado.
+      // A mensagem (e-mail + conta + texto) nunca vai p/ caixa de
+      // terceiro por omissão de secret; erro honesto, nada enfileirado.
+      const suporte = resolverDestinoSuporte({ MAIL_SUPPORT: Deno.env.get("MAIL_SUPPORT") });
+      if (!suporte) {
+        return json({
+          ok: false,
+          codigo: "suporte_nao_configurado",
+          error: "Suporte nao configurado no servidor (MAIL_SUPPORT ausente). Sua mensagem nao foi enviada.",
+        }, 503);
+      }
       const envio = await enviarEmail(svc, {
         accountId: conta?.id ?? null,
         to: suporte,
@@ -831,6 +850,16 @@ Deno.serve(async (req) => {
       const chave = String(corpo.chave ?? corpo.key ?? "").trim().slice(0, 80);
       const valor = String(corpo.valor ?? corpo.value ?? corpo.texto ?? corpo.conteudo ?? corpo.content ?? "").trim().slice(0, 2000);
       if (!chave || !valor) return json({ ok: false, error: "Informe o que guardar." }, 400);
+      // Portão de escrita: segredo/dado sensível nunca vira memória
+      // (acc_memory entra no prompt do chat). Motivos só, sem ecoar valor.
+      const sensivel = detectarSensivel(`${chave} ${valor}`);
+      if (sensivel.sensivel) {
+        return json({
+          ok: false,
+          codigo: "memoria_sensivel",
+          error: `Nao guardo conteudo sensivel em memoria (${sensivel.motivos.join(", ")}).`,
+        }, 400);
+      }
       await svc.from("acc_memory").upsert({
         account_id: conta.id,
         chave,

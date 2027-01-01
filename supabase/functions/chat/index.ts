@@ -15,7 +15,7 @@ import { ferramentaForcada, mesclarFerramentas } from "../_shared/ferramenta-for
 import { contaDaSessao, consumirMensagem, contaPorAuthUserId, jwtAceitoParaConta, memoriasDaConta } from "../_shared/sessao.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import { negacaoAvancado, podeAvancado, recursoDaFerramenta } from "../_shared/plano.ts";
-import { emailsAdmin } from "../_shared/identidade.ts";
+import { donoUnicoMemoria, emailsAdmin } from "../_shared/identidade.ts";
 import {
   politicaDa, pedirAutorizacao, autorizacaoVale, PADROES, ROTULOS as ROTULOS_PERM,
   pareceAprovacao, pedidoParaContinuar, pedidoPorId, marcarContinuado,
@@ -24,7 +24,7 @@ import { liberar, ipDe, respostaLimite } from "../_shared/limite.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
 import { aplicarOrcamento, chaveValida, montarUso, RegistroIdempotencia } from "../_shared/orcamento.ts";
 import { headersCorrelacao, metricas, registrarLog, resolverExecucaoId } from "../_shared/observabilidade.ts";
-import { extrairCandidatos, filtrarRecuperaveis, hashConteudo, montarContexto } from "../_shared/memoria.ts";
+import { detectarSensivel, extrairCandidatos, filtrarRecuperaveis, hashConteudo, montarContexto, podeGravarMemoriaAutomatica } from "../_shared/memoria.ts";
 import { ehErroPayloadAusente, payloadParaGravar, resumoErroBanco } from "../_shared/mensagens.ts";
 import {
   criarControlePlanning, criarPersistenciaSegundoPlano, decidirEventoModelo,
@@ -895,6 +895,12 @@ async function callTool(tool: DetectedTool, conta: string | null = null, jwt: st
       if (acao === "salvar") {
         const texto = String(tool.payload?.texto ?? "").trim();
         if (texto.length < 4) return { ok: false, erro: "nada para guardar" };
+        // Portão de escrita: segredo/dado sensível nunca vira memória
+        // (acc_memory entra no prompt). Motivos só, sem ecoar o valor.
+        const sensivel = detectarSensivel(texto);
+        if (sensivel.sensivel) {
+          return { ok: false, erro: `não guardo conteúdo sensível em memória (${sensivel.motivos.join(", ")})` };
+        }
         const chave = "nota-" + texto.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 42);
         const r = await fetch(`${base}/rest/v1/acc_memory?on_conflict=account_id,chave`, {
           method: "POST",
@@ -1246,6 +1252,9 @@ Deno.serve(async (req) => {
   // correlação: header já vale aqui; o corpo (execucaoId) é resolvido abaixo
   let execucaoId = resolverExecucaoId(req.headers).id;
   let authUserIdObs: string | null = null;
+  // accounts.id vinculada ao JWT (accounts.auth_user_id): prova de vínculo
+  // p/ a identidade única — sem ela, JWT de A não acompanha x-session de B.
+  let contaDoJwtId: string | null = null;
 
   // ---- autenticação (opcional: modo anônimo) ----
   let userId: string | null = null;
@@ -1258,7 +1267,7 @@ Deno.serve(async (req) => {
   // mostrar "usado de limite" real (fila C: contador visível, nada simulado)
   let cotaDia: { usado: number; limite: number } | null = null;
   const authHeader = req.headers.get("Authorization") ?? "";
-  const jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
+  let jwtDoUsuario = /^Bearer\s+ey/i.test(authHeader) ? authHeader.slice(7) : null;
   // ADM por e-mail VERIFICADO em ADMIN_EMAILS vale no chat igual às outras
   // funções (acessoAvancado); antes o chat tratava esse ADM como free.
   const ehEmailAdmin = (email: unknown, verificado: unknown) =>
@@ -1282,6 +1291,7 @@ Deno.serve(async (req) => {
     // sessão opaca nova, se houver, continua valendo pelo caminho dela.
     if (userId) {
       const donoJwt = await contaPorAuthUserId(userId).catch(() => null);
+      contaDoJwtId = donoJwt?.id ?? null;
       // Conta bloqueada não conversa nem como "dev" (app_metadata) nem
       // caindo para anônimo. Com x-session presente, quem manda é a
       // sessão opaca (contaDaSessao já recusa conta bloqueada).
@@ -1291,6 +1301,7 @@ Deno.serve(async (req) => {
       if (donoJwt && !jwtAceitoParaConta(authHeader.slice(7).trim(), donoJwt.sessionsInvalidatedAt)) {
         userId = null;
         authUserIdObs = null;
+        contaDoJwtId = null;
         papel = "user";
         emailAdminJwt = false;
         nickname = null;
@@ -1328,7 +1339,9 @@ Deno.serve(async (req) => {
   if (conta) {
     contaId = conta.id;
     userId = conta.id;
-    if (conta.nickname) nickname = conta.nickname;
+    // identidade única também no apelido: sem nickname na conta da sessão,
+    // não herda o do JWT (pode ser de outra pessoa no mesmo pedido).
+    nickname = conta.nickname ?? null;
     // identidade única: com x-session, o papel é o da conta — um JWT de
     // outra conta no mesmo pedido não empresta dev/PRO para esta sessão.
     papel = ["admin", "dev", "owner", "dono"].includes(String(conta.role ?? "").toLowerCase()) ? "dev" : "user";
@@ -1382,6 +1395,35 @@ Deno.serve(async (req) => {
         }, 429);
       }
     }
+  }
+
+  // ---- identidade única (P0 memória): JWT de A + x-session/interna de B
+  // nunca misturam. Havendo conta, ela manda; o uid do JWT só acompanha
+  // com vínculo comprovado (contaDoJwtId === contaId). Sem isso,
+  // authUserIdObs é descartado ANTES de qualquer leitura/gravação de
+  // memoria_itens, agent_activity_events e uso_modelos (todos usam o par
+  // authUserIdObs/contaId) — nada de user_id=A + account_id=B.
+  {
+    const dono = donoUnicoMemoria({
+      jwtAuthUserId: authUserIdObs,
+      contaId,
+      contaDoJwtId,
+    });
+    if (dono.jwtDescartado) {
+      registrarLog({
+        servico: "chat", evento: "jwt_descartado_identidade_unica",
+        execucaoId, nivel: "warn",
+      });
+      emailAdminJwt = false;
+      // o token em si também sai: ferramenta (lembretes/devtool) não
+      // pode agir como A dentro da sessão de B.
+      jwtDoUsuario = null;
+    }
+    authUserIdObs = dono.authUserId;
+    // JWT solo NÃO ganha contaId aqui de propósito: contaId decide a
+    // coluna dona da conversa (account_id x user_id) e o match_memories;
+    // unificar o dono canônico entre logins é o P1-4, com backfill —
+    // este P0 só impede a mistura de donos diferentes.
   }
 
   // Computador/Codex: só PRO/dev/admin (free = cota 0, _shared/plano.ts).
@@ -1768,8 +1810,12 @@ Deno.serve(async (req) => {
     }
   };
 
-  // ---- memoria automatica do agente (memory id = usuario): guarda fatos duraveis do chat ----
-  if (!sinalExecucao.aborted && userId && content.length < 500 && /\b(lembre|lembra|guarde|anote|memorize|meu nome|eu sou|eu tenho|prefiro|minha|meu|moro|trabalho|nasci)\b/i.test(content)) {
+  // ---- memoria automatica legada (agent_memory): PORTÃO DE ESCRITA ----
+  // Só com pedido explícito de guardar E sem conteúdo sensível
+  // (podeGravarMemoriaAutomatica). Antes a regex ampla gravava o texto
+  // cru ("minha senha é ...", CPF, token) sem filtro nem consentimento.
+  // Fato implícito segue coberto pela extração de candidatos abaixo.
+  if (!sinalExecucao.aborted && userId && podeGravarMemoriaAutomatica(content).pode) {
     try { await svc.from("agent_memory").insert({ email: userId, texto: content.slice(0, 500) }); } catch { /* opcional */ }
   }
 

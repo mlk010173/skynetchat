@@ -107,19 +107,49 @@ export async function lerTextoLimitado(res, maxBytes) {
   return { texto, truncado };
 }
 
+/**
+ * Detector de conteúdo sensível p/ o portão de escrita de memória
+ * (espelho enxuto de _shared/memoria.ts:detectarSensivel — o Render não
+ * importa TS da edge). Conservador de propósito: falso positivo custa
+ * uma memória a menos; falso negativo custa segredo no prompt/painel.
+ */
+export function detectarSensivelMemoria(texto) {
+  const t = String(texto ?? "");
+  const motivos = [];
+  if (/eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/.test(t)) motivos.push("jwt");
+  if (/\bsk-[A-Za-z0-9_-]{10,}/.test(t)) motivos.push("chave_openai");
+  if (/\b[rs]k_(live|test)_[A-Za-z0-9]{10,}/.test(t)) motivos.push("chave_stripe");
+  if (/\bgh[pousr]_[A-Za-z0-9]{16,}/.test(t) || /\bgithub_pat_[A-Za-z0-9_]{20,}/.test(t)) motivos.push("token_github");
+  if (/\bsbp_[A-Za-z0-9]{16,}/.test(t) || /\bsb_(secret|publishable)_[A-Za-z0-9_-]{10,}/.test(t)) motivos.push("token_supabase");
+  if (/\bAKIA[0-9A-Z]{16}\b/.test(t)) motivos.push("chave_aws");
+  if (/\bAIza[0-9A-Za-z_-]{20,}/.test(t)) motivos.push("chave_google");
+  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(t)) motivos.push("chave_privada");
+  if (/\bbearer\s+[A-Za-z0-9._-]{20,}/i.test(t)) motivos.push("bearer_token");
+  if (/\b(postgres|postgresql|mysql|mongodb(\+srv)?|redis):\/\/[^\s]+:[^\s]+@/i.test(t)) motivos.push("url_com_senha");
+  if (/(?:^|[^\w])(senha|password|passwd|pwd|passphrase|credencial)\b[^.\n]{0,24}?(?::|=|é|eh|\be\b)\s*["']?([^\s"',;]{3,})/i.test(t)) motivos.push("senha");
+  if (/\b(api[\s_-]?key|apikey|access[\s_-]?token|auth[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|chave\s+de\s+api|token\s+de\s+acesso)\b\s*(?::|=|é|eh)?\s*["']?([A-Za-z0-9_\-.]{12,})/i.test(t)) motivos.push("token_generico");
+  return { sensivel: motivos.length > 0, motivos };
+}
+
 async function memoriaSalvar(email, texto, sinal) {
   if (!memoriaOk()) return memoriaIndisponivel();
   if (!texto || typeof texto !== "string" || !texto.trim()) return { ok: false, erro: "texto obrigatorio" };
   if (texto.length > 4000) return { ok: false, erro: "texto longo demais (max. 4000)" };
-  if (email !== undefined && email !== null && (typeof email !== "string" || email.length > 200)) {
-    return { ok: false, erro: "identificador invalido" };
+  // Portão de escrita: dono identificado é obrigatório (nada de balde
+  // "anonimo" compartilhado) e segredo nunca vira memória.
+  if (typeof email !== "string" || !email.trim() || email.length > 200) {
+    return { ok: false, erro: "dono obrigatorio para guardar memoria" };
+  }
+  const sensivel = detectarSensivelMemoria(texto);
+  if (sensivel.sensivel) {
+    return { ok: false, erro: "nao guardo conteudo sensivel em memoria (" + sensivel.motivos.join(", ") + ")" };
   }
   lancarSeCancelado(sinal); // não grava memória após cancelar
   try {
     const r = await fetch(SUPA_URL.replace(/\/+$/, "") + "/rest/v1/agent_memory", {
       method: "POST",
       headers: { "content-type": "application/json", apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY, prefer: "return=minimal" },
-      body: JSON.stringify({ email: email || "anonimo", texto: texto.slice(0, 4000) }),
+      body: JSON.stringify({ email: email.trim(), texto: texto.slice(0, 4000) }),
       signal: sinalComTimeout(sinal, 10000),
     });
     if (!r.ok) return { ok: false, erro: "falha ao gravar (" + r.status + ")" };
@@ -133,13 +163,14 @@ async function memoriaBuscar(email, consulta, sinal) {
   if (consulta !== undefined && consulta !== null && typeof consulta !== "string") {
     return { ok: false, erro: "consulta invalida" };
   }
-  if (email !== undefined && email !== null && (typeof email !== "string" || email.length > 200)) {
-    return { ok: false, erro: "identificador invalido" };
+  // Sem dono, nada de busca global em agent_memory (memória de todos).
+  if (typeof email !== "string" || !email.trim() || email.length > 200) {
+    return { ok: false, erro: "dono obrigatorio para buscar memoria" };
   }
   // "*" também é curinga no ilike do PostgREST: fora, junto de % e _.
   const limpo = String(consulta || "").replace(/[%_*]/g, "").slice(0, 120);
   let url = SUPA_URL.replace(/\/+$/, "") + "/rest/v1/agent_memory?select=texto,criado_em&order=criado_em.desc&limit=5&texto=ilike." + encodeURIComponent("*" + limpo + "*");
-  if (email) url += "&email=eq." + encodeURIComponent(email);
+  url += "&email=eq." + encodeURIComponent(email.trim());
   try {
     const r = await fetch(url, {
       headers: { apikey: SUPA_KEY, authorization: "Bearer " + SUPA_KEY },
@@ -942,7 +973,21 @@ function recusarPlano(req, res, recurso) {
   return true;
 }
 
-export const handler = async (req, res) => {
+/**
+ * Parse seguro da URL da requisição (P0 Render): "GET //" e afins faziam
+ * `new URL("//", base)` lançar fora de qualquer try — a promise do
+ * handler rejeitava sem resposta e derrubava o processo (reproduzido
+ * local). Devolve null p/ URL inválida; o chamador responde 400.
+ */
+export function parseUrlSegura(bruto) {
+  try {
+    return new URL(bruto ?? "/", "http://localhost");
+  } catch {
+    return null;
+  }
+}
+
+const handlerInterno = async (req, res) => {
   const inicio = Date.now();
   const execucaoId = resolverExecucaoId(req.headers ?? {});
   req.execucaoId = execucaoId;
@@ -954,13 +999,14 @@ export const handler = async (req, res) => {
       try {
         console.log(JSON.stringify(montarLogAgente({
           evento: "requisicao", execucaoId, metodo: req.method,
-          rota: new URL(req.url ?? "/", "http://localhost").pathname,
+          rota: parseUrlSegura(req.url)?.pathname ?? "(url invalida)",
           status: res.statusCode, duracaoMs: Date.now() - inicio,
         })));
       } catch { /* log nunca derruba */ }
     });
   }
-  const url = new URL(req.url ?? "/", "http://localhost");
+  const url = parseUrlSegura(req.url);
+  if (!url) return json(res, 400, { ok: false, erro: "url invalida", codigo: "url_invalida" });
   if (req.method === "OPTIONS") return json(res, 204, {});
 
   if (url.pathname === "/health") return json(res, 200, { ok: true, servico: "skynet-agent", versao: VERSION, ferramentas: FERRAMENTAS.length, computador: ACOES_COMPUTADOR.length, engine: { ferramentas_registradas: toolRegistry.listar().length, agentes: AGENTES.length } });
@@ -1151,6 +1197,33 @@ export const handler = async (req, res) => {
   }
 
   return json(res, 404, { ok: false, erro: "rota nao encontrada" });
+};
+
+/**
+ * Wrapper do handler: NENHUMA exceção de rota derruba o processo nem
+ * deixa a requisição pendurada. Erro inesperado vira 500 honesto (sem
+ * stack/payload no corpo; log só com método/rota/status/execução).
+ */
+export const handler = async (req, res) => {
+  try {
+    await handlerInterno(req, res);
+  } catch (e) {
+    try {
+      console.log(JSON.stringify(montarLogAgente({
+        evento: "erro_handler",
+        execucaoId: req?.execucaoId ?? null,
+        metodo: req?.method ?? null,
+        rota: parseUrlSegura(req?.url)?.pathname ?? "(url invalida)",
+        status: 500,
+        duracaoMs: 0,
+      })));
+    } catch { /* log nunca derruba */ }
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        json(res, 500, { ok: false, erro: "erro interno do agente", codigo: "erro_interno" });
+      } catch { try { res.destroy(); } catch { /* ja foi */ } }
+    }
+  }
 };
 
 export const server = createServer(handler);
