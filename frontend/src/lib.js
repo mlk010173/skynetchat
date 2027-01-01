@@ -1,6 +1,6 @@
 // Ligação real com o backend Supabase (Edge Functions + Auth + Realtime).
 import { createClient } from "@supabase/supabase-js";
-import { cacheSWR, esperaBackoff, fetchComTimeout, lerChunkComOciosidade } from "./conexao.js";
+import { cacheSWR, erroDeChamadaApi, esperaBackoff, fetchComTimeout, funcaoAceitaExecucaoId, lerChunkComOciosidade } from "./conexao.js";
 import { criarFiltroDuplicadosStream } from "./stream-dedup.js";
 
 export { imagemDeResposta } from "./conexao.js";
@@ -35,8 +35,12 @@ export async function api(path, opts = {}) {
       method: metodo,
       headers: {
         apikey: SUPA_ANON,
-        // correlação ponta a ponta (frontend -> edge -> worker/modelo)
-        "x-execucao-id": opts.execucaoId || novaExecucaoId(),
+        // correlação ponta a ponta SÓ onde o CORS da função libera o
+        // header: nas outras o preflight barrava a chamada inteira no
+        // navegador e tudo virava "Sem conexão" (bug do Autorizar).
+        ...(funcaoAceitaExecucaoId(path)
+          ? { "x-execucao-id": opts.execucaoId || novaExecucaoId() }
+          : {}),
         ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       },
@@ -47,15 +51,28 @@ export async function api(path, opts = {}) {
       ...(opts.idempotente ? { retry: true } : {}),
       ...(opts.retries !== undefined ? { retries: opts.retries } : {}),
     });
-    return await res.json().catch(() => ({ ok: false, error: `Resposta inválida da função ${path}.`, erro: `Resposta inválida da função ${path}.` }));
+    const dados = await res.json().catch(() => null);
+    if (!dados || typeof dados !== "object") {
+      // corpo não-JSON (gateway/proxy): o status é a informação honesta
+      return erroDeChamadaApi(path, {
+        status: res.status,
+        detalhe: `Resposta inválida da função ${String(path).split(/[/?#]/)[0]}`,
+      });
+    }
+    if (!res.ok && dados.ok === undefined) dados.ok = false;
+    if (!res.ok && !dados.error && !dados.erro) {
+      // recusa sem error/erro (ex.: gateway 401): não mascarar como genérico
+      const detalhe = typeof dados.message === "string" && dados.message ? dados.message : "";
+      const e = erroDeChamadaApi(path, { status: res.status, detalhe });
+      return { ...dados, ...e };
+    }
+    if (!res.ok) return { ...dados, status: res.status };
+    return dados;
   } catch (e) {
     if (opts.signal?.aborted || e?.name === "AbortError") {
       return { ok: false, abortado: true, error: "Cancelado.", erro: "Cancelado." };
     }
-    const msg = e?.name === "TimeoutError"
-      ? "O servidor demorou demais para responder. Tente de novo."
-      : "Sem conexão com o servidor. Tente de novo.";
-    return { ok: false, error: msg, erro: msg };
+    return erroDeChamadaApi(path, { timeout: e?.name === "TimeoutError" });
   }
 }
 
@@ -518,7 +535,8 @@ export async function runTool(nome, args = {}) {
       headers: {
         "Content-Type": "application/json",
         apikey: SUPA_ANON,
-        "x-execucao-id": novaExecucaoId(),
+        // sem x-execucao-id: o CORS da ponte `agent` não libera o header
+        // e o preflight barraria a chamada (mesmo bug do Autorizar)
         ...(session ? { Authorization: `Bearer ${session.access_token}` } : {}),
       },
       body: JSON.stringify({ tool: nome, payload: args ?? {} }),

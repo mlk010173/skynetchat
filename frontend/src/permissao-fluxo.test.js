@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, rotuloBotaoDecisao,
+  aplicarTransicao, decisaoEmCurso, destinoRetomada, estadoCartao, podeDecidir, resumoLegivel, rotuloBotaoDecisao,
 } from "./permissao-fluxo.js";
 
 describe("cartão de permissão", () => {
@@ -70,5 +70,21 @@ describe("cartão de permissão", () => {
   it("autorizar com chat ocupado enfileira a retomada em vez de descartar", () => {
     expect(destinoRetomada({ ocupado: true })).toBe("enfileirar");
     expect(destinoRetomada({ ocupado: false })).toBe("retomar-agora");
+  });
+});
+
+describe("resumoLegivel (JSON cru do print)", () => {
+  it("resumo legado com JSON vira texto humano com o prompt", () => {
+    expect(resumoLegivel({ ferramenta: "imagem", rotulo: "Gerar imagem", resumo: 'Gerar imagem: {"prompt":"Lua roxa"}' }))
+      .toBe("imagem: Lua roxa");
+  });
+  it("resumo já humano passa intacto; vazio cai no texto padrão", () => {
+    expect(resumoLegivel({ ferramenta: "imagem", resumo: "imagem: Lua roxa" })).toBe("imagem: Lua roxa");
+    expect(resumoLegivel({ ferramenta: "imagem", resumo: "" })).toContain("executar esta ação");
+  });
+  it("JSON truncado/ilegível nunca aparece cru", () => {
+    const r = resumoLegivel({ ferramenta: "imagem", rotulo: "Gerar imagem", resumo: 'Gerar imagem: {"prompt":"Lua' });
+    expect(r).toBe("Gerar imagem");
+    expect(r).not.toContain("{");
   });
 });

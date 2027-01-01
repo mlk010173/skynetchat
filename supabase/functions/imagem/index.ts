@@ -37,7 +37,10 @@ const TIMEOUT_QUOTA_MS = 5_000;
 
 const cors = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session",
+  // x-execucao-id/x-request-id idem permissoes: sem liberar, o preflight
+  // barrava a geração direta pelo api() do frontend ("Sem conexão…").
+  "access-control-allow-headers": "authorization, content-type, apikey, x-client-info, x-session, x-execucao-id, x-request-id",
+  "access-control-expose-headers": "x-execucao-id",
   "access-control-allow-methods": "POST, OPTIONS",
 };
 const json = (c: number, b: unknown) =>

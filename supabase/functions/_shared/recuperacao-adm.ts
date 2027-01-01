@@ -109,6 +109,88 @@ export function validarMudancaAdmin(input: {
   return { ok: true };
 }
 
+/**
+ * Traduz o status da RPC confirm_recovery_email_verification para
+ * HTTP + mensagem específica e honesta. Cada status diz o que
+ * aconteceu e o próximo passo — nunca um genérico que faça o usuário
+ * redigitar o mesmo código achando que errou a digitação.
+ *
+ * 'email_in_use' só chega aqui depois que o código conferiu (prova de
+ * controle da caixa), então revelar que o e-mail já está verificado em
+ * outra conta não vaza nada para quem não provou a caixa.
+ */
+export function respostaConfirmacaoEmail(
+  status: string,
+): { http: number; codigo: string; erro?: string } {
+  switch (status) {
+    case "verified":
+      return { http: 200, codigo: "verified" };
+    case "expired":
+      return {
+        http: 410,
+        codigo: "expired",
+        erro: "Código expirado (vale 15 minutos). Solicite um novo código.",
+      };
+    case "locked":
+      return {
+        http: 429,
+        codigo: "locked",
+        erro: "Limite de 5 tentativas atingido para este código. Solicite um novo código.",
+      };
+    case "email_in_use":
+      return {
+        http: 409,
+        codigo: "email_in_use",
+        erro: "Este e-mail já está verificado em outra conta e não pode ser usado aqui. Use outro e-mail ou entre na conta antiga.",
+      };
+    case "email_changed":
+      return {
+        http: 409,
+        codigo: "email_changed",
+        erro: "O e-mail pendente mudou desde o envio. Solicite um novo código para o e-mail atual.",
+      };
+    case "not_found":
+      return {
+        http: 404,
+        codigo: "not_found",
+        erro: "Nenhuma verificação pendente para esta conta. Solicite um novo código.",
+      };
+    default:
+      // 'invalid' e qualquer status desconhecido da RPC.
+      return {
+        http: 400,
+        codigo: "invalid",
+        erro: "Código inválido. Confira os 8 dígitos do e-mail mais recente.",
+      };
+  }
+}
+
+/**
+ * Erro da chamada RPC (não é status): 23505 (unique_violation) é a
+ * colisão com accounts_recovery_email_unico — índice único sobre
+ * lower(recovery_email) que existe em produção sem migration no repo
+ * e vale também para e-mail NÃO verificado de outra conta. Com a RPC
+ * antiga isso virava 500 genérico e o código correto nunca confirmava;
+ * aqui vira a mesma recusa honesta de 'email_in_use', mesmo antes de a
+ * migration nova ser aplicada. Qualquer outro erro é falha interna:
+ * diz que o código não foi consumido, sem culpar a digitação.
+ * Só o código SQLSTATE entra na decisão — mensagem/detalhe do banco
+ * podem conter o e-mail e não vão para a resposta nem para o log.
+ */
+export function respostaErroConfirmacaoEmail(
+  error: { code?: string | null } | null | undefined,
+): { http: number; codigo: string; erro: string } {
+  if (error?.code === "23505") {
+    const r = respostaConfirmacaoEmail("email_in_use");
+    return { http: r.http, codigo: r.codigo, erro: r.erro! };
+  }
+  return {
+    http: 500,
+    codigo: "erro_interno",
+    erro: "Falha interna ao confirmar: o código não foi consumido. Tente de novo; se persistir, solicite um novo código.",
+  };
+}
+
 /** Traduz o status da RPC admin_aplicar_mudanca para HTTP + mensagem. */
 export function respostaMudancaAdmin(status: string): { http: number; erro?: string } {
   switch (status) {

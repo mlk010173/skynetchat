@@ -143,7 +143,10 @@ test("auth: troca de e-mail não toca accounts antes de confirmar", () => {
   assert.match(salvar, /pendingEmail: email/);
   const verificar = fn.slice(fn.indexOf('acao === "recovery-email-verify"'), fn.indexOf('acao === "new-code"'));
   assert.match(verificar, /corpo\.email/);
-  assert.match(verificar, /email_in_use/);
+  // status da RPC (incl. email_in_use) traduzido pelo mapeamento
+  // compartilhado — detalhe em tests/recuperacao-email-colisao.test.mts
+  assert.match(verificar, /respostaConfirmacaoEmail/);
+  assert.match(verificar, /respostaErroConfirmacaoEmail/);
 });
 
 test("auth: ADM tier/role só via RPC auditada (503 sem migration), auditoria listável", () => {
