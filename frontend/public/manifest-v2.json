@@ -28,5 +28,13 @@
   "scope": "./",
   "short_name": "SKYNETchat",
   "start_url": "./",
-  "theme_color": "#0a0a0a"
+  "theme_color": "#0a0a0a",
+  "display_override": [
+    "standalone",
+    "minimal-ui"
+  ],
+  "categories": [
+    "productivity",
+    "utilities"
+  ]
 }

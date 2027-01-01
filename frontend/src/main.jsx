@@ -15,6 +15,7 @@ import "./layout.css";
 import "./acessibilidade.css";
 import "./movimento.css";
 import "./mobile-limpo.css";
+import "./app-nativo.css";
 
 // Enforcement antes de tudo: apaga chaves de categorias nao liberadas
 // (sem decisao/expirada/desligada). Sentry (analiticos) so inicia com
