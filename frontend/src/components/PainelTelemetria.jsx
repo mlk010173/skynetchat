@@ -123,8 +123,8 @@ export function proximoIntervaloMs({ falhasConsecutivas = 0, latenciaMs = null }
 export function mensagemPrincipal({ verificando = false, temDados = false, erro = "", latenciaMs = null, degradado = false } = {}) {
   if (erro) return "Tentando restabelecer conexão";
   if (verificando && !temDados) return "Verificando conexão";
-  if (num(latenciaMs) !== null && latenciaMs >= LIMIAR_LATENCIA_ELEVADA_MS) return "Latência elevada";
   if (degradado) return "Degradação detectada";
+  if (num(latenciaMs) !== null && latenciaMs >= LIMIAR_LATENCIA_ELEVADA_MS) return "Latência elevada";
   if (temDados) return "Servidor operacional";
   return "Verificando conexão";
 }
@@ -145,8 +145,12 @@ export function pontosSparkline(valores, largura = 260, altura = 64, margem = 4)
     .join(" ");
 }
 
-/** Mescla histórico deduplicando por instante+valor e limitando o tamanho. */
-export function mesclarHistorico(atual, novos, limite = LIMITE_HISTORICO) {
+/**
+ * Mescla histórico deduplicando por instante+valor, ordenando por instante
+ * (eixo do gráfico cronológico) e descartando ponto no futuro além da
+ * tolerância de relógio — ponto futuro é erro de relógio, não medição.
+ */
+export function mesclarHistorico(atual, novos, limite = LIMITE_HISTORICO, agoraMs = Date.now()) {
   const mapa = new Map();
   for (const item of [...(Array.isArray(atual) ? atual : []), ...(Array.isArray(novos) ? novos : [])]) {
     const ms = typeof item === "object" && item !== null
@@ -154,9 +158,19 @@ export function mesclarHistorico(atual, novos, limite = LIMITE_HISTORICO) {
       : num(item);
     if (ms === null) continue;
     const em = (typeof item === "object" && item !== null && (texto(item.em) || texto(item.hora) || texto(item.quando) || texto(item.timestamp) || texto(item.criado_em))) || "";
+    const t = em ? Date.parse(em) : NaN;
+    if (Number.isFinite(t) && Number.isFinite(agoraMs) && t > agoraMs + 5 * 60 * 1000) continue;
     mapa.set(`${em}|${ms}`, { em: em || null, ms });
   }
-  return [...mapa.values()].slice(-limite);
+  const ordenado = [...mapa.values()].sort((a, b) => {
+    const ta = a.em ? Date.parse(a.em) : NaN;
+    const tb = b.em ? Date.parse(b.em) : NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb;
+    if (Number.isFinite(ta)) return -1;
+    if (Number.isFinite(tb)) return 1;
+    return 0;
+  });
+  return ordenado.slice(-limite);
 }
 
 // --- normalização do bloco telemetria do backend ---------------------------
@@ -197,6 +211,7 @@ export function normalizarServicos(status) {
       ms: (() => { const v = primeiroNumero(s, ["ms", "latencia_ms", "p95_ms", "resposta_ms"]); return v !== null && v > 0 ? v : null; })(),
       detalhe: texto(s.detalhe) || texto(s.mensagem) || texto(s.erro)
         || (num(s.status) !== null ? `HTTP ${s.status}` : null),
+      medidoEm: texto(s.medido_em) || texto(s.medidoEm) || null,
     }));
   }
   // Sem bloco novo: reaproveita o que `status` já expõe hoje, sem inventar.
@@ -394,6 +409,116 @@ export function normalizarMedicaoRede(tipo, bruto) {
   };
 }
 
+/**
+ * Idade legível de uma medição ("há 5 s", "há 2 min"). Sem instante válido
+ * devolve null — frescor desconhecido nunca vira "agora".
+ */
+export function idadeTexto(desdeIso, agoraMs = Date.now()) {
+  const t = desdeIso ? Date.parse(desdeIso) : NaN;
+  if (!Number.isFinite(t) || !Number.isFinite(agoraMs)) return null;
+  const seg = Math.max(0, Math.round((agoraMs - t) / 1000));
+  if (seg < 5) return "agora mesmo";
+  if (seg < 60) return `há ${seg} s`;
+  const min = Math.floor(seg / 60);
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `há ${h} h` : `há ${Math.floor(h / 24)} d`;
+}
+
+/** Dado está velho quando passou de 2 intervalos de polling sem renovar. */
+export function dadoDesatualizado(desdeIso, agoraMs, intervaloMs) {
+  const t = desdeIso ? Date.parse(desdeIso) : NaN;
+  if (!Number.isFinite(t) || !Number.isFinite(agoraMs) || !Number.isFinite(intervaloMs)) return null;
+  return agoraMs - t > intervaloMs * 2;
+}
+
+/**
+ * Tendência da latência: média das últimas amostras contra as anteriores.
+ * Exige pelo menos 6 amostras reais; sem isso devolve null (não medido).
+ */
+export function tendenciaLatencia(valores) {
+  const vs = (Array.isArray(valores) ? valores : []).map(num).filter((n) => n !== null);
+  if (vs.length < 6) return null;
+  const metade = Math.floor(vs.length / 2);
+  const anteriores = vs.slice(0, metade);
+  const recentes = vs.slice(-metade);
+  const media = (lista) => lista.reduce((s, v) => s + v, 0) / lista.length;
+  const base = media(anteriores);
+  const atual = media(recentes);
+  if (!(base > 0)) return null;
+  const pct = ((atual - base) / base) * 100;
+  return {
+    direcao: Math.abs(pct) < 5 ? "estavel" : pct > 0 ? "subindo" : "descendo",
+    pct,
+    amostras: vs.length,
+    mediaRecenteMs: atual,
+    mediaAnteriorMs: base,
+  };
+}
+
+/** Jitter local: variação média absoluta entre amostras consecutivas. */
+export function jitterLocal(valores) {
+  const vs = (Array.isArray(valores) ? valores : []).map(num).filter((n) => n !== null);
+  if (vs.length < 2) return null;
+  let soma = 0;
+  for (let i = 1; i < vs.length; i += 1) soma += Math.abs(vs[i] - vs[i - 1]);
+  return soma / (vs.length - 1);
+}
+
+/** Estabilidade: fração das amostras abaixo do limiar de latência elevada. */
+export function estabilidadeLatencia(valores, limiarMs = LIMIAR_LATENCIA_ELEVADA_MS) {
+  const vs = (Array.isArray(valores) ? valores : []).map(num).filter((n) => n !== null);
+  if (!vs.length) return null;
+  return { fracao: vs.filter((v) => v < limiarMs).length / vs.length, amostras: vs.length };
+}
+
+/** Contagem honesta de serviços por estado (sem dado conta separado). */
+export function resumoServicos(servicos) {
+  const lista = Array.isArray(servicos) ? servicos : [];
+  const contagem = { total: lista.length, ok: 0, alerta: 0, falha: 0, desconhecido: 0 };
+  for (const s of lista) contagem[s?.estado in contagem ? s.estado : "desconhecido"] += 1;
+  return contagem;
+}
+
+/** Rota com maior p95 medido; null quando nenhuma rota tem p95. */
+export function piorRota(rotas) {
+  const comP95 = (Array.isArray(rotas) ? rotas : []).filter((r) => num(r?.p95) !== null);
+  if (!comP95.length) return null;
+  return comP95.reduce((pior, r) => (r.p95 > pior.p95 ? r : pior));
+}
+
+/** Estado de um indicador de latência para o selo do cartão (texto + cor). */
+export function estadoLatenciaCartao(ms) {
+  const n = num(ms);
+  if (n === null) return "desconhecido";
+  if (n >= LIMIAR_LATENCIA_ELEVADA_MS) return "falha";
+  if (n >= 800) return "alerta";
+  return "ok";
+}
+
+/**
+ * Resumo de diagnóstico em texto puro para copiar/compartilhar. Só inclui
+ * valores medidos e estados; nunca segredo, token, e-mail ou dado pessoal.
+ */
+export function textoDiagnosticoCopiavel({ mensagem, latenciaMs, p50, p95, p99, taxaSucesso, servicos = [], incidentes = [], verificadoEm = null } = {}) {
+  const linha = (rotulo, valor) => `${rotulo}: ${valor === null || valor === undefined ? "Não medido" : valor}`;
+  const resumo = resumoServicos(servicos);
+  return [
+    "SKYNETchat — diagnóstico de telemetria",
+    linha("Estado", mensagem || null),
+    linha("Latência atual", num(latenciaMs) === null ? null : formatarMs(latenciaMs)),
+    linha("P50 / P95 / P99", [p50, p95, p99].every((v) => num(v) === null)
+      ? null
+      : [p50, p95, p99].map((v) => (num(v) === null ? "Não medido" : formatarMs(v))).join(" / ")),
+    linha("Taxa de sucesso", num(taxaSucesso) === null ? null : formatarPct(taxaSucesso)),
+    linha("Serviços", resumo.total
+      ? `${resumo.ok} operacional(is), ${resumo.alerta} em atenção, ${resumo.falha} em falha, ${resumo.desconhecido} sem dado (de ${resumo.total})`
+      : null),
+    linha("Incidentes abertos", Array.isArray(incidentes) ? String(incidentes.length) : null),
+    linha("Última verificação do backend", verificadoEm || null),
+  ].join("\n");
+}
+
 /** Sugestões locais de reserva, só a partir de valores realmente medidos. */
 export function sugestoesLocais({ erro = "", latenciaMs = null, local = {}, rede = {} } = {}) {
   const sugestoes = [];
@@ -417,10 +542,14 @@ export function sugestoesLocais({ erro = "", latenciaMs = null, local = {}, rede
 
 const ROTULO_ESTADO = { ok: "operacional", alerta: "atenção", falha: "falha", desconhecido: "sem dado" };
 
-function Indicador({ rotulo, valor, detalhe }) {
+function Indicador({ rotulo, valor, detalhe, estado = null, destaque = false }) {
   return (
-    <div className="telem-indicador">
-      <span className="telem-indicador-rotulo">{rotulo}</span>
+    <div className={`telem-indicador${estado ? ` telem-indicador-${estado}` : ""}${destaque ? " telem-indicador-destaque" : ""}`}>
+      <span className="telem-indicador-rotulo">
+        {estado ? <span className={`telem-ponto telem-ponto-${estado}`} aria-hidden="true" /> : null}
+        {rotulo}
+        {estado ? <span className="telem-selo">{ROTULO_ESTADO[estado]}</span> : null}
+      </span>
       <b>{valor}</b>
       {detalhe ? <small>{detalhe}</small> : null}
     </div>
@@ -441,6 +570,9 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
   const [redeBruta, setRedeBruta] = useState({ ping: null, download: null, upload: null });
   const [localBruto, setLocalBruto] = useState(null);
   const [consentimentoAnaliticos, setConsentimentoAnaliticos] = useState(() => permitido("analiticos"));
+  const [agoraMs, setAgoraMs] = useState(() => Date.now());
+  const [copiado, setCopiado] = useState(false);
+  const inicioSessaoRef = useRef(Date.now());
 
   const vivoRef = useRef(true);
   const emVooRef = useRef(null);
@@ -470,21 +602,33 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
   const p95 = apiTel.p95 ?? resumoLocal.p95;
   const p99 = apiTel.p99 ?? resumoLocal.p99;
   const fontePercentis = apiTel.p95 !== null ? "backend" : "consultas deste painel";
-  const sucessoTotal = apiTel.sucesso ?? (contadores.sucesso || null);
-  const errosTotal = apiTel.erros ?? (contadores.erros || null);
+  // Fonte única p/ sucesso/erros (nunca misturar painel com backend):
+  // bloco detalhado da API > uso_24h público > consultas deste painel.
+  const uso24 = status?.uso_24h;
+  const usoChamadas = num(uso24?.chamadas_api);
+  const usoErros = num(uso24?.erros);
+  const fonteUso = apiTel.temBloco ? "API no backend (24h)"
+    : usoChamadas !== null ? "uso público agregado (24h)" : "consultas deste painel";
+  const sucessoTotal = apiTel.sucesso
+    ?? (usoChamadas !== null && usoErros !== null ? Math.max(0, usoChamadas - usoErros) : null)
+    ?? (contadores.sucesso + contadores.erros > 0 ? contadores.sucesso : null);
+  const errosTotal = apiTel.erros ?? usoErros
+    ?? (contadores.sucesso + contadores.erros > 0 ? contadores.erros : null);
   const taxaSucesso = apiTel.taxaSucesso
     ?? (sucessoTotal !== null && errosTotal !== null && sucessoTotal + errosTotal > 0
       ? sucessoTotal / (sucessoTotal + errosTotal)
       : null);
 
-  const degradado = servicos.some((s) => s.estado === "falha")
+  const degradado = status?.banco === "falha" || servicos.some((s) => s.estado === "falha")
     || incidentes.itens.some((i) => !/resolvid|fechad|encerrad/i.test(i.estado ?? ""));
   const mensagem = mensagemPrincipal({
     verificando, temDados: Boolean(status), erro: erroPoll, latenciaMs, degradado,
   });
   const temProblema = Boolean(erroPoll) || degradado
     || (latenciaMs !== null && latenciaMs >= LIMIAR_LATENCIA_ELEVADA_MS)
-    || servicos.some((s) => s.estado === "alerta")
+    || servicos.some((s) => s.estado === "alerta" || s.estado === "desconhecido")
+    || (status && status.banco && status.banco !== "ok")
+    || (usoChamadas !== null && usoChamadas >= 10 && num(uso24?.taxa_erro) !== null && uso24.taxa_erro >= 0.1)
     || ["alerta", "falha", "degradado", "erro"].includes((diagnosticoBackend.nivel ?? "").toLowerCase());
 
   const diagnosticoLocal = useMemo(() => {
@@ -510,7 +654,7 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
   const otimizacao = useMemo(() => {
     try {
       return decidirOtimizacao({
-        pingP95Ms: p95,
+        pingP95Ms: redeBruta.ping?.resumo?.p95 ?? redeBruta.ping?.p95 ?? null,
         jitterMs: redeBruta.ping?.jitterMs ?? redeBruta.ping?.jitter ?? null,
         perdaPct: redeBruta.ping?.perdaPct ?? redeBruta.ping?.perdaPercentual ?? null,
         downloadMbps: redeBruta.download?.mbps ?? null,
@@ -651,6 +795,15 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
 
   useEffect(() => aoMudarConsentimento(() => setConsentimentoAnaliticos(permitido("analiticos"))), []);
 
+  // Relógio de frescor: atualiza o "há Xs" a cada 5 s, só com a aba visível.
+  // É texto visual comum (sem aria-live) para não anunciar a cada tique.
+  useEffect(() => {
+    const tique = () => { if (!document.hidden) setAgoraMs(Date.now()); };
+    const id = setInterval(tique, 5000);
+    document.addEventListener("visibilitychange", tique);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", tique); };
+  }, []);
+
   // --- teste de internet sob demanda (consome dados: só no clique) ----------
   const testarRede = useCallback(async () => {
     if (rede.rodando) return;
@@ -704,6 +857,26 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
   const valoresHistorico = historico.map((h) => h.ms);
   const pontos = pontosSparkline(valoresHistorico);
   const intervaloAtual = proximoIntervaloMs({ falhasConsecutivas: falhasSeguidas, latenciaMs });
+  const tendencia = useMemo(() => tendenciaLatencia(valoresHistorico), [historico]); // eslint-disable-line react-hooks/exhaustive-deps
+  const jitter = useMemo(() => jitterLocal(valoresHistorico), [historico]); // eslint-disable-line react-hooks/exhaustive-deps
+  const estabilidade = useMemo(() => estabilidadeLatencia(valoresHistorico), [historico]); // eslint-disable-line react-hooks/exhaustive-deps
+  const servicosResumo = useMemo(() => resumoServicos(servicos), [servicos]);
+  const rotaMaisLenta = useMemo(() => piorRota(apiTel.rotas), [apiTel.rotas]);
+  const frescor = idadeTexto(status?.verificado_em, agoraMs);
+  const desatualizado = dadoDesatualizado(status?.verificado_em, agoraMs, intervaloAtual);
+  const modelosCooldown = modelos.filter((m) => m.detalhe === "em cooldown").length;
+
+  const copiarDiagnostico = useCallback(async () => {
+    const textoCopiar = textoDiagnosticoCopiavel({
+      mensagem, latenciaMs, p50, p95, p99, taxaSucesso,
+      servicos, incidentes: incidentes.itens, verificadoEm: status?.verificado_em ?? null,
+    });
+    try {
+      await navigator.clipboard.writeText(textoCopiar);
+      setCopiado(true);
+      setTimeout(() => { if (vivoRef.current) setCopiado(false); }, 2500);
+    } catch { setCopiado(false); }
+  }, [mensagem, latenciaMs, p50, p95, p99, taxaSucesso, servicos, incidentes.itens, status]);
 
   const valorLocal = (v, formato = formatarMs) => (num(v) === null ? "Não medido" : formato(v));
 
@@ -711,40 +884,97 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
     <section className="telem" aria-labelledby={tituloId}>
       <div className="telem-topo">
         <h2 id={tituloId}>Telemetria</h2>
-        <p className={`telem-estado telem-estado-${erroPoll ? "falha" : degradado || mensagem === "Latência elevada" ? "alerta" : "ok"}`} role="status" aria-live="polite">
+        <p className={`telem-estado telem-estado-${erroPoll ? "falha" : degradado || mensagem === "Latência elevada" ? "alerta" : "ok"}`}>
           <span className="telem-ponto" aria-hidden="true" />
-          {mensagem}
-          {verificando && status ? <span className="telem-atualizando"> · atualizando…</span> : null}
+          <span role="status" aria-live="polite">{mensagem}</span>
+          {verificando && status ? <span className="telem-atualizando" aria-hidden="true"> · atualizando…</span> : null}
+          {desatualizado ? <span className="telem-selo telem-selo-velho">desatualizado</span> : null}
         </p>
-        <button type="button" onClick={() => buscar()} disabled={verificando}>
+        <button type="button" onClick={() => buscar()} aria-disabled={verificando || undefined}>
           {verificando ? "Verificando…" : "Atualizar agora"}
+        </button>
+        <button type="button" onClick={copiarDiagnostico} disabled={!status}>
+          {copiado ? "Diagnóstico copiado" : "Copiar diagnóstico"}
         </button>
       </div>
       <p className="telem-meta">
         {status?.verificado_em
-          ? `Última verificação do backend: ${new Date(status.verificado_em).toLocaleTimeString("pt-BR")}. `
+          ? `Última verificação do backend: ${new Date(status.verificado_em).toLocaleString("pt-BR")}${frescor ? ` (${frescor})` : ""}. `
           : "Ainda sem resposta do backend nesta sessão. "}
-        Atualização automática a cada {Math.round(intervaloAtual / 1000)}s, só com a aba visível.
+        Consulta automática a cada {Math.round(intervaloAtual / 1000)}s com a aba visível; o backend pode servir cache de até 30s (probes de até 5 min), então o frescor real é o da verificação acima.
+        {status?.cache === true ? " Esta resposta veio do cache do backend." : ""}
       </p>
 
       {erroPoll ? (
         <p className="telem-erro" role="alert">
           Tentando restabelecer conexão — {erroPoll}
-          {falhasSeguidas > 1 ? ` (${falhasSeguidas} falhas seguidas; próxima tentativa automática em ${Math.round(intervaloAtual / 1000)}s)` : ""}
+          <span aria-hidden="true">{falhasSeguidas > 1 ? ` (${falhasSeguidas} falhas seguidas; próxima tentativa automática em ${Math.round(intervaloAtual / 1000)}s)` : ""}</span>
         </p>
       ) : null}
 
+      <div className="telem-grade telem-grade-resumo">
+        <Indicador
+          destaque
+          rotulo="Serviços"
+          valor={servicosResumo.total ? `${servicosResumo.ok}/${servicosResumo.total} operacionais` : "Não medido"}
+          detalhe={servicosResumo.total
+            ? `${servicosResumo.alerta} em atenção · ${servicosResumo.falha} em falha · ${servicosResumo.desconhecido} sem dado`
+            : "aguardando o backend reportar"}
+          estado={!servicosResumo.total ? "desconhecido" : servicosResumo.falha ? "falha" : servicosResumo.alerta || servicosResumo.desconhecido ? "alerta" : "ok"}
+        />
+        <Indicador
+          destaque
+          rotulo="Frescor do dado"
+          valor={frescor || "Não medido"}
+          detalhe={desatualizado ? "passou de 2 intervalos sem renovar" : status ? "dentro do intervalo esperado" : "sem resposta nesta sessão"}
+          estado={!status ? "desconhecido" : desatualizado ? "alerta" : "ok"}
+        />
+        <Indicador
+          destaque
+          rotulo="Tendência da latência"
+          valor={tendencia ? `${tendencia.direcao === "estavel" ? "estável" : tendencia.direcao} (${tendencia.pct >= 0 ? "+" : ""}${tendencia.pct.toLocaleString("pt-BR", { maximumFractionDigits: 0 })}%)` : "Não medido"}
+          detalhe={tendencia ? `média recente ${formatarMs(tendencia.mediaRecenteMs)} × anterior ${formatarMs(tendencia.mediaAnteriorMs)} · ${tendencia.amostras} amostras` : "precisa de 6 amostras reais"}
+          estado={!tendencia ? "desconhecido" : tendencia.direcao === "subindo" ? "alerta" : "ok"}
+        />
+        <Indicador
+          destaque
+          rotulo="Estabilidade"
+          valor={estabilidade ? formatarPct(estabilidade.fracao) : "Não medido"}
+          detalhe={estabilidade ? `das amostras abaixo de ${formatarMs(LIMIAR_LATENCIA_ELEVADA_MS)} · ${estabilidade.amostras} amostra(s)` : "sem amostras ainda"}
+          estado={!estabilidade ? "desconhecido" : estabilidade.fracao >= 0.95 ? "ok" : estabilidade.fracao >= 0.8 ? "alerta" : "falha"}
+        />
+      </div>
+
       <div className="telem-grade">
-        <Indicador rotulo="Latência atual" valor={latenciaMs === null ? "Não medido" : formatarMs(latenciaMs)} detalhe="navegador → função status" />
-        <Indicador rotulo="P50" valor={p50 === null ? "Não medido" : formatarMs(p50)} detalhe={fontePercentis} />
-        <Indicador rotulo="P95" valor={p95 === null ? "Não medido" : formatarMs(p95)} detalhe={fontePercentis} />
-        <Indicador rotulo="P99" valor={p99 === null ? "Não medido" : formatarMs(p99)} detalhe={fontePercentis} />
+        <Indicador rotulo="Latência atual" valor={latenciaMs === null ? "Não medido" : formatarMs(latenciaMs)} detalhe="navegador → função status" estado={estadoLatenciaCartao(latenciaMs)} />
+        <Indicador rotulo="P50" valor={p50 === null ? "Não medido" : formatarMs(p50)} detalhe={`metade das consultas abaixo disto · ${fontePercentis}`} estado={estadoLatenciaCartao(p50)} />
+        <Indicador rotulo="P95" valor={p95 === null ? "Não medido" : formatarMs(p95)} detalhe={`95% das consultas abaixo disto · ${fontePercentis}`} estado={estadoLatenciaCartao(p95)} />
+        <Indicador rotulo="P99" valor={p99 === null ? "Não medido" : formatarMs(p99)} detalhe={`99% das consultas abaixo disto · ${fontePercentis}`} estado={estadoLatenciaCartao(p99)} />
+        <Indicador rotulo="Variação (jitter)" valor={jitter === null ? "Não medido" : formatarMs(jitter)} detalhe="salto médio entre amostras seguidas" estado={estadoLatenciaCartao(jitter)} />
         <Indicador
           rotulo="Sucesso"
-          valor={sucessoTotal === null ? "Não medido" : `${sucessoTotal}${taxaSucesso !== null ? ` (${formatarPct(taxaSucesso)})` : ""}`}
-          detalhe={apiTel.temBloco ? "API no backend" : "consultas deste painel"}
+          valor={sucessoTotal === null ? "Não medido" : `${sucessoTotal.toLocaleString("pt-BR")}${taxaSucesso !== null ? ` (${formatarPct(taxaSucesso)})` : ""}`}
+          detalhe={fonteUso}
         />
-        <Indicador rotulo="Erros" valor={errosTotal === null ? "Não medido" : String(errosTotal)} detalhe={apiTel.temBloco ? "API no backend" : "consultas deste painel"} />
+        <Indicador rotulo="Erros" valor={errosTotal === null ? "Não medido" : errosTotal.toLocaleString("pt-BR")} detalhe={fonteUso} estado={errosTotal === null ? "desconhecido" : errosTotal > 0 ? "alerta" : "ok"} />
+        <Indicador
+          rotulo="Rota mais lenta"
+          valor={rotaMaisLenta ? rotaMaisLenta.nome : "Não medido"}
+          detalhe={rotaMaisLenta ? `p95 ${formatarMs(rotaMaisLenta.p95)}${rotaMaisLenta.chamadas !== null ? ` · ${rotaMaisLenta.chamadas.toLocaleString("pt-BR")} chamada(s)` : ""}` : "nenhuma rota com p95 medido"}
+          estado={rotaMaisLenta ? estadoLatenciaCartao(rotaMaisLenta.p95) : "desconhecido"}
+        />
+        <Indicador
+          rotulo="Modelos em espera"
+          valor={modelos.length ? String(modelosCooldown) : "Não medido"}
+          detalhe={modelos.length ? `de ${modelos.length} modelo(s) reportado(s) (cooldown)` : "nenhum modelo reportado"}
+          estado={!modelos.length ? "desconhecido" : modelosCooldown ? "alerta" : "ok"}
+        />
+        <Indicador
+          rotulo="Modelos saudáveis"
+          valor={num(status?.telemetria?.modelos?.medidos) !== null ? `${status.telemetria.modelos.saudaveis ?? "Não medido"}/${status.telemetria.modelos.medidos}` : "Não medido"}
+          detalhe={status?.telemetria?.detalhado ? "detalhe de admin/dev" : status?.telemetria?.rotulo || "agregado público"}
+          estado={num(status?.telemetria?.modelos?.medidos) === null ? "desconhecido" : status.telemetria.modelos.saudaveis < status.telemetria.modelos.medidos ? "alerta" : "ok"}
+        />
       </div>
 
       <div className="telem-cartao">
@@ -759,7 +989,12 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
               preserveAspectRatio="none"
             >
               <title>Histórico de latência em milissegundos</title>
+              <polygon className="telem-sparkline-area" points={`4,60 ${pontos} 256,60`} />
               <polyline points={pontos} fill="none" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+              {(() => {
+                const ultimo = pontos.split(" ").pop().split(",");
+                return <circle className="telem-sparkline-ultimo" cx={ultimo[0]} cy={ultimo[1]} r="3" />;
+              })()}
             </svg>
             <p className="telem-meta">
               {valoresHistorico.length} amostra(s) · mínimo {formatarMs(resumoLocal.minimo)} · máximo {formatarMs(resumoLocal.maximo)}
@@ -830,14 +1065,15 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
         <h3>Servidores e APIs</h3>
         {servicos.length ? (
           <ul className="telem-lista">
-            {servicos.map((s) => (
-              <li key={s.id}>
+            {servicos.slice(0, 30).map((s, i) => (
+              <li key={`${s.id}-${i}`}>
                 <span className={`telem-ponto telem-ponto-${s.estado}`} aria-hidden="true" />
                 <span className="telem-lista-nome">{s.nome}</span>
-                <span>{ROTULO_ESTADO[s.estado]}{s.ms !== null ? ` · ${formatarMs(s.ms)}` : ""}</span>
+                <span>{ROTULO_ESTADO[s.estado]}{s.ms !== null ? ` · ${formatarMs(s.ms)}` : ""}{idadeTexto(s.medidoEm, agoraMs) ? ` · medido ${idadeTexto(s.medidoEm, agoraMs)}` : ""}</span>
                 {s.detalhe ? <small>{s.detalhe}</small> : null}
               </li>
             ))}
+            {servicos.length > 30 ? <li><small>…e mais {servicos.length - 30} serviço(s) não exibidos nesta lista.</small></li> : null}
           </ul>
         ) : (
           <p className="telem-vazio">{status ? "Nenhum serviço reportado pelo backend nesta resposta." : "Verificando conexão com o backend…"}</p>
@@ -851,8 +1087,8 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
         {apiTel.rotas.length ? (
           <SecaoDropdown titulo="Rotas da API" contador={apiTel.rotas.length}>
             <ul className="telem-lista">
-              {apiTel.rotas.map((r) => (
-                <li key={r.id}>
+              {apiTel.rotas.slice(0, 30).map((r, i) => (
+                <li key={`${r.id}-${i}`}>
                   <span className="telem-lista-nome">{r.nome}</span>
                   <span>
                     {r.chamadas !== null ? `${r.chamadas} chamada(s)` : "chamadas não medidas"}
@@ -870,8 +1106,8 @@ export default function PainelTelemetria({ dadosIniciais = null, automatico = tr
         <h3>Modelos</h3>
         {modelos.length ? (
           <ul className="telem-lista">
-            {modelos.map((m) => (
-              <li key={m.id}>
+            {modelos.slice(0, 30).map((m, i) => (
+              <li key={`${m.id}-${i}`}>
                 <span className="telem-lista-nome">{m.nome}</span>
                 <span>
                   {m.chamadas !== null ? `${m.chamadas} chamada(s)` : "uso não medido"}

@@ -31,6 +31,11 @@ vi.mock("./telemetria.js", () => ({
 }));
 
 import PainelTelemetria, {
+  dadoDesatualizado,
+  estabilidadeLatencia,
+  estadoLatenciaCartao,
+  idadeTexto,
+  jitterLocal,
   mensagemPrincipal,
   mesclarHistorico,
   normalizarApiTelemetria,
@@ -41,9 +46,13 @@ import PainelTelemetria, {
   normalizarModelosUso,
   normalizarResumoAmostras,
   normalizarServicos,
+  piorRota,
   pontosSparkline,
   proximoIntervaloMs,
+  resumoServicos,
   sugestoesLocais,
+  tendenciaLatencia,
+  textoDiagnosticoCopiavel,
 } from "./components/PainelTelemetria.jsx";
 
 const STATUS_OK = {
@@ -92,7 +101,7 @@ describe("PainelTelemetria (render)", () => {
   it("com telemetria do backend: operacional, percentis, sparkline, serviços e modelos reais", () => {
     const html = renderToStaticMarkup(<PainelTelemetria automatico={false} dadosIniciais={STATUS_OK} />);
     expect(html).toContain("Servidor operacional");
-    expect(html).toContain("Nenhum problema encontrado");
+    expect(html).not.toContain("Nenhum problema encontrado"); // 1 serviço sem dado: não é "sem problema"
     expect(html).toContain("200 ms"); // p50 backend
     expect(html).toContain("900 ms"); // p95 backend
     expect(html).toContain("1500 ms"); // p99 backend (formatarMs não agrupa milhar)
@@ -248,5 +257,79 @@ describe("normalização local e de rede (formato real de telemetria.js)", () =>
     const s = sugestoesLocais({ latenciaMs: 4000, local: { lcpMs: 4000, fps: 20 }, rede: { ping: { perdaPct: 20 } } });
     expect(s.length).toBeGreaterThanOrEqual(3);
     expect(s.join(" ")).toContain("20%");
+  });
+});
+
+describe("amplificação de métricas/cartões", () => {
+  it("frescor: idade legível e desatualizado após 2 intervalos", () => {
+    const agora = Date.parse("2027-01-01T15:00:00.000Z");
+    expect(idadeTexto("2027-01-01T14:59:58.000Z", agora)).toBe("agora mesmo");
+    expect(idadeTexto("2027-01-01T14:59:30.000Z", agora)).toBe("há 30 s");
+    expect(idadeTexto("2027-01-01T14:55:00.000Z", agora)).toBe("há 5 min");
+    expect(idadeTexto(null, agora)).toBeNull();
+    expect(dadoDesatualizado("2027-01-01T14:58:00.000Z", agora, 30000)).toBe(true);
+    expect(dadoDesatualizado("2027-01-01T14:59:40.000Z", agora, 30000)).toBe(false);
+    expect(dadoDesatualizado(null, agora, 30000)).toBeNull();
+  });
+
+  it("tendência/jitter/estabilidade só com amostra real suficiente", () => {
+    expect(tendenciaLatencia([100, 100, 100])).toBeNull();
+    const t = tendenciaLatencia([100, 100, 100, 200, 200, 200]);
+    expect(t.direcao).toBe("subindo");
+    expect(t.pct).toBeCloseTo(100);
+    expect(tendenciaLatencia([100, 102, 98, 101, 99, 100]).direcao).toBe("estavel");
+    expect(jitterLocal([100])).toBeNull();
+    expect(jitterLocal([100, 150, 100])).toBe(50);
+    expect(estabilidadeLatencia([])).toBeNull();
+    expect(estabilidadeLatencia([100, 3000, 100, 100]).fracao).toBe(0.75);
+  });
+
+  it("resumo de serviços, pior rota e estado do cartão", () => {
+    expect(resumoServicos([{ estado: "ok" }, { estado: "falha" }, { estado: "x" }]))
+      .toEqual({ total: 3, ok: 1, alerta: 0, falha: 1, desconhecido: 1 });
+    expect(piorRota([{ nome: "a", p95: 100 }, { nome: "b", p95: null }]).nome).toBe("a");
+    expect(piorRota([{ nome: "b", p95: null }])).toBeNull();
+    expect(estadoLatenciaCartao(null)).toBe("desconhecido");
+    expect(estadoLatenciaCartao(100)).toBe("ok");
+    expect(estadoLatenciaCartao(900)).toBe("alerta");
+    expect(estadoLatenciaCartao(2500)).toBe("falha");
+  });
+
+  it("histórico ordenado por instante e sem ponto no futuro", () => {
+    const agora = Date.parse("2027-01-01T15:00:00.000Z");
+    const h = mesclarHistorico(
+      [{ em: "2027-01-01T14:00:00.000Z", ms: 300 }],
+      [
+        { em: "2027-01-01T13:00:00.000Z", ms: 100 },
+        { em: "2027-01-01T16:00:00.000Z", ms: 999 },
+      ],
+      60,
+      agora,
+    );
+    expect(h.map((p) => p.ms)).toEqual([100, 300]);
+  });
+
+  it("diagnóstico copiável é allowlist: sem segredo e com Não medido honesto", () => {
+    const texto = textoDiagnosticoCopiavel({
+      mensagem: "Servidor operacional", latenciaMs: 120, p50: 200, p95: null, p99: null,
+      taxaSucesso: null,
+      servicos: [{ estado: "ok", detalhe: "token=segredo" }],
+      incidentes: [], verificadoEm: "2027-01-01T15:00:00.000Z",
+    });
+    expect(texto).toContain("Servidor operacional");
+    expect(texto).toContain("Não medido");
+    expect(texto).not.toContain("segredo");
+  });
+
+  it("render amplificado: cartões-resumo, frescor e copiar diagnóstico", () => {
+    const html = renderToStaticMarkup(<PainelTelemetria automatico={false} dadosIniciais={STATUS_OK} />);
+    expect(html).toContain("Serviços");
+    expect(html).toContain("1/2 operacionais");
+    expect(html).toContain("Frescor do dado");
+    expect(html).toContain("Tendência da latência");
+    expect(html).toContain("Estabilidade");
+    expect(html).toContain("Copiar diagnóstico");
+    expect(html).toContain("Rota mais lenta");
+    expect(html).toContain("chat");
   });
 });

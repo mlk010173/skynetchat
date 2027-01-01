@@ -51,7 +51,7 @@ export default function PortaoManutencao({ children }) {
       setFalhas(0);
       statusRef.current = r.status;
       setStatus(r.status);
-      if (!r.status || r.status.modo === "normal") setBypass(false);
+      if (!r.status || r.status.modo === "normal" || !r.status.bypassPermitido) setBypass(false);
     } else {
       falhasRef.current += 1;
       setFalhas(falhasRef.current);
@@ -72,7 +72,7 @@ export default function PortaoManutencao({ children }) {
 
   useEffect(() => {
     verificarRef.current?.();
-    const aoCair = () => setOffline(true);
+    const aoCair = () => { setOffline(true); clearTimeout(timerRef.current); setProximaEm(null); };
     const aoVoltar = () => { setOffline(false); verificarRef.current?.(); };
     const aoVisibilidade = () => {
       if (document.visibilityState === "hidden") {
@@ -96,12 +96,15 @@ export default function PortaoManutencao({ children }) {
 
   const tela = telaDoEstado({ status, offline, falhasSeguidas: falhas, bypassAtivo: bypass });
 
-  // contagem real até a próxima verificação, só com tela visível
+  // contagem real (próxima verificação, início programado, previsão),
+  // só com tela de estado visível e aba em primeiro plano
   useEffect(() => {
-    if (!tela || !proximaEm) return undefined;
-    const id = setInterval(() => setAgora(Date.now()), 1000);
+    if (!tela) return undefined;
+    const id = setInterval(() => {
+      if (document.visibilityState !== "hidden") setAgora(Date.now());
+    }, 1000);
     return () => clearInterval(id);
-  }, [tela, proximaEm]);
+  }, [tela]);
 
   // foco no título quando a tela bloqueante aparece (leitor de tela/teclado)
   const telaRef = useRef(null);
@@ -121,6 +124,7 @@ export default function PortaoManutencao({ children }) {
       verificando={verificando}
       ultimo={ultimo}
       segundosProxima={segundosProxima}
+      agoraMs={agora}
       podeBypass={podeBypass}
       onVerificar={() => verificarRef.current?.()}
       onBypass={() => setBypass(true)}

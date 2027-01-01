@@ -7,7 +7,7 @@ import Dropdown from "../components/Dropdown.jsx";
 import ClimaCard from "../clima.jsx";
 import {
   MOEDAS_CONVERSOR, agoraDoServidor, buscarClimaCidade, buscarTaxa,
-  converterValor, formatarMoeda, formatarRelogio, normalizarConversor, normalizarRelogio,
+  converterValor, formatarMoeda, formatarRelogio, normalizarConversor, normalizarRelogio, resumoClimaTexto,
 } from "./chat-widgets.js";
 import "./widgets-novos.css";
 
@@ -15,10 +15,34 @@ function ErroWidget({ erro, tentando, aoTentar }) {
   return (
     <div className="wx-chat-erro" role="alert">
       <p>{erro}</p>
-      <button type="button" className="wx-btn" disabled={tentando} onClick={aoTentar}>
+      <button type="button" className="wx-btn" aria-disabled={tentando || undefined} onClick={() => { if (!tentando) aoTentar(); }}>
         {tentando ? "Tentando de novo…" : "Tentar de novo"}
       </button>
     </div>
+  );
+}
+
+/** Copia um texto real do cartão (resultado/hora/resumo) com retorno visual. */
+export function BotaoCopiar({ texto, rotulo = "Copiar" }) {
+  const [copiado, setCopiado] = useState(false);
+  const vivoRef = useRef(true);
+  useEffect(() => () => { vivoRef.current = false; }, []);
+  if (!texto) return null;
+  return (
+    <button
+      type="button"
+      className="wx-btn"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(texto);
+          if (!vivoRef.current) return;
+          setCopiado(true);
+          setTimeout(() => { if (vivoRef.current) setCopiado(false); }, 2500);
+        } catch { if (vivoRef.current) setCopiado(false); }
+      }}
+    >
+      {copiado ? "Copiado" : rotulo}
+    </button>
   );
 }
 
@@ -96,15 +120,19 @@ export function WidgetConversor({ dados }) {
           </Dropdown>
         </label>
       </div>
-      <p className="wx-chat-resultado" aria-live="polite">
+      <p className="wx-chat-resultado">
         {carregando ? "Consultando a cotação…" : resultado === null ? "Informe um valor válido." : formatarMoeda(resultado, atual.para)}
       </p>
       {erro
         ? <ErroWidget erro={erro} tentando={carregando} aoTentar={() => atualizar(atual.de, atual.para)} />
         : (
           <div className="wx-chat-pe">
-            <span>Taxa ao vivo · {atual.fonte}{atual.atualizado ? ` · ${atual.atualizado}` : ""}</span>
-            <button type="button" className="wx-btn" disabled={carregando} onClick={() => atualizar(atual.de, atual.para)}>
+            <span>Taxa · {atual.fonte}{atual.atualizado ? ` · ${new Date(atual.atualizado).toLocaleString("pt-BR")}` : " · hora não registrada"}</span>
+            <BotaoCopiar
+              rotulo="Copiar resultado"
+              texto={resultado === null ? null : `${formatarMoeda(valor, atual.de)} = ${formatarMoeda(resultado, atual.para)} (1 ${atual.de} = ${formatarMoeda(atual.taxa, atual.para)}, fonte ${atual.fonte})`}
+            />
+            <button type="button" className="wx-btn" aria-disabled={carregando || undefined} onClick={() => { if (!carregando) atualizar(atual.de, atual.para); }}>
               {carregando ? "Atualizando…" : "Atualizar taxa"}
             </button>
           </div>
@@ -121,8 +149,13 @@ export function WidgetRelogio({ dados, aoPedirDeNovo }) {
   useEffect(() => {
     chegadaRef.current = Date.now();
     setAgoraLocal(Date.now());
-    const t = setInterval(() => setAgoraLocal(Date.now()), 1000);
-    return () => clearInterval(t);
+    // tique de 1s só com a aba visível; ao voltar, ressincroniza na hora
+    const t = setInterval(() => {
+      if (document.visibilityState !== "hidden") setAgoraLocal(Date.now());
+    }, 1000);
+    const aoVoltar = () => { if (document.visibilityState !== "hidden") setAgoraLocal(Date.now()); };
+    document.addEventListener("visibilitychange", aoVoltar);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", aoVoltar); };
   }, [relogio?.timestamp]);
 
   if (!relogio) {
@@ -142,7 +175,10 @@ export function WidgetRelogio({ dados, aoPedirDeNovo }) {
       <div className="wx-chat-topo"><b>Relógio</b><span>horário de Brasília</span></div>
       <p className="wx-chat-hora">{hora}</p>
       <p className="wx-chat-data">{data}</p>
-      <div className="wx-chat-pe"><span>Instante do {relogio.fonte}, andando ao vivo aqui</span></div>
+      <div className="wx-chat-pe">
+        <span>Base do {relogio.fonte}, andando aqui a partir dela</span>
+        <BotaoCopiar rotulo="Copiar hora" texto={`${hora} — ${data} (horário de Brasília)`} />
+      </div>
     </div>
   );
 }
@@ -178,8 +214,9 @@ export function WidgetClimaChat({ dados }) {
         ? <ErroWidget erro={erro} tentando={carregando} aoTentar={atualizar} />
         : (
           <div className="wx-chat-pe wx-chat-pe-clima">
-            <span>{carregando ? "Atualizando o clima…" : "Dados ao vivo · Open-Meteo"}</span>
-            <button type="button" className="wx-btn" disabled={carregando} onClick={atualizar}>
+            <span>{carregando ? "Atualizando o clima…" : "Open-Meteo · use Atualizar p/ dado novo"}</span>
+            <BotaoCopiar rotulo="Copiar resumo" texto={resumoClimaTexto(atual)} />
+            <button type="button" className="wx-btn" aria-disabled={carregando || undefined} onClick={() => { if (!carregando) atualizar(); }}>
               {carregando ? "Atualizando…" : "Atualizar clima"}
             </button>
           </div>

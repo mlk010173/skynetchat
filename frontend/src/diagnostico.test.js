@@ -60,3 +60,11 @@ describe("histórico real", () => {
     expect(pontosSparkline([{ latenciaMs: 10 }, { latenciaMs: 20 }])).toContain(",");
   });
 });
+
+describe("estado geral honesto", () => {
+  it("só memória (info) medida não vira bom", () => {
+    const cartoes = cartoesPerformance({ memoriaMb: 42 });
+    expect(cartoes.find((c) => c.chave === "memoriaMb").estado).toBe("info");
+    expect(estadoGeral(cartoes)).toBe("sem-dados");
+  });
+});

@@ -12,8 +12,9 @@
 .telem h2 { font-size: 15px; margin: 0; }
 .telem h3 { font-size: 13px; margin: 0 0 8px; }
 .telem-topo { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.telem { font-variant-numeric: tabular-nums; }
 .telem-topo button, .telem-acoes button {
-  min-height: 36px; padding: 0 12px; border-radius: 8px;
+  min-height: 48px; padding: 0 14px; border-radius: 8px;
   border: 1px solid var(--sk-line, var(--line, #2a2f3a));
   background: transparent; color: inherit; font: inherit; font-size: 12.5px; cursor: pointer;
 }
@@ -32,9 +33,9 @@
   display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%;
   background: #888;
 }
-.telem-estado-ok .telem-ponto, .telem-ponto-ok { background: #22c55e; }
-.telem-estado-alerta .telem-ponto, .telem-ponto-alerta { background: #eab308; }
-.telem-estado-falha .telem-ponto, .telem-ponto-falha { background: #ef4444; }
+.telem-estado-ok .telem-ponto, .telem-ponto-ok { background: var(--sk-ok); }
+.telem-estado-alerta .telem-ponto, .telem-ponto-alerta { background: var(--sk-warn); }
+.telem-estado-falha .telem-ponto, .telem-ponto-falha { background: var(--sk-acc, #ef4444); }
 .telem-ponto-desconhecido { background: #888; }
 @media (prefers-reduced-motion: no-preference) {
   .telem-estado-ok .telem-ponto { animation: telem-pulso 2.4s ease-in-out infinite; }
@@ -46,8 +47,8 @@
 }
 .telem-meta, .telem-vazio { color: var(--sk-fg-3, var(--muted, #8b93a5)); font-size: 12.5px; }
 .telem-meta { margin: 8px 0 0; }
-.telem-erro { color: #ef4444; font-size: 13px; }
-.telem-ok { color: #22c55e; font-weight: 600; font-size: 13px; margin: 0 0 6px; }
+.telem-erro { color: var(--sk-acc, #ef4444); font-size: 13px; }
+.telem-ok { color: var(--sk-ok); font-weight: 600; font-size: 13px; margin: 0 0 6px; }
 .telem-grade {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 8px; margin-top: 12px;
@@ -57,8 +58,25 @@
   border-radius: 10px; padding: 10px;
   display: flex; flex-direction: column; gap: 2px; min-width: 0;
 }
-.telem-indicador-rotulo { font-size: 12px; color: var(--sk-fg-3, var(--muted, #8b93a5)); }
-.telem-indicador b { font-size: 15px; overflow-wrap: anywhere; }
+.telem-indicador-rotulo {
+  font-size: 12px; color: var(--sk-fg-3, var(--muted, #8b93a5));
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.telem-indicador b { font-size: 15px; overflow-wrap: anywhere; min-height: 1.2em; }
+.telem-indicador-destaque b { font-size: 18px; }
+.telem-indicador-ok { border-left: 3px solid var(--sk-ok); }
+.telem-indicador-alerta { border-left: 3px solid var(--sk-warn); }
+.telem-indicador-falha { border-left: 3px solid var(--sk-acc, #ef4444); }
+.telem-indicador-desconhecido { border-left: 3px solid #888; }
+.telem-grade-resumo { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
+.telem-selo {
+  font-size: 10.5px; font-weight: 600; letter-spacing: .02em;
+  border: 1px solid var(--sk-line, var(--line, #2a2f3a));
+  border-radius: 999px; padding: 1px 7px; text-transform: lowercase;
+}
+.telem-selo-velho { color: var(--sk-warn); border-color: var(--sk-warn); }
+.telem-sparkline-area { fill: rgb(225 29 72 / .16); stroke: none; }
+.telem-sparkline-ultimo { fill: var(--sk-acc, var(--red, #e11d48)); }
 .telem-indicador small { color: var(--sk-fg-3, var(--muted, #8b93a5)); overflow-wrap: anywhere; }
 .telem-cartao {
   border: 1px solid var(--sk-line, var(--line, #2a2f3a));

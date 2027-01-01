@@ -14,6 +14,7 @@ describe("widgets no chat (render)", () => {
     expect(html).toContain("550,00 BRL");
     expect(html).toContain("1 USD = 5,50 BRL");
     expect(html).toContain("Atualizar taxa");
+    expect(html).toContain("Copiar resultado");
     expect(html).toContain('aria-label="Valor em USD"');
   });
 
@@ -32,6 +33,7 @@ describe("widgets no chat (render)", () => {
     expect(html).toContain("Relógio");
     expect(html).toMatch(/\d{2}:\d{2}:\d{2}/);
     expect(html).toContain("horário de Brasília");
+    expect(html).toContain("Copiar hora");
 
     const erro = renderToStaticMarkup(
       <WidgetChat quadro={{ tipo: "relogio", dados: {} }} aoPedirDeNovo={() => {}} />,
@@ -56,6 +58,7 @@ describe("widgets no chat (render)", () => {
     expect(html).toContain("São Paulo");
     expect(html).toContain("29°");
     expect(html).toContain("Atualizar clima");
+    expect(html).toContain("Copiar resumo");
   });
 
   it("quadro desconhecido não renderiza nada", () => {

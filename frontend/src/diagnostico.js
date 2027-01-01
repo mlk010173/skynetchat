@@ -63,9 +63,13 @@ export function cartoesPerformance(snapshot = {}) {
   }));
 }
 
-/** Pior estado entre os MEDIDOS; sem nenhuma medição => "sem-dados" (nunca ok). */
+/**
+ * Pior estado entre os classificáveis medidos; sem nenhum => "sem-dados"
+ * (nunca ok). Cartão "info" (memória, sem limiar) não classifica o geral:
+ * só memória medida não pode virar "bom".
+ */
 export function estadoGeral(cartoes = []) {
-  const medidos = cartoes.filter((c) => c.estado !== "nao-medido");
+  const medidos = cartoes.filter((c) => ["bom", "melhorar", "ruim"].includes(c.estado));
   if (!medidos.length) return "sem-dados";
   if (medidos.some((c) => c.estado === "ruim")) return "ruim";
   if (medidos.some((c) => c.estado === "melhorar")) return "melhorar";

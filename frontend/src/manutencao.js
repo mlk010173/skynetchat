@@ -114,7 +114,9 @@ export function esperaPoll({ status, falhasSeguidas = 0 } = {}) {
 export async function buscarStatus({ url, headers = {}, fetchImpl = globalThis.fetch, signal, agora = () => performance.now() } = {}) {
   const t0 = agora();
   try {
-    const res = await fetchImpl(url, { method: "GET", headers: { accept: "application/json", ...headers }, signal, cache: "no-store" });
+    const limite = typeof AbortSignal !== "undefined" && AbortSignal.timeout ? AbortSignal.timeout(8000) : null;
+    const sinal = signal && limite && AbortSignal.any ? AbortSignal.any([signal, limite]) : signal || limite;
+    const res = await fetchImpl(url, { method: "GET", headers: { accept: "application/json", ...headers }, signal: sinal, cache: "no-store" });
     const ms = Math.max(0, Math.round(agora() - t0));
     let corpo = null;
     try { corpo = await res.json(); } catch { corpo = null; }
@@ -136,6 +138,25 @@ export async function buscarStatus({ url, headers = {}, fetchImpl = globalThis.f
       erro: e?.name === "TimeoutError" ? "Tempo esgotado esperando o servidor." : "Não foi possível alcançar o servidor.",
     };
   }
+}
+
+/**
+ * Tempo restante legível até um instante informado pelo servidor.
+ * Sem instante válido ou já vencido devolve null — contagem nunca inventada.
+ */
+export function tempoRestanteTexto(alvo, agoraMs = Date.now()) {
+  const t = alvo instanceof Date ? alvo.getTime() : Date.parse(alvo);
+  if (!Number.isFinite(t) || !Number.isFinite(agoraMs)) return null;
+  const seg = Math.ceil((t - agoraMs) / 1000);
+  if (seg <= 0) return null;
+  if (seg < 60) return `${seg} s`;
+  const min = Math.ceil(seg / 60);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  const restoMin = min % 60;
+  if (h < 24) return restoMin ? `${h} h ${restoMin} min` : `${h} h`;
+  const d = Math.floor(h / 24);
+  return `${d} d ${h % 24} h`;
 }
 
 export function formatarDataHora(d) {
