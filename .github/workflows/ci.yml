@@ -43,14 +43,29 @@ jobs:
         env:
           VITE_BASE: "./"
         run: npm run build
-      - name: Espelho site/ atualizado com o build
+      # Frescor do espelho (auditoria 30, agentes 16/19): todo arquivo do
+      # build tem que existir igual nos dois espelhos (site/ e app/) —
+      # chunk/fonte/manifest faltante ou divergente reprova (404 em prod).
+      # Chunks órfãos antigos em site/ (snapshot push não deleta; limpeza
+      # exige delete em massa) são listados como aviso, não falham: não
+      # são referenciados pelo index atual (smoke-chunks confere os vivos).
+      - name: Espelho site/ atualizado com o build (diff completo)
         run: |
-          if ! cmp -s frontend/dist/index.html site/index.html || ! cmp -s frontend/dist/index.html site/app/index.html; then
+          falhou=0
+          for espelho in site site/app; do
+            saida=$(diff -rq frontend/dist "$espelho" --exclude=app || true)
+            echo "$saida" | grep -E '^Only in (site|site/app)' | head -5 || true
+            if echo "$saida" | grep -qE '^(Files .* differ|Only in frontend/dist)'; then
+              echo "$saida" | grep -E '^(Files .* differ|Only in frontend/dist)'
+              falhou=1
+            fi
+          done
+          if [ "$falhou" = 1 ]; then
             echo "Espelho site/ desatualizado. Regenere:"
             echo '  cd frontend && VITE_BASE="./" npm run build -- --outDir ../site/app --emptyOutDir && rsync -a --delete --exclude app ../site/app/ ../site/'
             exit 1
           fi
-          echo "Espelho site/ confere com o build."
+          echo "Espelho site/ confere com o build (arquivos do build todos presentes e iguais)."
       - name: Verificar segredos no build novo
         run: node scripts/verificar-bundle.mjs frontend/dist
 
@@ -69,3 +84,47 @@ jobs:
       # tests/computer.local.mjs fica fora de propósito (manual, exige ambiente).
       - name: Testes do servidor, engines e roteador (suíte completa)
         run: node --test tests/*.test.mjs tests/*.test.mts
+
+  edge:
+    name: Edge Functions (deno check nos entrypoints)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # Erro de boot (sintaxe/import duplicado/módulo) reprova; dívida de
+      # tipos pré-existente é baseline que só pode diminuir (script).
+      - name: deno check em todos os entrypoints
+        run: node scripts/deno-check-entrypoints.mjs
+
+  e2e:
+    name: E2E local descartável (desktop + mobile, offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Instalar dependências e buildar
+        working-directory: frontend
+        env:
+          VITE_BASE: "./"
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      # Playwright fora do lockfile da raiz: versão fixada aqui; o E2E
+      # serve o dist local e bloqueia rede externa (nada de produção).
+      - name: Instalar Chromium do Playwright
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.56.0
+          npx playwright install --with-deps chromium
+      - name: E2E desktop + mobile
+        run: node scripts/e2e-local.mjs
