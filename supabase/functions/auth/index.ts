@@ -26,9 +26,11 @@ import {
   validarMudancaAdmin,
 } from "../_shared/recuperacao-adm.ts";
 import {
+  hashTokenSessao,
   invalidarSessoesDaConta,
   jwtAceitoParaConta,
 } from "../_shared/sessao.ts";
+import { ehHashTokenSessao, valoresTokenSessao } from "../_shared/sessao-token.ts";
 import { sessaoOpacaAnteriorAInvalidacao } from "../_shared/sessao-invalidacao.ts";
 import {
   clienteGmailPadrao,
@@ -120,21 +122,25 @@ function novoToken(): string {
 
 async function contaPorToken(svc: ReturnType<typeof db>, token: string | null) {
   if (!token) return null;
-  const { data, error } = await svc.from("acc_sessions").select("account_id, revoked, last_used, created_at").eq("token", token).maybeSingle();
+  const valores = await valoresTokenSessao(token);
+  const { data, error } = await svc.from("acc_sessions").select("token, account_id, revoked, last_used, created_at").in("token", valores).maybeSingle();
+  if (data && !ehHashTokenSessao((data as any).token)) {
+    await svc.from("acc_sessions").update({ token: valores[0] }).eq("token", (data as any).token).then(() => {}, () => {});
+  }
   if (error || !data || data.revoked) return null;
   const lastUsedMs = Date.parse(String(data.last_used ?? ""));
   if (!Number.isFinite(lastUsedMs) || Date.now() - lastUsedMs > 30 * 24 * 60 * 60 * 1000) {
-    await svc.from("acc_sessions").update({ revoked: true }).eq("token", token);
+    await svc.from("acc_sessions").update({ revoked: true }).in("token", valores);
     return null;
   }
   const { data: conta } = await svc.from("accounts").select("*").eq("id", data.account_id).maybeSingle();
   if (!conta || conta.blocked) return null;
   // Item 4: sessão opaca emitida antes da rotação não vale, mesmo sem revoked.
   if (sessaoOpacaAnteriorAInvalidacao(data.created_at, conta.sessions_invalidated_at)) {
-    await svc.from("acc_sessions").update({ revoked: true }).eq("token", token);
+    await svc.from("acc_sessions").update({ revoked: true }).in("token", valores);
     return null;
   }
-  await svc.from("acc_sessions").update({ last_used: new Date().toISOString() }).eq("token", token);
+  await svc.from("acc_sessions").update({ last_used: new Date().toISOString() }).in("token", valores);
   return conta;
 }
 
@@ -240,7 +246,9 @@ async function enviarEmail(
     account_id: opts.accountId ?? null,
     to_email: opts.to,
     subject: opts.subject,
-    body: opts.body,
+    // Corpo NUNCA persiste: contém código de acesso/verificação ou texto
+    // do usuário. Outbox guarda só metadado p/ cota/auditoria.
+    body: "[corpo omitido: não persistimos código nem texto do e-mail]",
     kind: opts.kind,
     status: estourou ? "blocked_quota" : "queued",
   }).select("id").single();
@@ -503,7 +511,7 @@ Deno.serve(async (req) => {
 
     // ---- sair ----
     if (acao === "logout") {
-      if (token) await svc.from("acc_sessions").update({ revoked: true }).eq("token", token);
+      if (token) await svc.from("acc_sessions").update({ revoked: true }).in("token", valores);
       return json({ ok: true });
     }
 
@@ -525,7 +533,7 @@ Deno.serve(async (req) => {
 
       const sess = novoToken();
       const { error: erroSessao } = await svc.from("acc_sessions").insert({
-        token: sess,
+        token: await hashTokenSessao(sess), // banco guarda só o hash
         account_id: conta.id,
         ua: (req.headers.get("user-agent") ?? "").slice(0, 200),
       });
@@ -587,7 +595,7 @@ Deno.serve(async (req) => {
 
       const sess = novoToken();
       const { error: erroSessao } = await svc.from("acc_sessions").insert({
-        token: sess,
+        token: await hashTokenSessao(sess), // banco guarda só o hash
         account_id: alvo.id,
         ua: (req.headers.get("user-agent") ?? "").slice(0, 200),
       });
@@ -823,6 +831,7 @@ Deno.serve(async (req) => {
       // Sem default: MAIL_SUPPORT ausente = suporte não configurado.
       // A mensagem (e-mail + conta + texto) nunca vai p/ caixa de
       // terceiro por omissão de secret; erro honesto, nada enfileirado.
+      if (!(await liberar("suporte:" + ipDe(req), 5, "hour"))) return respostaLimite(CORS);
       const suporte = resolverDestinoSuporte({ MAIL_SUPPORT: Deno.env.get("MAIL_SUPPORT") });
       if (!suporte) {
         return json({

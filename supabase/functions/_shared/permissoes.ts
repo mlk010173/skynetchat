@@ -1,7 +1,10 @@
 // Política de permissões das ferramentas do SKYNET (persistência).
 // Núcleo puro (PADROES/ROTULOS/piso/modo) em ./politica.ts.
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { aplicarPiso, PADROES, ROTULOS, type Politica } from "./politica.ts";
+import {
+  aplicarPiso, ferramentaCanonica, PADROES, politicaDaLinha,
+  politicaMaisRestritiva, ROTULOS, type Politica,
+} from "./politica.ts";
 
 import { politicaEfetiva } from "./politica.ts";
 import { modoDaConta, type ModoConta } from "./plano.ts";
@@ -17,40 +20,64 @@ const svc = () =>
     { auth: { persistSession: false } },
   );
 
-/** Política efetiva da ferramenta para a conta (banco manda, padrão é o fallback). */
-export async function politicaDa(dono: string, ferramenta: string): Promise<Politica> {
+/** Dono único ou leitura dupla transitória (accounts.id + uid do Auth). */
+export type Donos = string | string[];
+export const listaDonos = (donos: Donos): string[] =>
+  [...new Set((Array.isArray(donos) ? donos : [donos]).map((d) => String(d ?? "").trim()).filter(Boolean))];
+
+/**
+ * Política efetiva da ferramenta para a conta (banco manda, padrão é o fallback).
+ * Fail-closed: erro de leitura NÃO vira política padrão — "bloqueado" gravado
+ * não pode sumir num timeout e a ferramenta executar. Com dois ids (login por
+ * e-mail grava sob o uid, por código sob accounts.id) vale a mais restritiva.
+ */
+export async function politicaDa(donos: Donos, ferramentaBruta: string): Promise<Politica> {
+  const ferramenta = ferramentaCanonica(ferramentaBruta);
   const padrao = PADROES[ferramenta] ?? "critico";
-  if (!dono) return padrao;
-  const { data } = await svc()
+  const ids = listaDonos(donos);
+  if (!ids.length) return padrao;
+  const { data, error } = await svc()
     .from("acc_permissoes")
-    .select("politica, aprovado_em")
-    .eq("dono", dono)
-    .eq("ferramenta", ferramenta)
-    .maybeSingle();
-  // piso: linha antiga "livre" p/ terminal/sandbox/mcp não desliga o cartão
-  const politica = politicaEfetiva(ferramenta, data?.politica ?? padrao);
-  if (politica === "leve" && data?.aprovado_em) {
-    const horas = (Date.now() - new Date(data.aprovado_em).getTime()) / 3_600_000;
-    return horas < 24 ? "livre" : "leve";
+    .select("dono, politica, aprovado_em")
+    .in("dono", ids)
+    .eq("ferramenta", ferramenta);
+  if (error) {
+    console.error("[permissoes] politicaDa falhou; fail-closed", error.message);
+    return "bloqueado";
   }
-  return politica;
+  if (!data?.length) return padrao;
+  return politicaMaisRestritiva(
+    data.map((linha: any) => politicaDaLinha(ferramenta, linha.politica, linha.aprovado_em)),
+  );
+}
+
+/** JSON canônico (chaves ordenadas): mesmo payload, qualquer ordem, mesma assinatura. */
+export function jsonCanonico(valor: unknown): string {
+  if (valor === null || typeof valor !== "object") return JSON.stringify(valor ?? null);
+  if (Array.isArray(valor)) return `[${valor.map(jsonCanonico).join(",")}]`;
+  const entradas = Object.entries(valor as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entradas.map(([k, v]) => `${JSON.stringify(k)}:${jsonCanonico(v)}`).join(",")}}`;
 }
 
 export async function assinatura(ferramenta: string, payload: unknown): Promise<string> {
-  const bruto = `${ferramenta}:${JSON.stringify(payload ?? {})}`;
+  const bruto = `${ferramentaCanonica(ferramenta)}:${jsonCanonico(payload ?? {})}`;
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bruto));
-  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 20);
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 /** Cria (ou reaproveita) um pedido de autorização pendente. */
 export async function pedirAutorizacao(
-  dono: string,
+  donos: Donos,
   ferramenta: string,
   payload: unknown,
   resumo: string,
   extra: { conversa?: string | null; texto?: string | null } = {},
 ): Promise<{ id: string; politica: Politica } | null> {
+  const dono = listaDonos(donos)[0] ?? "";
   if (!dono) return null;
+  ferramenta = ferramentaCanonica(ferramenta);
   const db = svc();
   const sig = await assinatura(ferramenta, payload);
   const { data: aberto } = await db
@@ -67,7 +94,7 @@ export async function pedirAutorizacao(
       await db.from("acc_pedidos").update({
         conversa_id: extra.conversa ?? null,
         pedido_texto: (extra.texto ?? "").slice(0, 1200) || null,
-      }).eq("id", aberto.id);
+      }).eq("id", aberto.id).eq("dono", dono);
     }
     return { id: aberto.id, politica: "critico" };
   }
@@ -93,20 +120,25 @@ export async function pedirAutorizacao(
  * Consome o pedido (uma autorização vale uma execução).
  */
 export async function autorizacaoVale(
-  dono: string,
-  ferramenta: string,
+  donos: Donos,
+  ferramentaBruta: string,
   payload: unknown,
 ): Promise<{ autorizado: boolean; pedidoId?: string }> {
-  if (!dono) return { autorizado: false };
+  const ids = listaDonos(donos);
+  if (!ids.length) return { autorizado: false };
+  const ferramenta = ferramentaCanonica(ferramentaBruta);
   const db = svc();
   const sig = await assinatura(ferramenta, payload);
   const { data } = await db
     .from("acc_pedidos")
     .select("id")
-    .eq("dono", dono)
+    .in("dono", ids)
     .eq("ferramenta", ferramenta)
     .eq("assinatura", sig)
     .eq("estado", "autorizado")
+    // Replay entre caminhos: pedido já retomado (continuado_em) NÃO vale
+    // de novo aqui — uma autorização, uma execução, em qualquer caminho.
+    .is("continuado_em", null)
     .gt("expira_em", new Date().toISOString())
     .order("decidido_em", { ascending: false })
     .limit(1)
@@ -118,21 +150,32 @@ export async function autorizacaoVale(
     .update({ estado: "usado" })
     .eq("id", data.id)
     .eq("estado", "autorizado")
+    .is("continuado_em", null)
+    .gt("expira_em", new Date().toISOString())
     .select("id")
     .maybeSingle();
   if (!consumido?.id) return { autorizado: false };
   return { autorizado: true, pedidoId: data.id };
 }
 
-export async function decidir(dono: string, pedidoId: string, autorizar: boolean) {
+export async function decidir(donos: Donos, pedidoId: string, autorizar: boolean) {
+  const ids = listaDonos(donos);
+  const dono = ids[0] ?? "";
   const db = svc();
   const { data: pedido } = await db
     .from("acc_pedidos")
-    .select("id, ferramenta, estado")
+    .select("id, dono, ferramenta, estado, expira_em")
     .eq("id", pedidoId)
-    .eq("dono", dono)
+    .in("dono", ids)
     .maybeSingle();
   if (!pedido) return { ok: false, erro: "pedido não encontrado" };
+  // Cartão expirado não decide: autorizar depois do prazo não grava
+  // aprovado_em do dia (leve) nem mente ok p/ critico que nunca executa.
+  if (pedido.estado === "pendente" &&
+      (!pedido.expira_em || Date.parse(String(pedido.expira_em)) <= Date.now())) {
+    return { ok: false, estado: "expirado",
+      erro: "Este pedido expirou. Peça de novo no chat para gerar um cartão novo." };
+  }
   if (pedido.estado !== "pendente") {
     // já decidido: dizer o estado real em vez de um erro genérico no cartão
     const erro = pedido.estado === "negado"
@@ -148,13 +191,19 @@ export async function decidir(dono: string, pedidoId: string, autorizar: boolean
     .from("acc_pedidos")
     .update({ estado: autorizar ? "autorizado" : "negado", decidido_em: new Date().toISOString() })
     .eq("id", pedidoId)
-    .eq("dono", dono)
+    .in("dono", ids)
     .eq("estado", "pendente")
+    .gt("expira_em", new Date().toISOString())
     .select("id")
     .maybeSingle();
   if (!decidido?.id) {
     const { data: atual } = await db
-      .from("acc_pedidos").select("estado").eq("id", pedidoId).eq("dono", dono).maybeSingle();
+      .from("acc_pedidos").select("estado, expira_em").eq("id", pedidoId).in("dono", ids).maybeSingle();
+    if (atual?.estado === "pendente" &&
+        (!atual.expira_em || Date.parse(String(atual.expira_em)) <= Date.now())) {
+      return { ok: false, estado: "expirado",
+        erro: "Este pedido expirou. Peça de novo no chat para gerar um cartão novo." };
+    }
     const estado = atual?.estado ?? "desconhecido";
     return { ok: estado === "autorizado" && autorizar, estado,
       erro: "Este pedido já foi decidido. Veja o estado atual no cartão." };
@@ -166,10 +215,11 @@ export async function decidir(dono: string, pedidoId: string, autorizar: boolean
     // pelo dono continuam valendo depois de autorizar uma execução)
     const { data: atual } = await db
       .from("acc_permissoes").select("politica")
-      .eq("dono", dono).eq("ferramenta", pedido.ferramenta).maybeSingle();
+      .in("dono", ids).eq("ferramenta", pedido.ferramenta)
+      .order("atualizado_em", { ascending: false }).limit(1).maybeSingle();
     if (politica === "leve" && (!atual || atual.politica === "leve")) {
       await db.from("acc_permissoes").upsert({
-        dono,
+        dono: pedido.dono ?? dono,
         ferramenta: pedido.ferramenta,
         politica: "leve",
         aprovado_em: new Date().toISOString(),
@@ -180,15 +230,16 @@ export async function decidir(dono: string, pedidoId: string, autorizar: boolean
   return { ok: true, ferramenta: pedido.ferramenta, autorizado: autorizar };
 }
 
-/** Lista políticas efetivas + pedidos pendentes da conta. */
-export async function painel(dono: string) {
+/** Lista políticas efetivas + pedidos pendentes da conta (dois ids fundidos). */
+export async function painel(donos: Donos) {
+  const ids = listaDonos(donos);
   const db = svc();
-  const [{ data: politicas }, { data: pedidos }] = await Promise.all([
-    db.from("acc_permissoes").select("ferramenta, politica, aprovado_em").eq("dono", dono),
+  const [{ data: politicas, error: erroPoliticas }, { data: pedidos }] = await Promise.all([
+    db.from("acc_permissoes").select("dono, ferramenta, politica, aprovado_em").in("dono", ids),
     db
       .from("acc_pedidos")
       .select("id, ferramenta, resumo, criado_em, estado")
-      .eq("dono", dono)
+      .in("dono", ids)
       .in("estado", ["pendente", "autorizado"])
       .gt("expira_em", new Date().toISOString())
       .order("criado_em", { ascending: false })
@@ -198,8 +249,23 @@ export async function painel(dono: string) {
   for (const [ferramenta, politica] of Object.entries(PADROES)) {
     mapa[ferramenta] = { politica, aprovado_em: null };
   }
-  for (const p of politicas ?? []) {
-    mapa[p.ferramenta] = { politica: politicaEfetiva(p.ferramenta, p.politica), aprovado_em: p.aprovado_em ?? null };
+  if (erroPoliticas) {
+    // fail-closed também na leitura do painel: não mostrar "livre" sem prova
+    for (const ferramenta of Object.keys(mapa)) mapa[ferramenta] = { politica: "bloqueado", aprovado_em: null };
+  } else {
+    const porFerramenta = new Map<string, { politica: Politica; aprovado_em: string | null }[]>();
+    for (const p of politicas ?? []) {
+      const ferramenta = ferramentaCanonica(p.ferramenta);
+      if (!(ferramenta in PADROES)) continue;
+      const lista = porFerramenta.get(ferramenta) ?? [];
+      lista.push({ politica: politicaDaLinha(ferramenta, p.politica, p.aprovado_em), aprovado_em: p.aprovado_em ?? null });
+      porFerramenta.set(ferramenta, lista);
+    }
+    for (const [ferramenta, linhas] of porFerramenta) {
+      const politica = politicaMaisRestritiva(linhas.map((l) => l.politica));
+      const aprovado = linhas.map((l) => l.aprovado_em).filter(Boolean).sort().at(-1) ?? null;
+      mapa[ferramenta] = { politica, aprovado_em: aprovado };
+    }
   }
   return {
     ferramentas: Object.entries(mapa).map(([nome, v]) => ({
@@ -211,7 +277,6 @@ export async function painel(dono: string) {
     pedidos: pedidos ?? [],
   };
 }
-
 
 // ---------------------------------------------------------------------------
 // RETOMADA: o agente continua o que estava fazendo depois da autorização
@@ -230,13 +295,14 @@ const FRASE_DE_APROVACAO = /^\s*(autorizo|autorizado|aprovado|pode(\s+(executar|
 export const pareceAprovacao = (texto: string) => FRASE_DE_APROVACAO.test(String(texto ?? ""));
 
 /** Pedido autorizado que ainda não foi executado (o que fazer ao continuar). */
-export async function pedidoPorId(dono: string, id: string): Promise<PedidoRetomada | null> {
-  if (!dono || !id) return null;
+export async function pedidoPorId(donos: Donos, id: string): Promise<PedidoRetomada | null> {
+  const ids = listaDonos(donos);
+  if (!ids.length || !id) return null;
   const { data } = await svc()
     .from("acc_pedidos")
     .select("id, ferramenta, payload, pedido_texto, resumo, estado, expira_em, continuado_em")
     .eq("id", id)
-    .eq("dono", dono)
+    .in("dono", ids)
     .maybeSingle();
   if (!data) return null;
   if (data.estado !== "autorizado") return null; // pendente/negado/usado não executa
@@ -255,16 +321,17 @@ export async function pedidoPorId(dono: string, id: string): Promise<PedidoRetom
 
 /** Último pedido autorizado e não executado da conta (preferindo a mesma conversa). */
 export async function pedidoParaContinuar(
-  dono: string,
+  donos: Donos,
   conversaId?: string | null,
 ): Promise<PedidoRetomada | null> {
-  if (!dono) return null;
+  const ids = listaDonos(donos);
+  if (!ids.length) return null;
   const db = svc();
   const base = () =>
     db
       .from("acc_pedidos")
       .select("id, ferramenta, payload, pedido_texto, resumo, conversa_id, continuado_em")
-      .eq("dono", dono)
+      .in("dono", ids)
       .eq("estado", "autorizado")
       .is("continuado_em", null)
       .gt("expira_em", new Date().toISOString())
@@ -283,7 +350,7 @@ export async function pedidoParaContinuar(
       resumo: String(linha.resumo ?? ""),
     };
   }
-  if (conversaId) return pedidoParaContinuar(dono, null);
+  if (conversaId) return pedidoParaContinuar(ids, null);
   return null;
 }
 
@@ -292,7 +359,8 @@ export async function marcarContinuado(id: string): Promise<boolean> {
   if (!id) return false;
   const { data } = await svc()
     .from("acc_pedidos")
-    .update({ continuado_em: new Date().toISOString() })
+    // um só estado terminal: retomado = usado (autorizacaoVale não reexecuta)
+    .update({ continuado_em: new Date().toISOString(), estado: "usado" })
     .eq("id", id)
     .eq("estado", "autorizado")
     .is("continuado_em", null)
@@ -349,12 +417,14 @@ export function matrizDoModo(modo: ModoConta): { modo: ModoConta; rotulo: string
  * (login por código usa accounts.id; e-mail usa o uid do Auth — a política
  * pode ter sido gravada sob qualquer um dos dois, vale a mais restritiva.)
  */
-export async function ferramentaBloqueada(donos: string[], ferramenta: string): Promise<boolean> {
-  if (!(ferramenta in PADROES)) return false;
-  for (const dono of donos.filter(Boolean)) {
-    if ((await politicaDa(dono, ferramenta)) === "bloqueado") return true;
-  }
-  return false;
+export async function ferramentaBloqueada(donos: string[], ferramentaBruta: string): Promise<boolean> {
+  const ferramenta = ferramentaCanonica(ferramentaBruta);
+  // Desconhecida nos caminhos de execução = bloqueada (fail-closed), igual
+  // ao piso critico: nome novo sem política não executa por botão direto.
+  if (!(ferramenta in PADROES)) return true;
+  const ids = listaDonos(donos);
+  if (!ids.length) return true;
+  return (await politicaDa(ids, ferramenta)) === "bloqueado";
 }
 
 /**
@@ -363,9 +433,11 @@ export async function ferramentaBloqueada(donos: string[], ferramenta: string): 
  * Não sobrescreve política diferente de "leve" (bloqueado/crítico/livre
  * escolhidos pelo dono continuam valendo).
  */
-export async function registrarAprovacaoLeve(dono: string, ferramenta: string): Promise<void> {
+export async function registrarAprovacaoLeve(donos: Donos, ferramentaBruta: string): Promise<void> {
+  const ferramenta = ferramentaCanonica(ferramentaBruta);
+  const dono = listaDonos(donos)[0] ?? "";
   if (!dono || PADROES[ferramenta] !== "leve") return;
-  const atual = await politicaDa(dono, ferramenta);
+  const atual = await politicaDa(donos, ferramenta);
   if (atual !== "leve") return; // livre já aprovado hoje ou política própria
   await svc().from("acc_permissoes").upsert({
     dono,

@@ -10,6 +10,7 @@ import { ipDe, liberar } from "../_shared/limite.ts";
 import { acessoAvancado, emailsAdmin, planoHeaders, resolverIdentidade, type Identidade } from "../_shared/identidade.ts";
 import { negacaoAvancado, podeAvancado } from "../_shared/plano.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { ferramentaBloqueada } from "../_shared/permissoes.ts";
 
 const AGENTE = (Deno.env.get("AGENT_URL") ?? "https://skynet-agent.onrender.com").replace(/\/+$/, "");
 const TOKEN = Deno.env.get("AGENT_TOKEN") ?? "";
@@ -34,7 +35,7 @@ const ACOES = new Set([
 // ações de leitura/navegação que podem ser refeitas numa sessão recriada
 const RECRIAVEIS = new Set(["estado", "tela", "navegar", "abas"]);
 
-type Dono = { contaId: string; tier: string; role: string; liberado: boolean };
+type Dono = { contaId: string; tier: string; role: string; liberado: boolean; donos: string[] };
 
 async function dono(req: Request): Promise<Dono | null> {
   const ident: Identidade | null = await resolverIdentidade(req).catch(() => null);
@@ -47,6 +48,7 @@ async function dono(req: Request): Promise<Dono | null> {
       contaId: ident.contaId ?? ident.id,
       tier: plano.tier, role: plano.role,
       liberado: acessoAvancado(ident),
+      donos: [ident.id, ident.contaId ?? "", ident.authUserId ?? ""].filter(Boolean),
     };
   }
   // chamada interna legada do próprio backend: x-conta-id com a service key
@@ -57,7 +59,7 @@ async function dono(req: Request): Promise<Dono | null> {
   const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   if (interna && chave && service && chave === service) {
     const { data: c } = await svc().from("accounts")
-      .select("id, tier, role, blocked, recovery_email, recovery_email_verified")
+      .select("id, tier, role, blocked, recovery_email, recovery_email_verified, auth_user_id")
       .eq("id", interna).maybeSingle();
     if (!c || (c as any).blocked) return null;
     const tier = (c as any).tier ?? "free";
@@ -70,6 +72,7 @@ async function dono(req: Request): Promise<Dono | null> {
       tier: adminEmail ? "admin" : tier,
       role: adminEmail ? "admin" : role,
       liberado: adminEmail || podeAvancado({ tier, role }),
+      donos: [String((c as any).id), String((c as any).auth_user_id ?? "")].filter(Boolean),
     };
   }
   return null;
@@ -173,6 +176,12 @@ Deno.serve(async (req) => {
   const acao = String(body.acao ?? body.action ?? "").trim().toLowerCase();
   if (!ACOES.has(acao)) {
     return json(400, { ok: false, erro: `ação desconhecida: ${acao || "(vazia)"}`, acoes: [...ACOES] });
+  }
+  // "bloqueado" vale no botão direto (encerrar continua: parar nunca é proibido)
+  if (acao !== "encerrar" &&
+      await ferramentaBloqueada(donoDaChamada.donos, "computer").catch(() => true)) {
+    return json(403, { ok: false, codigo: "permissao_bloqueada",
+      erro: "Computador está bloqueado nas suas Permissões. Libere em Permissões para usar." });
   }
 
   // -------- diagnóstico: não precisa de sessão --------

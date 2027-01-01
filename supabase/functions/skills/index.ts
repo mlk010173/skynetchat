@@ -1,5 +1,6 @@
 // Edge Function: skills — biblioteca de habilidades do SKYNET
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { ipDe, liberar } from "../_shared/limite.ts";
 // Cada habilidade é um pacote de funções puras (ou de uma chamada HTTP pública).
 // GET  /functions/v1/skills            -> catálogo (sem código)
 // GET  /functions/v1/skills?pacote=..  -> catálogo filtrado
@@ -622,6 +623,7 @@ const HABILIDADES: Habilidade[] = [
     rodar: (texto) => {
       const m = texto.match(/regex\s+(\S+)\s+(?:contra|em|no)\s+(.+)$/i);
       if (!m) return falha("use: regex <padrão> contra <texto>");
+      if (m[1].length > 200 || m[2].length > 2000) return falha("regex/texto longo demais (padrão máx. 200, texto máx. 2000)");
       try {
         const re = new RegExp(m[1], "g");
         const achados = [...m[2].matchAll(re)].map((x) => x[0]);
@@ -987,10 +989,19 @@ Deno.serve(async (req) => {
 
   if (req.method !== "POST") return json({ ok: false, error: "Método não suportado." }, 405);
 
+  // POST executa (parte faz fetch externo): limite persistido por IP,
+  // igual às funções públicas irmãs. GET catálogo continua público.
+  const chaveServico = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+  const interna = chaveServico.length > 20 &&
+    (req.headers.get("authorization") ?? "") === `Bearer ${chaveServico}`;
+  if (!interna && !(await liberar("skills:" + ipDe(req), 60, "minute"))) {
+    return json({ ok: false, error: "muitas chamadas em pouco tempo", retry_after: 60 }, 429);
+  }
   let corpo: Args = {};
   try { corpo = await req.json(); } catch { /* corpo vazio */ }
 
   const texto = norm(corpo.texto ?? corpo.pedido ?? "");
+  if (texto.length > 4000) return json({ ok: false, error: "texto longo demais (máx. 4000 caracteres)" }, 400);
   const habilidade = corpo.skill
     ? HABILIDADES.find((h) => h.id === String(corpo.skill)) ?? null
     : escolher(texto);

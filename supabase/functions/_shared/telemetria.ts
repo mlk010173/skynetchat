@@ -509,3 +509,25 @@ export async function contarBytesComTeto(
     leitor.releaseLock();
   }
 }
+
+/** Serviços cuja queda derruba o ok geral (fallback/página espelho não). */
+export const SERVICOS_CRITICOS = [
+  "vercel", "supabase-rest", "supabase-auth", "render-agente", "nvidia-modelos",
+] as const;
+
+/**
+ * ok do /status DERIVADO do medido (antes era true fixo mesmo com banco
+ * em falha/serviço fora — monitor externo nunca alertava). Serviço não
+ * medido (ok=null) não derruba; medido fora (false) em crítico derruba.
+ */
+export function statusOkDerivado(bancoOk: boolean, servicos: ServicoMedido[]): boolean {
+  if (!bancoOk) return false;
+  return !servicos.some(
+    (s) => s.ok === false && (SERVICOS_CRITICOS as readonly string[]).includes(s.id),
+  );
+}
+
+/** Incidentes visíveis no público: alta/crítico (antes só "critico", que nunca é emitido). */
+export function incidentesPublicos<T extends { severidade: string }>(incidentes: T[]): T[] {
+  return incidentes.filter((i) => i.severidade === "alta" || i.severidade === "critico");
+}

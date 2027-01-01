@@ -118,8 +118,8 @@ test("render: aprovar tarefa com terminal como free = 403; como pro executa", as
 
 test("contrato: piso aplicado na edge (politicaDa, painel, endpoint, decidir)", () => {
   const perm = ler("supabase/functions/_shared/permissoes.ts");
-  assert.match(perm, /politicaEfetiva\(ferramenta, data\?\.politica/);
-  assert.match(perm, /politicaEfetiva\(p\.ferramenta, p\.politica\)/);
+  assert.match(perm, /politicaDaLinha\(ferramenta, linha\.politica, linha\.aprovado_em\)/);
+  assert.match(perm, /politicaDaLinha\(ferramenta, p\.politica, p\.aprovado_em\)/);
   const fn = ler("supabase/functions/permissoes/index.ts");
   assert.match(fn, /escolhaPermitida\(ferramenta, politica\)/);
   assert.match(fn, /typeof corpo\.autorizar !== "boolean"/);

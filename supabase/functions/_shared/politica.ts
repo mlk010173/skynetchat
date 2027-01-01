@@ -30,6 +30,7 @@ export const PADROES: Record<string, Politica> = {
   midia: "livre",
   print: "livre",
   habilidade: "livre", // cálculo/texto puro, sem execução no servidor
+  perguntar: "livre", // pergunta ao próprio chat (cota do chat continua valendo)
   // gera ou grava algo
   imagem: "leve",
   widget: "leve",
@@ -42,6 +43,8 @@ export const PADROES: Record<string, Politica> = {
   deploy: "critico",
   sandbox: "critico",
   devtool: "critico",
+  computer: "critico", // navegador controlado: mesma classe do terminal
+  video: "leve", // geração cara: autorização 1x/dia no chat, clique direto vale
 };
 
 export const ROTULOS: Record<string, string> = {
@@ -59,6 +62,7 @@ export const ROTULOS: Record<string, string> = {
   midia: "Tocar mídia",
   print: "Capturar tela do site",
   habilidade: "Usar habilidade",
+  perguntar: "Perguntar ao SKYNET",
   imagem: "Gerar imagem",
   widget: "Criar widget",
   arquivo: "Gerar arquivo",
@@ -69,7 +73,49 @@ export const ROTULOS: Record<string, string> = {
   deploy: "Publicar/deploy",
   sandbox: "Executar no sandbox",
   devtool: "Ferramentas de engenharia",
+  computer: "Usar o computador",
+  video: "Gerar vídeo",
 };
+
+/** Nomes de execução (agent/MCP) -> ferramenta canônica configurável. */
+export const ALIASES_FERRAMENTA: Record<string, string> = {
+  memoria_salvar: "memoria",
+  memoria_buscar: "memoria",
+  skynet_memoria: "memoria",
+  skynet_imagem: "imagem",
+  skynet_print: "print",
+  skynet_infra: "infra",
+  skynet_midia: "midia",
+  computador: "computer",
+  codex: "terminal",
+};
+
+export const ferramentaCanonica = (ferramenta: string): string =>
+  ALIASES_FERRAMENTA[ferramenta] ?? ferramenta;
+
+/**
+ * Política de uma linha gravada, com a janela leve->livre de 24h.
+ * aprovado_em no futuro NÃO libera (relógio/linha adulterada): só vale
+ * 0 <= idade < 24h. Sem isto, timestamp futuro liberava até ele + 24h.
+ */
+export function politicaDaLinha(
+  ferramenta: string,
+  politicaGravada: unknown,
+  aprovadoEm: unknown,
+  agora = Date.now(),
+): Politica {
+  const politica = aplicarPiso(ferramentaCanonica(ferramenta), politicaGravada);
+  if (politica !== "leve" || !aprovadoEm) return politica;
+  const horas = (agora - Date.parse(String(aprovadoEm))) / 3_600_000;
+  return horas >= 0 && horas < 24 ? "livre" : "leve";
+}
+
+/** Mais restritiva entre políticas (leitura dupla JWT x x-session). */
+export function politicaMaisRestritiva(politicas: Politica[]): Politica {
+  let pior: Politica = "livre";
+  for (const p of politicas) if (ORDEM[p] > ORDEM[pior]) pior = p;
+  return pior;
+}
 
 const ORDEM: Record<Politica, number> = { livre: 0, leve: 1, critico: 2, bloqueado: 3 };
 
@@ -78,7 +124,7 @@ export const ehPolitica = (v: unknown): v is Politica =>
 
 /** Piso da ferramenta: o padrão dela (desconhecida = critico, fail-closed). */
 export function pisoPolitica(ferramenta: string): Politica {
-  return PADROES[ferramenta] ?? "critico";
+  return PADROES[ferramentaCanonica(ferramenta)] ?? "critico";
 }
 
 /** Política efetiva: nunca abaixo do piso; valor inválido cai no piso. */

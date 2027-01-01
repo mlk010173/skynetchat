@@ -71,16 +71,21 @@ function proximo() {
 }
 
 async function reader(target, tentativa = 1, sinal) {
+  // Retry em LOOP dentro do mesmo slot da fila. Antes a retentativa chamava
+  // reader() de novo segurando o slot: com 2 leitores falhando (429/403/5xx),
+  // os 2 slots esperavam retentativas enfileiradas que nunca começavam
+  // (deadlock, pesquisa travada para sempre).
   return naFila(async () => {
-    try {
-      return await timed('https://r.jina.ai/' + target, 15000, sinal);
-    } catch (e) {
-      lancarSeCancelado(sinal); // cancelado não repete nem vira falha do leitor
-      const msg = String(e && e.message || '');
-      const podeRepetir = tentativa < 3 && /429|403|50[0-9]|HTTP 4|abort/i.test(msg);
-      if (!podeRepetir) throw e;
-      await dormirCancelavel(500 * tentativa, sinal);
-      return reader(target, tentativa + 1, sinal);
+    for (let t = tentativa; ; t++) {
+      try {
+        return await timed('https://r.jina.ai/' + target, 15000, sinal);
+      } catch (e) {
+        lancarSeCancelado(sinal); // cancelado não repete nem vira falha do leitor
+        const msg = String(e && e.message || '');
+        const podeRepetir = t < 3 && /429|403|50[0-9]|HTTP 4|abort/i.test(msg);
+        if (!podeRepetir) throw e;
+        await dormirCancelavel(500 * t, sinal);
+      }
     }
   }, sinal);
 }

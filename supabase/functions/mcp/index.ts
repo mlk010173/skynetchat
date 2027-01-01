@@ -7,6 +7,8 @@ import { svc } from "../_shared/sessao.ts";
 import { perguntar } from "../_shared/chat.ts";
 import { infraTudo } from "../_shared/infra.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
+import { ferramentaBloqueada } from "../_shared/permissoes.ts";
+import { podeAvancado } from "../_shared/plano.ts";
 
 const PROTOCOLO = "2025-06-18";
 
@@ -106,8 +108,25 @@ const resultado = (texto: string, dados?: unknown) => ({
 
 const falha = (texto: string) => ({ content: [{ type: "text", text: texto }], isError: true });
 
-async function chamarFerramenta(nome: string, args: any, accountId: string) {
+async function chamarFerramenta(nome: string, args: any, accountId: string, autor?: { tier: string; role: string }) {
   const db = banco();
+  // "bloqueado" e plano valem também via MCP/API key (antes imagem rodava
+  // como anônimo, infra vazava p/ free e memória/print ignoravam bloqueio).
+  const mapaBloqueio: Record<string, string> = {
+    skynet_memoria: "memoria", skynet_imagem: "imagem", skynet_print: "print",
+    skynet_infra: "infra", skynet_midia: "midia",
+  };
+  if (mapaBloqueio[nome]) {
+    const { data: contaDono } = await db.from("accounts")
+      .select("auth_user_id").eq("id", accountId).maybeSingle();
+    const donos = [accountId, String((contaDono as any)?.auth_user_id ?? "")].filter(Boolean);
+    if (await ferramentaBloqueada(donos, mapaBloqueio[nome]).catch(() => true)) {
+      return falha(`Ferramenta bloqueada nas Permissões da conta (${mapaBloqueio[nome]}).`);
+    }
+  }
+  if (nome === "skynet_infra" && autor && !podeAvancado({ tier: autor.tier, role: autor.role })) {
+    return falha("Infraestrutura é recurso PRO/dev/admin (plano_sem_acesso).");
+  }
   if (nome === "skynet_perguntar") {
     const mensagem = String(args?.mensagem ?? args?.pergunta ?? args?.prompt ?? args?.message ?? "").trim();
     if (!mensagem) return falha("Faltou o campo 'mensagem' (também aceito como 'pergunta' ou 'prompt').");
@@ -150,7 +169,8 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
       .select("chave, valor, tipo, updated_at")
       .eq("account_id", accountId);
     if (consulta) consultaQuery = consultaQuery.or(`chave.ilike.*${consulta}*,valor.ilike.*${consulta}*`);
-    const { data } = await consultaQuery.order("updated_at", { ascending: false }).limit(50);
+    const { data, error: erroMem } = await consultaQuery.order("updated_at", { ascending: false }).limit(50);
+    if (erroMem) return falha("Não consegui ler a memória agora.");
     const lista = data ?? [];
     return resultado(
       lista.length
@@ -202,11 +222,12 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
     if (!cacheModelos || Date.now() - cacheModelos.em >= 30_000) {
       // colunas reais: model_id/avg_ms/updated_at (model/latency_ms/checked_at
       // não existem; a consulta antiga sempre voltava vazia)
-      const { data } = await db
+      const { data, error: erroModelos } = await db
         .from("model_health")
         .select("model_id, ok, fail, avg_ms, cooldown_until, updated_at")
         .order("updated_at", { ascending: false })
         .limit(120);
+      if (erroModelos) return falha("Não consegui ler a saúde dos modelos agora.");
       const agora = Date.now();
       const vistos = new Map<string, any>();
       for (const l of data ?? []) {
@@ -230,10 +251,11 @@ async function chamarFerramenta(nome: string, args: any, accountId: string) {
     );
   }
   if (nome === "skynet_historico") {
-    const limite = Math.min(Number(args?.limite ?? 20) || 20, 100);
-    const { data } = await db
+    const limite = Math.max(1, Math.min(Number(args?.limite ?? 20) || 20, 100));
+    const { data, error: erroHist } = await db
       .from("conversations").select("id, title, updated_at")
       .eq("account_id", accountId).order("updated_at", { ascending: false }).limit(limite);
+    if (erroHist) return falha("Não consegui listar as conversas agora.");
     return resultado(
       (data ?? []).map((c: any) => `${c.title ?? "sem título"} — ${c.updated_at}`).join("\n") || "Sem conversas.",
       { conversas: data ?? [] },
@@ -296,8 +318,8 @@ Deno.serve(async (req) => {
       const nome = String(corpo.params?.name ?? "");
       const args = corpo.params?.arguments ?? {};
       try {
-        const saida = await chamarFerramenta(nome, args, autor.accountId);
-        await registrar(autor, "/mcp:" + nome, 200, Math.round(performance.now() - inicio));
+        const saida = await chamarFerramenta(nome, args, autor.accountId, autor);
+        await registrar(autor, "/mcp:" + nome, (saida as any)?.isError ? 422 : 200, Math.round(performance.now() - inicio));
         return responder(saida);
       } catch (e) {
         await registrar(autor, "/mcp:" + nome, 500, Math.round(performance.now() - inicio));
