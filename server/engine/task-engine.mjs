@@ -11,6 +11,10 @@
 // correspondente está em supabase/migrations/20261228010000_tool_task_engine.sql
 // (aditiva, ainda NÃO aplicada em produção). Sem o adaptador, reinício do
 // processo perde tarefas em voo — limitação declarada, não escondida.
+// HONESTIDADE (auditoria 30): este motor é API interna do Render
+// (/engine/tasks, com token), NÃO está ligado ao fluxo do chat nem a
+// subagentes; a visão pública declara persistencia/ligadoAoChat p/ ninguém
+// vender como coordenação multiagente do produto.
 import { obterAgente, validarPlano } from "./agents.mjs";
 
 export const ESTADOS_TAREFA = ["pending", "queued", "running", "waiting_approval", "completed", "failed", "cancelled"];
@@ -43,6 +47,7 @@ export function criarTaskEngine(opcoes = {}) {
   const tarefas = new Map(); // id -> tarefa
   const porIdempotencia = new Map(); // `${userId}:${chave}` -> id
   const controladores = new Map(); // id -> AbortController da execução atual
+  const emVoo = new Map(); // id -> Promise da execução (single-flight)
 
   const iso = () => new Date(agora()).toISOString();
 
@@ -70,7 +75,13 @@ export function criarTaskEngine(opcoes = {}) {
   }
 
   function visao(tarefa) {
-    return { ...structuredClone(tarefa), progresso: progresso(tarefa) };
+    return {
+      ...structuredClone(tarefa),
+      progresso: progresso(tarefa),
+      // estado real, não vitrine: memória do processo, fora do chat
+      persistencia: aoMudar ? "hook_aoMudar" : "memoria_do_processo",
+      ligadoAoChat: false,
+    };
   }
 
   /**
@@ -99,6 +110,9 @@ export function criarTaskEngine(opcoes = {}) {
       return { ok: false, erro: `limite de ${maxAtivasPorUsuario} tarefas ativas por usuário atingido` };
     }
 
+    if (passosBrutos.some((p) => !p || typeof p !== "object" || Array.isArray(p))) {
+      return { ok: false, erro: "passo inválido (esperado objeto)" };
+    }
     const passos = passosBrutos.map((p, i) => ({
       indice: i,
       descricao: String(p.descricao ?? p.toolId ?? `passo ${i}`),
@@ -122,7 +136,7 @@ export function criarTaskEngine(opcoes = {}) {
       estado: "pending",
       passos,
       tentativas: 0,
-      maxTentativas: Math.min(Math.max(entrada.maxTentativas ?? 2, 0), 5),
+      maxTentativas: Number.isFinite(entrada.maxTentativas) ? Math.min(Math.max(entrada.maxTentativas, 0), 5) : 2,
       permissao: entrada.permissao ?? "READ",
       idempotencyKey: entrada.idempotencyKey ?? null,
       historico: [],
@@ -177,10 +191,15 @@ export function criarTaskEngine(opcoes = {}) {
   async function aprovar(id, opcoesAprovacao = {}) {
     const tarefa = tarefas.get(id);
     if (!tarefa) return { ok: false, erro: "tarefa não encontrada" };
+    if (TERMINAIS.has(tarefa.estado)) return { ok: false, erro: `tarefa já está ${tarefa.estado}` };
     const alvo = opcoesAprovacao.indice != null
       ? tarefa.passos[opcoesAprovacao.indice]
       : tarefa.passos.find((p) => p.estado === "waiting_approval");
-    if (!alvo) return { ok: false, erro: "nenhum passo aguardando aprovação" };
+    // Aprovar passo que não aguarda (ex.: durante running) duplicava a
+    // execução da ferramenta (agente 02 A3): só waiting_approval aprova.
+    if (!alvo || alvo.estado !== "waiting_approval") {
+      return { ok: false, erro: "nenhum passo aguardando aprovação" };
+    }
     alvo.aprovado = true;
     if (alvo.estado === "waiting_approval") alvo.estado = "pending";
     evento(tarefa, "aprovada", { passo: alvo.indice, por: opcoesAprovacao.por ?? tarefa.userId });
@@ -206,7 +225,19 @@ export function criarTaskEngine(opcoes = {}) {
    * Passos cujas dependências concluíram rodam; independentes em paralelo
    * até o paralelismo do agente do passo (teto global 3).
    */
-  async function executar(id) {
+  function executar(id) {
+    // Single-flight por tarefa: chamadas concorrentes (approve/retry/
+    // background) compartilham a MESMA execução — a ferramenta roda 1 vez.
+    const atual = emVoo.get(id);
+    if (atual) return atual;
+    const promessa = executarInterno(id).finally(() => {
+      if (emVoo.get(id) === promessa) emVoo.delete(id);
+    });
+    emVoo.set(id, promessa);
+    return promessa;
+  }
+
+  async function executarInterno(id) {
     const tarefa = tarefas.get(id);
     if (!tarefa) return { ok: false, erro: "tarefa não encontrada" };
     if (TERMINAIS.has(tarefa.estado)) return { ok: true, tarefa: visao(tarefa) };
@@ -307,9 +338,26 @@ export function criarTaskEngine(opcoes = {}) {
     return JSON.stringify({ versao: 1, tarefas: [...tarefas.values()] });
   }
   function restaurar(json) {
-    const dados = typeof json === "string" ? JSON.parse(json) : json;
+    let dados;
+    try { dados = typeof json === "string" ? JSON.parse(json) : json; }
+    catch { return { ok: false, erro: "snapshot inválido (JSON)" }; }
+    // Valida o snapshot INTEIRO antes de limpar: snapshot malformado não
+    // destrói o estado bom nem deixa parcial (agente 02 B3).
+    if (!dados || typeof dados !== "object" || !Array.isArray(dados.tarefas)) {
+      return { ok: false, erro: "snapshot inválido (tarefas ausentes)" };
+    }
+    const ids = new Set();
+    for (const tarefa of dados.tarefas) {
+      if (!tarefa || typeof tarefa !== "object" || !tarefa.id || ids.has(tarefa.id)
+        || !ESTADOS_TAREFA.includes(tarefa.estado) || !Array.isArray(tarefa.passos)
+        || tarefa.passos.some((p) => !p || typeof p !== "object")) {
+        return { ok: false, erro: "snapshot inválido (tarefa malformada)" };
+      }
+      ids.add(tarefa.id);
+    }
+    const novas = dados.tarefas.slice(-maxTarefas);
     tarefas.clear(); porIdempotencia.clear();
-    for (const tarefa of dados.tarefas ?? []) {
+    for (const tarefa of novas) {
       // Execução em voo não sobrevive a reinício: running volta p/ queued.
       if (tarefa.estado === "running") tarefa.estado = "queued";
       for (const p of tarefa.passos) if (p.estado === "running") p.estado = "pending";

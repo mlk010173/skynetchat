@@ -62,6 +62,7 @@ import ImagemGeracao from "../components/ImagemGeracao.jsx";
 import { criarCoalescedor } from "../coalescer.js";
 import { anexosParaEnvio, ehArquivoDeTexto, resumoAnexos } from "../anexos.js";
 import { gravarLocal } from "../consentimento.js";
+import { chaveMensagem, encerrarRecursosHome, revogarUrlObjeto } from "../home-recursos.js";
 import {
   AGENTES, agentePorId, lerAgenteSelecionado, payloadAgente, salvarAgenteSelecionado,
 } from "../agentes.js";
@@ -155,6 +156,22 @@ const tamanhoLegivel = (bytes = 0) => {
   return `${(bytes / 1024 / 1024).toFixed(1).replace(".", ",")} MB`;
 };
 
+/** Relógio "ao vivo" isolado: o tick de 1s re-renderiza só este selo,
+ *  não a Home/thread inteira (auditoria 30, agente 01 P1-1). */
+function RelogioAoVivo() {
+  const [segundos, setSegundos] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setSegundos((v) => v + 1), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return (
+    <div className="ao-vivo-selo" aria-live="polite">
+      <span className="ao-vivo-ponto" />
+      AO VIVO · {segundos}s
+    </div>
+  );
+}
+
 export default function Home() {
   const [climaHome] = useClimaHome();
   const [open, setOpen] = useState(false);
@@ -198,8 +215,6 @@ export default function Home() {
   const [messages, setMessages] = useState([]);
   const [busy, setBusy] = useState(false);
   const [carregandoConversa, setCarregandoConversa] = useState(false);
-  const [segundosAoVivo, setSegundosAoVivo] = useState(0);
-  const [ph, setPh] = useState(0);
   const [logged, setLogged] = useState(false);
   const navigate = useNavigate();
   const { usuario: contaAtual, papel: papelConta, sair } = useAuth();
@@ -269,8 +284,7 @@ export default function Home() {
   const [models, setModels] = useState([]);
   const [toasts, setToasts] = useState([]);
   const [notifs, setNotifs] = useState([]);
-  const [unread, setUnread] = useState(0);
-  useEffect(() => { setUnread(notifs.filter((n) => !n.read).length); }, [notifs]);
+  const unread = useMemo(() => notifs.filter((n) => !n.read).length, [notifs]);
   const [bellOpen, setBellOpen] = useState(false);
   const [listening, setListening] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
@@ -323,7 +337,7 @@ export default function Home() {
   })();
 
   const [traceAberto, setTraceAberto] = useState({});
-  const [editIdx, setEditIdx] = useState(-1);
+  const [editChave, setEditChave] = useState(null);
   const [editText, setEditText] = useState("");
   const [micSecs, setMicSecs] = useState(0);
   const micTimer = useRef(null);
@@ -347,6 +361,23 @@ export default function Home() {
   }, []);
   const stageRef = useRef(null);
   const gerenteRef = useRef(null); // um gerenciador de eventos por geração
+  // retrato p/ a desmontagem revogar as object URLs vivas (áudio/anexos)
+  const recursosVivosRef = useRef({ audioUrl: null, prints: [], messages: [] });
+  useEffect(() => { recursosVivosRef.current = { audioUrl, prints, messages }; }, [audioUrl, prints, messages]);
+  // Desmontagem (troca de rota): stream, mídia, pesquisa e microfone não
+  // sobrevivem à Home — antes só o botão parar encerrava (agente 01 P1-2).
+  // troca de áudio gravado revoga a object URL anterior (sem vazamento)
+  const trocarAudioUrl = useCallback((novo) => {
+    revogarUrlObjeto(recursosVivosRef.current.audioUrl);
+    recursosVivosRef.current = { ...recursosVivosRef.current, audioUrl: novo };
+    setAudioUrl(novo);
+  }, []);
+  useEffect(() => () => {
+    encerrarRecursosHome({
+      abortRef, midiaAbortRef, pesquisaTokenRef, gravadorRef, micTimer,
+      estadoAtual: recursosVivosRef.current,
+    });
+  }, []);
   const lendoAntigoRef = useRef(false);
 
   const say = useCallback((m, tipo = "info", id = null) => {
@@ -462,7 +493,6 @@ export default function Home() {
   }, []);
   useEffect(() => { busyRef.current = busy; }, [busy]);
   useEffect(() => { totalMensagensRef.current = messages.length; }, [messages.length]);
-  useEffect(() => { const t = setInterval(() => setPh((p) => (p + 1) % PLACEHOLDERS.length), 6000); return () => clearInterval(t); }, []);
   // o indicador caminha sozinho: análise → geração
   useEffect(() => {
     if (!busy) return undefined;
@@ -520,7 +550,7 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!logged) { setNotifs([]); setUnread(0); return undefined; }
+    if (!logged) { setNotifs([]); return undefined; }
     let canal = null;
     let vivo = true;
     // backfill: relê as últimas notificações e mescla por id (sem duplicar),
@@ -676,11 +706,11 @@ export default function Home() {
     setVidBusy(false);
   }
 
-  function comecarEdicao(i) { setEditIdx(i); setEditText(messages[i].text); }
+  function comecarEdicao(i) { setEditChave(chaveMensagem(messages[i], i)); setEditText(messages[i].text); }
 
   function guardarEdicao() {
     const t = editText.trim();
-    setEditIdx(-1);
+    setEditChave(null);
     if (!t) return;
     setDraft(t);
   }
@@ -692,7 +722,7 @@ export default function Home() {
       const ids = notifs.filter((n) => !n.read).map((n) => n.id);
       if (ids.length) {
         const { error } = await supabase.from("notifications").update({ read: true }).in("id", ids);
-        if (!error) { setNotifs((prev) => prev.map((n) => (ids.includes(n.id) ? { ...n, read: true } : n))); setUnread(0); }
+        if (!error) { setNotifs((prev) => prev.map((n) => (ids.includes(n.id) ? { ...n, read: true } : n))); }
       }
     }
   }
@@ -749,13 +779,6 @@ export default function Home() {
     stageRef.current?.scrollTo({ top: stageRef.current.scrollHeight });
   }, [messages, busy]);
 
-  // relógio do "ao vivo": conta enquanto uma resposta está sendo produzida
-  useEffect(() => {
-    if (!busy) { setSegundosAoVivo(0); return undefined; }
-    const t = setInterval(() => setSegundosAoVivo((s) => s + 1), 1000);
-    return () => clearInterval(t);
-  }, [busy]);
-
   const send = useCallback(async (event, textoDireto, opcoes = {}) => {
     if (event) event.preventDefault();
     const text = (typeof textoDireto === "string" ? textoDireto : draft).trim();
@@ -774,7 +797,7 @@ export default function Home() {
     const pref = payloadInteligencia(inteligencia, catalogo, model);
     setMessages((prev) => [
       ...prev,
-      { role: "user", text, anexos },
+      { role: "user", mid: `${mid}-u`, text, anexos },
       {
         role: "assistant",
         mid,
@@ -1513,7 +1536,7 @@ export default function Home() {
     setGravando(false);
     setPausado(false);
     audioBlobRef.current = blob;
-    setAudioUrl(URL.createObjectURL(blob));
+    trocarAudioUrl(URL.createObjectURL(blob));
     say("Ouça antes de usar ou descarte.");
   };
 
@@ -1524,20 +1547,20 @@ export default function Home() {
     setGravando(false);
     setPausado(false);
     setNiveis([]);
-    setAudioUrl(null);
+    trocarAudioUrl(null);
     audioBlobRef.current = null;
     say("Gravação cancelada.");
   };
 
   const descartarAudio = () => {
-    setAudioUrl(null);
+    trocarAudioUrl(null);
     audioBlobRef.current = null;
   };
 
   const usarAudio = async () => {
     const blob = audioBlobRef.current;
     if (!blob) return;
-    setAudioUrl(null);
+    trocarAudioUrl(null);
     say("Transcrevendo o áudio…");
     try {
       const pcm = await voz.audioParaFloat32(blob);
@@ -2053,14 +2076,9 @@ export default function Home() {
           </section>
         ) : (
           <section className="thread">
-            {busy && (
-              <div className="ao-vivo-selo" aria-live="polite">
-                <span className="ao-vivo-ponto" />
-                AO VIVO · {segundosAoVivo}s
-              </div>
-            )}
+            {busy && <RelogioAoVivo />}
             {messages.map((message, index) => (
-              <article key={index} className={`bubble ${message.role}${message.image ? " with-img" : ""}`}>
+              <article key={chaveMensagem(message, index)} className={`bubble ${message.role}${message.image ? " with-img" : ""}`}>
                 <div className="bubble-meta">
                   <span className={`bubble-quem ${message.role}`}>{message.role === "assistant" ? "SKYNET" : "Você"}</span>
                   {message.role === "assistant" && message.fase && message.fase !== "ocioso" &&
@@ -2093,11 +2111,11 @@ export default function Home() {
                   )}
                   <time>{message.ts ? new Date(message.ts).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : ""}</time>
                 </div>
-                {editIdx === index ? (
+                {editChave === chaveMensagem(message, index) ? (
                   <>
                     <textarea className="edit-area" value={editText} onChange={(e) => setEditText(e.target.value)} rows={3} aria-label="Editando mensagem" />
                     <span className="edit-row">
-                      <button type="button" className="cancelar" onClick={() => setEditIdx(-1)}>Cancelar</button>
+                      <button type="button" className="cancelar" onClick={() => setEditChave(null)}>Cancelar</button>
                       <button type="button" className="guardar" onClick={guardarEdicao}>Guardar</button>
                     </span>
                   </>
@@ -2145,14 +2163,14 @@ export default function Home() {
                       const pct = progresso.percentual ?? 0;
                       const ferramentas = ferramentasUsadas(message.passos);
                       const segundos = message.passos.reduce((acc, p) => acc + (Number(p.ms) || 0), 0) / 1000;
-                      const aberto = traceAberto[index] ?? viva;
+                      const aberto = traceAberto[chaveMensagem(message, index)] ?? viva;
                       return (
                         <div className={`trilha${viva ? " viva" : ""}`}>
                           <button
                             type="button"
                             className="trilha-topo"
                             aria-expanded={aberto}
-                            onClick={() => setTraceAberto((v) => ({ ...v, [index]: !aberto }))}
+                            onClick={() => setTraceAberto((v) => ({ ...v, [chaveMensagem(message, index)]: !aberto }))}
                           >
                             <span className="trilha-aro" aria-hidden="true">
                               {viva ? <i className="trilha-pulso" /> : <b>{total}</b>}
@@ -2434,7 +2452,7 @@ export default function Home() {
                       {message.role === "user" && !busy && <button type="button" onClick={() => comecarEdicao(index)}>Editar</button>}
                       {!busy && (
                         <AcoesMensagem
-                          id={`m${message.id || index}`}
+                          id={`m${chaveMensagem(message, index)}`}
                           texto={message.text}
                           papel={message.role}
                           say={say}
@@ -2527,7 +2545,7 @@ export default function Home() {
         </div>
       ) : null}
       {(busy || gravando) && (
-        <IndicadorProcesso fase={gravando ? "documento" : faseFinal()} segundos={segundosAoVivo} />
+        <IndicadorProcesso fase={gravando ? "documento" : faseFinal()} />
       )}
       <form className="dock m-dock" onSubmit={enviar}>
         <PreviaAnexos
@@ -2537,7 +2555,7 @@ export default function Home() {
             if (imagem && item.url) setZoom({ url: item.url, alt: item.nome, nome: item.nome });
             else if (item.url) window.open(item.url, "_blank", "noopener");
           }}
-          aoRemover={(i) => setPrints((l) => l.filter((_, k) => k !== i))}
+          aoRemover={(i) => setPrints((l) => { revogarUrlObjeto(l[i]?.url); return l.filter((_, k) => k !== i); })}
         />
         {(ferramentaAtiva || agenteSelecionado !== "auto" || prints.length > 0) && (
           <div className="composer-ativos" aria-label="Recursos ativos neste envio">
@@ -2572,7 +2590,7 @@ export default function Home() {
                 if (draft.trim() || prints.length) event.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder={PLACEHOLDERS[ph]}
+            placeholder={PLACEHOLDERS[0]}
             aria-label="Mensagem"
             rows={5}
             autoFocus
@@ -2582,7 +2600,7 @@ export default function Home() {
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onPaste={aoColar}
-            placeholder={PLACEHOLDERS[ph]}
+            placeholder={PLACEHOLDERS[0]}
             aria-label="Mensagem"
           />
         )}

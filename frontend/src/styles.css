@@ -191,7 +191,7 @@ button { font-family: inherit; color: inherit; }
 
 /* ===== modal PRO / conta (estilo do site real) ===== */
 .pro-modal-wrap { position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,.66); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 18px; }
-.pro-modal { width: min(100%, 420px); max-height: 88dvh; overflow-y: auto; background: #121212; border: 1px solid #242424; border-radius: 22px; padding: 22px 20px 24px; position: relative; }
+.pro-modal { width: min(100%, 420px); max-height: 88dvh; overflow-y: auto; background: var(--sk-surface); border: 1px solid var(--sk-line); color: var(--sk-fg); border-radius: 22px; padding: 22px 20px 24px; position: relative; }
 .pro-close { position: absolute; top: 14px; right: 14px; background: none; border: none; color: var(--sk-fg-3); font-size: 18px; cursor: pointer; }
 .pro-head { text-align: center; margin-bottom: 16px; }
 .pro-badge { width: 64px; height: 64px; margin: 0 auto 10px; border-radius: 18px; display: grid; place-items: center; font-size: 26px; font-weight: 800; color: var(--sk-fg); background: linear-gradient(160deg, #ff007a, #ff4b2b); }
@@ -201,19 +201,19 @@ button { font-family: inherit; color: inherit; }
 .pro-tab { flex: 1; border: none; background: none; color: var(--sk-fg-3); font-size: 12.5px; padding: 9px 4px; border-radius: 10px; cursor: pointer; }
 .pro-tab.on { background: #7b1e22; color: var(--sk-fg); }
 .pro-body { display: flex; flex-direction: column; gap: 10px; }
-.pro-row { display: flex; justify-content: space-between; background: #1e1e1e; border-radius: 12px; padding: 12px 14px; color: var(--sk-fg-2); font-size: 13.5px; }
+.pro-row { display: flex; justify-content: space-between; background: var(--sk-surface-2); border-radius: 12px; padding: 12px 14px; color: var(--sk-fg-2); font-size: 13.5px; }
 .pro-row b { color: var(--sk-fg); }
-.pro-btn { border: none; border-radius: 14px; padding: 13px; font-weight: 700; letter-spacing: .4px; cursor: pointer; background: #1e1e1e; color: var(--sk-fg); margin-top: 4px; }
+.pro-btn { border: none; border-radius: 14px; padding: 13px; font-weight: 700; letter-spacing: .4px; cursor: pointer; background: var(--sk-surface-2); color: var(--sk-fg); margin-top: 4px; }
 .pro-btn.danger { color: #ff6b6b; }
 .pro-btn.green { background: linear-gradient(135deg, #00b86f, #005f39); color: var(--sk-fg); font-size: 15px; }
 .pro-cta { border-radius: 16px; padding: 18px; background: linear-gradient(135deg, #00b86f, #004d40); color: var(--sk-fg); text-align: center; }
 .pro-cta b { display: block; font-size: 19px; }
 .pro-cta small { opacity: .9; }
 .pro-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.pro-list li { display: flex; align-items: center; gap: 10px; background: #1e1e1e; border-radius: 12px; padding: 11px 13px; color: var(--sk-fg-2); font-size: 13.5px; }
+.pro-list li { display: flex; align-items: center; gap: 10px; background: var(--sk-surface-2); border-radius: 12px; padding: 11px 13px; color: var(--sk-fg-2); font-size: 13.5px; }
 .pro-list .check { width: 20px; height: 20px; border-radius: 50%; background: #00b86f; color: var(--sk-fg); display: inline-grid; place-items: center; font-size: 12px; flex-shrink: 0; }
 .pro-modal .code-label { margin-top: 6px; }
-.pro-modal input { width: 100%; background: #1b1b1b; border: 1px solid #262626; border-radius: 12px; color: var(--sk-fg); padding: 12px; font-family: inherit; }
+.pro-modal input { width: 100%; background: var(--sk-surface-2); border: 1px solid var(--sk-line); border-radius: 12px; color: var(--sk-fg); padding: 12px; font-family: inherit; }
 .pro-modal .hint { color: var(--sk-fg-3); font-size: 12px; margin: 2px 0 0; }
 
 /* ===== ações das bolhas + link PRO ===== */
@@ -232,11 +232,11 @@ button { font-family: inherit; color: inherit; }
 .mp-item.static { cursor: default; color: var(--sk-fg-2); }
 .mp-item small { margin-left: auto; color: #108050; font-size: 10px; }
 .plus-wrap { position: relative; }
-.plus-menu { position: absolute; bottom: 54px; left: 0; background: #161616; border: 1px solid #262626; border-radius: 14px; padding: 8px; z-index: 60; width: 240px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+.plus-menu { position: absolute; bottom: 54px; left: 0; background: var(--sk-surface); border: 1px solid var(--sk-line); color: var(--sk-fg); border-radius: 14px; padding: 8px; z-index: 60; width: 240px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
 .plus-menu button { display: block; width: 100%; background: none; border: 0; color: var(--sk-fg); padding: 12px 10px; text-align: left; font-size: 14px; border-radius: 10px; cursor: pointer; }
-.plus-menu button:hover { background: #232323; }
-.img-flow { position: absolute; bottom: 54px; left: 0; background: #161616; border: 1px solid #262626; border-radius: 14px; padding: 12px; z-index: 60; width: 250px; }
-.img-flow b { color: #888; font-size: 10px; letter-spacing: 2px; }
+.plus-menu button:hover { background: var(--sk-surface-2); }
+.img-flow { position: absolute; bottom: 54px; left: 0; background: var(--sk-surface); border: 1px solid var(--sk-line); color: var(--sk-fg); border-radius: 14px; padding: 12px; z-index: 60; width: 250px; }
+.img-flow b { color: var(--sk-fg-3); font-size: 10px; letter-spacing: 2px; }
 .img-flow input { width: 100%; margin-top: 8px; }
 .img-actions { display: flex; gap: 8px; margin-top: 8px; }
 .img-actions button { flex: 1; border-radius: 8px; padding: 8px; cursor: pointer; border: 1px solid #333; background: #ff3b30; color: var(--sk-fg); font-weight: 600; }
@@ -262,7 +262,7 @@ button { font-family: inherit; color: inherit; }
 .pro-lbl { color: var(--sk-fg-3); font-size: 10px; letter-spacing: 2px; margin-top: 16px; display: block; }
 .pro-lbl.green { color: #108050; }
 .nick-box input, .code-box { width: 100%; }
-.code-box { background: #161616; border: 1px solid #1c3a2e; border-radius: 12px; padding: 12px; text-align: center; }
+.code-box { background: var(--sk-surface-2); color: var(--sk-fg); border: 1px solid var(--sk-line); border-radius: 12px; padding: 12px; text-align: center; }
 .code-digits { font-family: "JetBrains Mono", monospace; font-size: 17px; letter-spacing: 2px; }
 .green-outline { border: 1px solid #108050 !important; background: none !important; color: var(--sk-fg) !important; }
 .nick-msg { color: #108050; }
@@ -1008,8 +1008,8 @@ button { font-family: inherit; color: inherit; }
   animation: anexos-fade .18s ease-out;
 }
 .anexos-sheet {
-  width: min(560px, 100%); background: linear-gradient(180deg, #101012 0%, #0a0a0b 100%);
-  border: 1px solid #232326; border-bottom: none; border-radius: 22px 22px 0 0;
+  width: min(560px, 100%); background: var(--sk-surface); color: var(--sk-fg);
+  border: 1px solid var(--sk-line); border-bottom: none; border-radius: 22px 22px 0 0;
   padding: 10px 16px 18px; box-shadow: 0 -18px 50px rgba(0, 0, 0, .7), 0 0 0 1px rgba(239, 68, 68, .05);
   animation: anexos-sobe .26s cubic-bezier(.22, .9, .28, 1);
 }

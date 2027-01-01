@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CATALOGO, familiaFor, labelFor, nextModel, orderModels, parseModels, tierFor } from "./models.js";
+import { CATALOGO, familiaFor, fallbackChain, idsDeModelos, labelFor, nextModel, orderModels, parseModels, tierFor } from "./models.js";
 
 describe("parseModels", () => {
   it("separa, limpa e remove repetidos", () => {
@@ -46,5 +46,22 @@ describe("catalogo configurado", () => {
   });
   it("cada modelo do catalogo tem rotulo proprio", () => {
     for (const m of CATALOGO) expect(labelFor(m)).not.toMatch(/moonshotai|nvidia|stepfun-ai|z-ai|minimaxai|poolside|qwen\//);
+  });
+});
+
+describe("idsDeModelos/fallbackChain (auditoria 30)", () => {
+  it("objetos {id} do /models viram ids, nunca [object Object]", () => {
+    expect(idsDeModelos([{ id: "a" }, "b", { id: "a" }, null, 7, {}])).toEqual(["a", "b"]);
+    expect(idsDeModelos("a,b")).toEqual([]);
+    expect(fallbackChain("a", [{ id: "a" }, { id: "b" }])).toEqual(["a", "b"]);
+  });
+  it("auto/melhor não são tentativa da cadeia manual", () => {
+    expect(fallbackChain("a", ["auto", "melhor", "a", "b"])).toEqual(["a", "b"]);
+    expect(fallbackChain("auto", ["auto"])).toEqual(["auto"]);
+  });
+  it("chave do protótipo não vira modelo conhecido", () => {
+    expect(labelFor("toString")).toBe("toString");
+    expect(tierFor("constructor")).toBe("medio");
+    expect(familiaFor("hasOwnProperty")).toBe("outro");
   });
 });

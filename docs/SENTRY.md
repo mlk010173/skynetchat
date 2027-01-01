@@ -21,8 +21,16 @@ Sentry vai para o repositório.
   (junto de `instalarCapturaDeErros`, que continua sendo o registro local).
 - `frontend/.env.production` traz `VITE_SENTRY_DSN` do projeto `skynetchat-web`
   (mesmo padrão de valor público da chave anon do Supabase).
-- Amostragem de traces: 0.1; `sendDefaultPii: false`.
-- Testes: `frontend/src/sentry.test.js` (formato do DSN e no-op sem DSN).
+- **Consentimento**: só inicia/captura com a categoria Analíticos aceita;
+  sem aceite o SDK nem baixa (import dinâmico) e revogar fecha o cliente.
+- **Crash de render**: o error boundary (`components/Guarda.jsx`) chama
+  `capturarErro(erro, {origem:"render", rota})` — antes só fazia
+  `console.error` e o crash era invisível (auditoria 30, agente 28).
+- **Scrubbing** (`limparEvento`): URL sem query/fragmento, breadcrumbs de
+  console descartados, `user` removido, contexto por allowlist e mensagem
+  da exceção com e-mail/segredo mascarados e corte de 300 chars.
+- Amostragem de traces: 0; `sendDefaultPii: false`.
+- Testes: `frontend/src/sentry.test.js` (DSN, no-op sem DSN/consentimento, scrubbing).
 - `site/` regenerado junto (regra do espelho do AGENTS.md).
 
 ## Agente Render (`skynetchat-agent`) — código pronto, falta a env var
@@ -56,4 +64,7 @@ projeto.
 
 Cada projeto nasceu com o alerta padrão do Sentry ("Send a notification for high
 priority issues"), ativo, e a organização só tem ação de notificação por e-mail
-(nenhum Slack/Discord/PagerDuty instalado).
+(nenhum Slack/Discord/PagerDuty instalado). **Destino real do e-mail e se
+alguém lê: Não medido** — confirmar no painel e, se for só e-mail, tratar
+crash de render novo como alerta que exige destino vigiado (decisão do dono;
+nenhum canal novo foi ligado nesta frente).

@@ -16,11 +16,27 @@ export function limparUrl(valor) {
   try { const u = new URL(valor); u.search = ""; u.hash = ""; return u.toString(); }
   catch { return valor.split(/[?#]/)[0].slice(0, 300); }
 }
+/** Mensagem de exceção pode embutir texto do usuário/e-mail/token: mascara e corta. */
+export function limparMensagem(valor) {
+  if (typeof valor !== "string") return valor;
+  return valor
+    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+    .replace(/\b(?:nvapi-|sk-|sbp_|sb_secret_|re_|ghp_|github_pat_)[A-Za-z0-9_\-]{8,}/g, "[segredo]")
+    .replace(/\b[A-Za-z0-9_\-]{40,}\b/g, "[token]")
+    .slice(0, 300);
+}
 export function limparEvento(evento) {
   if (!evento || typeof evento !== "object") return evento;
   const e = { ...evento };
   if (e.request) e.request = { ...e.request, url: limparUrl(e.request.url), headers: undefined, cookies: undefined, data: undefined, query_string: undefined };
-  if (Array.isArray(e.breadcrumbs)) e.breadcrumbs = e.breadcrumbs.filter((b) => b?.category !== "console").map((b) => ({ ...b, message: undefined, data: b?.data?.url ? { url: limparUrl(b.data.url) } : undefined }));
+  if (Array.isArray(e.breadcrumbs)) e.breadcrumbs = e.breadcrumbs.filter((b) => b?.category !== "console").map((b) => {
+    const data = {};
+    for (const k of ["url", "from", "to"]) if (b?.data?.[k]) data[k] = limparUrl(b.data[k]);
+    return { ...b, message: undefined, data: Object.keys(data).length ? data : undefined };
+  });
+  if (e.exception?.values) e.exception = { ...e.exception, values: e.exception.values.map((v) => ({ ...v, value: limparMensagem(v?.value) })) };
+  if (typeof e.message === "string") e.message = limparMensagem(e.message);
+  else if (e.message?.formatted) e.message = { ...e.message, formatted: limparMensagem(e.message.formatted) };
   if (e.extra) e.extra = Object.fromEntries(Object.entries(e.extra).filter(([k]) => CHAVES_CONTEXTO.has(k)));
   delete e.user;
   return e;

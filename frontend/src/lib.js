@@ -402,70 +402,66 @@ export async function excluirConta(confirmacao) {
 }
 
 let MODEL_LIST = [];
-export function setModelList(list) { MODEL_LIST = Array.isArray(list) ? list : []; }
+export function setModelList(list) {
+  // normaliza objetos {id} do /models para ids (nunca "[object Object]")
+  MODEL_LIST = Array.isArray(list)
+    ? [...new Set(list.map((m) => (typeof m === "string" ? m : m?.id)).filter((m) => typeof m === "string" && m))]
+    : [];
+}
 
-/** Chama streamChat e, se o modelo falhar sem produzir texto, tenta o proximo da reserva. */
+/**
+ * UMA chamada ao chat, sempre. Quem faz failover de modelo é o roteador
+ * do servidor (pickChain: pedido primeiro + reserva na mesma execução);
+ * refazer a cadeia no cliente multiplicava chamadas/ferramentas e
+ * anulava o modo leve (auditoria 30, agente 21 P1-1). O retry de rede
+ * interno do streamChat reutiliza a mesma execucaoId.
+ */
 export async function streamChatAuto({ conversationId, content, model, modo, continuar, signal, anexos, ferramenta, agente }, handlers) {
-  const { fallbackChain } = await import("./models.js");
   if (signal?.aborted) { handlers.onAbort?.(); return; }
   const vivo = () => !signal?.aborted;
-  if (!MODEL_LIST.length) {
-    try { const d = await buscarModelos(); if (d?.ok && Array.isArray(d.models) && d.models.length) MODEL_LIST = d.models; } catch { /* segue com o escolhido */ }
-  }
-  const automatico = !model || model === "auto" || model === "melhor";
-  // no modo automatico quem faz failover e o roteador do servidor; insistir no cliente
-  // trocava o "auto" por modelos inadequados (llama-guard, ising-calibration).
-  const chain = automatico ? [model || "auto"] : fallbackChain(model, MODEL_LIST.length ? MODEL_LIST : [model]);
-  let ultimoErro = "Nao foi possivel responder agora.";
-  for (const tentativa of chain) {
-    let recebeuTexto = false;
-    let modeloInformado = null; // modelo real que o servidor diz ter usado
-    const r = await new Promise((resolve) => {
-      if (signal?.aborted) { resolve({ ok: false, abortado: true }); return; }
-      // chave por TENTATIVA de modelo: trocar de modelo é outro processamento legítimo,
-      // mas dentro da mesma tentativa o retry de rede reutiliza a chave
-      streamChat({ conversationId, content, model: tentativa, modo, continuar, signal, anexos, ferramenta, agente, execucaoId: novaExecucaoId() }, {
-        onDuplicado: () => resolve({ ok: false, abortado: true }),
-        onTool: (toolEv) => { if (vivo()) handlers.onTool?.(toolEv); },
-        onAtividade: (ev) => { if (vivo()) handlers.onAtividade?.(ev); },
-        onImage: (url) => { if (vivo()) handlers.onImage?.(url); },
-        onMidia: (m) => { if (vivo()) handlers.onMidia?.(m); },
-        onPrint: (p) => { if (vivo()) handlers.onPrint?.(p); },
-        onClima: (d) => { if (vivo()) handlers.onClima?.(d); },
-        onLembrete: (l) => { if (vivo()) handlers.onLembrete?.(l); },
-        onDevtool: (d) => { if (vivo()) handlers.onDevtool?.(d); },
-        onWidget: (s) => { if (vivo()) handlers.onWidget?.(s); },
-        onArquivo: (a) => { if (vivo()) handlers.onArquivo?.(a); },
-        onReason: (txt) => { if (vivo()) handlers.onReason?.(txt); },
-        onEvento: (ev) => { if (vivo()) handlers.onEvento?.(ev); },
-        // incompleto também resolve: sem isto a promessa nunca assentava
-        // e o send() ficava pendurado para sempre após uma queda no meio
-        onIncompleto: (motivo) => { if (vivo()) handlers.onIncompleto?.(motivo); resolve({ ok: false, incompleto: true, erro: motivo }); },
-        onReconectando: (tentativa) => handlers.onReconectando?.(tentativa),
-        onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; if (vivo()) handlers.onModelo?.(info); },
-        onPermissao: (perm) => { if (vivo()) handlers.onPermissao?.(perm); },
-        onDelta: (t) => { if (!vivo()) return; recebeuTexto = true; handlers.onDelta(t); },
-        onDone: (info) => resolve({ ok: true, info: info ?? {} }),
-        onError: (msg, configured) => resolve({ ok: false, erro: msg, configured }),
-        onAbort: () => resolve({ ok: false, abortado: true }),
-      });
+  const pedido = model || "auto";
+  let modeloInformado = null; // modelo real que o servidor diz ter usado
+  const r = await new Promise((resolve) => {
+    if (signal?.aborted) { resolve({ ok: false, abortado: true }); return; }
+    streamChat({ conversationId, content, model: pedido, modo, continuar, signal, anexos, ferramenta, agente, execucaoId: novaExecucaoId() }, {
+      onDuplicado: () => resolve({ ok: false, abortado: true }),
+      onTool: (toolEv) => { if (vivo()) handlers.onTool?.(toolEv); },
+      onAtividade: (ev) => { if (vivo()) handlers.onAtividade?.(ev); },
+      onImage: (url) => { if (vivo()) handlers.onImage?.(url); },
+      onMidia: (m) => { if (vivo()) handlers.onMidia?.(m); },
+      onPrint: (p) => { if (vivo()) handlers.onPrint?.(p); },
+      onClima: (d) => { if (vivo()) handlers.onClima?.(d); },
+      onLembrete: (l) => { if (vivo()) handlers.onLembrete?.(l); },
+      onDevtool: (d) => { if (vivo()) handlers.onDevtool?.(d); },
+      onWidget: (s) => { if (vivo()) handlers.onWidget?.(s); },
+      onArquivo: (a) => { if (vivo()) handlers.onArquivo?.(a); },
+      onReason: (txt) => { if (vivo()) handlers.onReason?.(txt); },
+      onEvento: (ev) => { if (vivo()) handlers.onEvento?.(ev); },
+      // incompleto também resolve: sem isto a promessa nunca assentava
+      // e o send() ficava pendurado para sempre após uma queda no meio
+      onIncompleto: (motivo) => { if (vivo()) handlers.onIncompleto?.(motivo); resolve({ ok: false, incompleto: true, erro: motivo }); },
+      onReconectando: (tentativa) => handlers.onReconectando?.(tentativa),
+      onModelo: (info) => { modeloInformado = info?.modelo ?? info?.model ?? modeloInformado; if (vivo()) handlers.onModelo?.(info); },
+      onPermissao: (perm) => { if (vivo()) handlers.onPermissao?.(perm); },
+      onDelta: (t) => { if (!vivo()) return; handlers.onDelta(t); },
+      onDone: (info) => resolve({ ok: true, info: info ?? {} }),
+      onError: (msg, configured) => resolve({ ok: false, erro: msg, configured }),
+      onAbort: () => resolve({ ok: false, abortado: true }),
     });
-    if (r.abortado || signal?.aborted) { handlers.onAbort?.(); return; } // done tardio após cancelar não entrega
-    if (r.incompleto) return; // já avisado via onIncompleto; sem fallback nem onError duplicado
-    if (r.ok) {
-      // modelo usado de verdade (evento "modelo"/meta) vence o pedido
-      // (auto/melhor); sem informação do servidor, fica o pedido e a tela
-      // degrada honestamente em vez de inventar um modelo.
-      const real = [modeloInformado, r.info?.model].find(
-        (m) => m && !["auto", "melhor", "best"].includes(String(m).toLowerCase()),
-      );
-      handlers.onDone({ ...(r.info ?? {}), model: real ?? tentativa, modeloPedido: tentativa, switched: tentativa !== model });
-      return;
-    }
-    ultimoErro = r.erro ?? ultimoErro;
-    if (recebeuTexto || r.configured === false) break;   // ja respondeu algo, ou IA nem configurada
+  });
+  if (r.abortado || signal?.aborted) { handlers.onAbort?.(); return; } // done tardio após cancelar não entrega
+  if (r.incompleto) return; // já avisado via onIncompleto; sem onError duplicado
+  if (r.ok) {
+    // modelo usado de verdade (evento "modelo"/meta) vence o pedido
+    // (auto/melhor); sem informação do servidor, fica o pedido e a tela
+    // degrada honestamente em vez de inventar um modelo.
+    const real = [modeloInformado, r.info?.model].find(
+      (m) => m && !["auto", "melhor", "best"].includes(String(m).toLowerCase()),
+    );
+    handlers.onDone({ ...(r.info ?? {}), model: real ?? pedido, modeloPedido: pedido, switched: !!real && real !== pedido });
+    return;
   }
-  handlers.onError(ultimoErro);
+  handlers.onError(r.erro ?? "Nao foi possivel responder agora.");
 }
 
 
