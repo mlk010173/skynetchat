@@ -155,3 +155,34 @@ test("snapshot/restaurar preserva tarefa e rebaixa running p/ queued", async () 
   const dup = outro.criarTarefa({ userId: "u1", idempotencyKey: "k1", passos: [{ agenteId: "data", toolId: "calcular", args: { expressao: "4+4" } }] });
   assert.equal(dup.duplicada, true);
 });
+
+test("executar concorrente é single-flight: ferramenta roda 1 vez (auditoria 30)", async () => {
+  const registry = criarToolRegistry();
+  let chamadas = 0;
+  registry.registrar({ id: "calcular", nome: "Calcular", descricao: "soma", permissao: "READ", timeoutMs: 1000,
+    inputSchema: { type: "object", properties: { expressao: { type: "string" } }, required: ["expressao"] },
+    handler: async () => { chamadas++; await new Promise((r) => setTimeout(r, 20)); return { ok: true, resultado: 4 }; } });
+  const engine = criarTaskEngine({ registry, dormir: async () => {} });
+  const criada = engine.criarTarefa({ userId: "u1", passos: [{ toolId: "calcular", agenteId: "data", args: { expressao: "2+2" } }] });
+  const [a, b] = await Promise.all([engine.executar(criada.tarefa.id), engine.executar(criada.tarefa.id)]);
+  assert.equal(chamadas, 1);
+  assert.equal(a.tarefa.estado, "completed");
+  assert.equal(b.tarefa.estado, "completed");
+  // honestidade: memória do processo, fora do fluxo do chat
+  assert.equal(a.tarefa.persistencia, "memoria_do_processo");
+  assert.equal(a.tarefa.ligadoAoChat, false);
+});
+
+test("aprovar fora de waiting_approval não executa de novo; restaurar malformado preserva estado", async () => {
+  const { engine } = montar();
+  const criada = engine.criarTarefa({ userId: "u1", passos: [{ toolId: "calcular", agenteId: "data", args: { expressao: "1+1" } }] });
+  assert.equal((await engine.aprovar(criada.tarefa.id, { indice: 0 })).ok, false);
+  await engine.executar(criada.tarefa.id);
+  assert.equal((await engine.aprovar(criada.tarefa.id)).ok, false); // terminal
+  assert.equal(engine.restaurar(null).ok, false);
+  assert.equal(engine.restaurar({ tarefas: [{ id: "x", estado: "inventado", passos: [] }] }).ok, false);
+  assert.equal(engine.obterTarefa(criada.tarefa.id).estado, "completed"); // estado bom intacto
+  assert.equal(engine.criarTarefa({ userId: "u1", passos: [null] }).ok, false);
+  const nan = engine.criarTarefa({ userId: "u2", maxTentativas: NaN, passos: [{ toolId: "calcular", agenteId: "data", args: { expressao: "1+1" } }] });
+  assert.equal(nan.tarefa.maxTentativas, 2);
+});

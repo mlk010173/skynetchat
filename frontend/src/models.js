@@ -30,32 +30,49 @@ export function parseModels(value) {
 export function labelFor(id) {
   if (id === "auto") return "Automático";
   if (id === "melhor") return "Máxima qualidade";
-  if (INFO[id]) return INFO[id].short;
+  if (Object.hasOwn(INFO, id)) return INFO[id].short;
   const tail = String(id).split("/").pop() ?? String(id);
   return tail.replace(/[-_]/g, " ").slice(0, 28);
 }
 
 export function tierFor(id) {
-  return INFO[id]?.tier ?? "medio";
+  return (Object.hasOwn(INFO, id) ? INFO[id].tier : null) ?? "medio";
 }
 
 export function familiaFor(id) {
-  return INFO[id]?.familia ?? "outro";
+  return (Object.hasOwn(INFO, id) ? INFO[id].familia : null) ?? "outro";
 }
 
 /** Modelos de reserva, na ordem em que o backend deve tentar. */
 export const CATALOGO = Object.keys(INFO);
 
+/**
+ * Normaliza uma lista de modelos para ids: aceita strings e objetos
+ * {id} do /models (antes join(",") virava "[object Object]"), ignora
+ * lixo e duplicados. Entrada não-array vira [] (contrato defendido).
+ */
+export function idsDeModelos(all) {
+  if (!Array.isArray(all)) return [];
+  const vistos = new Set(); const saida = [];
+  for (const bruto of all) {
+    const id = typeof bruto === "string" ? bruto.trim()
+      : bruto && typeof bruto === "object" && typeof bruto.id === "string" ? bruto.id.trim() : "";
+    if (!id || vistos.has(id)) continue;
+    vistos.add(id); saida.push(id);
+  }
+  return saida;
+}
+
 /** Modelo escolhido primeiro; os outros entram como reserva. */
 export function orderModels(current, all) {
-  const list = parseModels((all ?? []).join(","));
+  const list = idsDeModelos(all);
   if (!current) return list;
   return [current, ...list.filter((m) => m !== current)];
 }
 
 /** Proximo modelo de reserva, ou null quando acabou. */
 export function nextModel(current, all) {
-  const list = chatModels(parseModels((all ?? []).join(",")));
+  const list = chatModels(idsDeModelos(all));
   const i = list.indexOf(current);
   if (i === -1) return list.length ? list[0] : null;
   return i + 1 < list.length ? list[i + 1] : null;
@@ -69,8 +86,14 @@ export function chatModels(all) {
   return (all ?? []).filter((m) => typeof m === "string" && m && !SEM_CHAT.has(m));
 }
 
-/** Fila de tentativas: o escolhido primeiro, o resto como reserva (so modelos de chat). */
+/**
+ * Fila de tentativas (legado/testável): escolhido primeiro, reserva depois.
+ * "auto"/"melhor" nunca são tentativa da cadeia manual e objetos {id}
+ * são normalizados. O cliente NÃO refaz esta cadeia (o roteador do
+ * servidor já tenta a fila numa chamada só — agente 21 P1-1).
+ */
 export function fallbackChain(current, all) {
-  const fila = orderModels(current, all).filter((m) => !SEM_CHAT.has(m));
+  const fila = orderModels(current, all)
+    .filter((m) => !SEM_CHAT.has(m) && m !== "auto" && m !== "melhor");
   return fila.length ? fila : ["auto"];
 }

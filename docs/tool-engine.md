@@ -72,6 +72,13 @@ whitelist de diagnóstico) — declarado nas instruções dos agentes.
 
 ## Task Engine
 
+> **Estado honesto (auditoria 30): órfão do produto.** É API interna do
+> Render (`/engine/tasks`, token do agente), em memória do processo, sem
+> chamador no chat/frontend e sem subagentes — ninguém delega nem recolhe
+> resultado dele no fluxo do usuário. A visão da tarefa declara
+> `persistencia: "memoria_do_processo"` e `ligadoAoChat: false`. Ligar ao
+> chat é a pendência 2 abaixo, não um fato.
+
 Estados `pending → queued → running → completed|failed|cancelled`, com
 `waiting_approval` quando um passo sensível aguarda o usuário; `aprovar()`
 retoma do mesmo passo. Progresso (`feitos/total/percentual`), histórico de
@@ -81,7 +88,9 @@ retentam), retry manual de tarefa `failed`, cancelamento com
 `AbortSignal` para a ferramenta em voo, idempotência por
 `(userId, idempotencyKey)` (payload divergente é sinalizado), limite de
 tarefas ativas por usuário e passos independentes em paralelo (teto 3 e o
-paralelismo do agente).
+paralelismo do agente). Execução é single-flight por tarefa (chamadas
+concorrentes compartilham a mesma execução) e `aprovar()` só aceita passo
+em `waiting_approval` de tarefa não-terminal.
 
 Persistência: núcleo em memória com `snapshot()/restaurar()` (JSON;
 `running` volta para `queued` após reinício) e hook `aoMudar`. A migração

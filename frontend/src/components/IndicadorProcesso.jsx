@@ -11,16 +11,25 @@ const FASES = {
   enviando: { rotulo: "Processando solicitação", dica: "enviando para o motor" },
 };
 
-export default function IndicadorProcesso({ fase = "pensando", segundos = 0 }) {
+export default function IndicadorProcesso({ fase = "pensando", segundos }) {
   const [atual, setAtual] = useState(fase);
   useEffect(() => { setAtual(fase); }, [fase]);
+  // Relógio próprio quando o pai não passa segundos: o tick de 1s fica
+  // neste componente, sem re-renderizar a Home/thread (agente 01 P1-1).
+  const [segundosProprios, setSegundosProprios] = useState(0);
+  useEffect(() => {
+    if (segundos != null) return undefined;
+    const t = setInterval(() => setSegundosProprios((v) => v + 1), 1000);
+    return () => clearInterval(t);
+  }, [segundos]);
+  const segundosExibidos = segundos ?? segundosProprios;
   const info = FASES[atual] || FASES.pensando;
   return (
     <div className={`indicador-processo fase-${atual}`} role="status" aria-live="polite">
       <span className="ip-orb" aria-hidden="true"><i /><i /><i /></span>
       <span className="ip-texto">
         <b>{info.rotulo}…</b>
-        <small>{info.dica}{segundos > 2 ? ` · ${segundos}s` : ""}</small>
+        <small>{info.dica}{segundosExibidos > 2 ? ` · ${segundosExibidos}s` : ""}</small>
       </span>
       <span className="ip-barra" aria-hidden="true"><i /></span>
     </div>

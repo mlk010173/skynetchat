@@ -164,6 +164,7 @@ function wavDeFloat32(pcm, taxa = 16000) {
 }
 
 let audioAtual = null;
+let urlAtual = null; // object URL da fala atual (revogada ao parar/substituir/terminar)
 
 /** Fala um texto com a voz neural local (cai para a voz do sistema se falhar). */
 export async function falar(texto, { onProgress, velocidade = 1 } = {}) {
@@ -177,7 +178,9 @@ export async function falar(texto, { onProgress, velocidade = 1 } = {}) {
     if (!pcm.length) throw new Error("audio vazio");
     const blob = wavDeFloat32(pcm, saida.sampling_rate ?? 16000);
     const url = URL.createObjectURL(blob);
+    urlAtual = url;
     audioAtual = new Audio(url);
+    audioAtual.addEventListener("ended", () => { if (urlAtual === url) pararFala(); }, { once: true });
     audioAtual.playbackRate = velocidade;
     let tocado = true;
     try {
@@ -202,6 +205,7 @@ export async function falar(texto, { onProgress, velocidade = 1 } = {}) {
 export function pararFala() {
   try { audioAtual?.pause(); } catch { /* ignorado */ }
   audioAtual = null;
+  if (urlAtual) { try { URL.revokeObjectURL(urlAtual); } catch { /* já revogada */ } urlAtual = null; }
   try { window.speechSynthesis?.cancel(); } catch { /* ignorado */ }
 }
 

@@ -1,4 +1,5 @@
 import { Component } from "react";
+import { capturarErro } from "../sentry.js";
 
 /** Evita tela preta: se algo quebrar na renderização, mostra um cartão para recarregar. */
 export default class Guarda extends Component {
@@ -17,6 +18,14 @@ export default class Guarda extends Component {
     } catch {
       /* noop */
     }
+    // Crash de render é a falha mais visível: reporta ao Sentry (só com
+    // consentimento analíticos — capturarErro barra sem aceite; SDK nem
+    // baixa). Sem isto o boundary escondia o erro do handler global
+    // (auditoria 30, agente 28 P1). Rota vai sem query/fragmento de dados.
+    try {
+      const rota = (window.location.hash || "#/").split("?")[0].slice(0, 80);
+      capturarErro(erro, { origem: "render", rota, acao: "guarda" });
+    } catch { /* telemetria nunca quebra a tela de erro */ }
   }
 
   render() {
