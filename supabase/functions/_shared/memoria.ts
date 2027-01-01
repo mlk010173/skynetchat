@@ -223,7 +223,7 @@ export function detectarSensivel(texto: unknown): Sensivel {
   if (/(?:^|[^\w])pin\b\s*(?::|=|é|eh)\s*\d{4,8}\b/i.test(t)) motivos.push("pin");
 
   // 3) par "chave/token + valor comprido" (cobre "api key abc123..." sem prefixo)
-  if (/\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|chave\s+de\s+api|token\s+de\s+acesso)\b\s*(?::|=|é|eh)?\s*["']?([A-Za-z0-9_\-.]{12,})/i.test(t)) {
+  if (/\b(api[\s_-]?key|apikey|access[\s_-]?token|auth[\s_-]?token|refresh[\s_-]?token|client[\s_-]?secret|secret[\s_-]?key|chave\s+de\s+api|token\s+de\s+acesso)\b\s*(?::|=|é|eh)?\s*["']?([A-Za-z0-9_\-.]{12,})/i.test(t)) {
     motivos.push("token_generico");
   }
 
@@ -268,6 +268,37 @@ export function mascarar(texto: unknown): string {
   );
   t = t.replace(EMAIL_RE, "•••@•••");
   return t.slice(0, 400);
+}
+
+/* ------------------------------------------------------- portão de escrita */
+
+/**
+ * Portão ÚNICO de escrita automática de memória (P0 2027-01-01).
+ * Antes, o chat gravava o texto cru em agent_memory por regex ampla
+ * ("meu|minha|prefiro|trabalho|...") sem detectarSensivel e sem
+ * consentimento: "minha senha é ...", CPF e token colado persistiam.
+ * Agora a escrita automática só passa com pedido EXPLÍCITO de guardar
+ * (lembre/guarde/anote/memorize/registre/não esqueça) E sem conteúdo
+ * sensível. Fato implícito continua coberto pela extração de candidatos
+ * (memoria_itens, que já recusa sensível) — não pelo texto cru legado.
+ * Escrita explícita por ferramenta/API (memoria salvar, memory-save,
+ * Render memoria_salvar) é o próprio consentimento; nesses caminhos o
+ * portão é detectarSensivel direto, recusando com os motivos (sem ecoar
+ * o segredo).
+ */
+const CONSENTIMENTO_EXPLICITO =
+  /\b(lembre(?:-se)?|lembra|guarde|anote|memorize|registre|nao esqueca|não esqueça|nao esquecer|não esquecer)\b/i;
+
+export function podeGravarMemoriaAutomatica(texto: unknown): {
+  pode: boolean;
+  motivos: string[];
+} {
+  const t = String(texto ?? "").trim();
+  if (t.length < 8 || t.length >= 500) return { pode: false, motivos: ["tamanho"] };
+  const sens = detectarSensivel(t);
+  if (sens.sensivel) return { pode: false, motivos: sens.motivos };
+  if (!CONSENTIMENTO_EXPLICITO.test(t)) return { pode: false, motivos: ["sem_consentimento_explicito"] };
+  return { pode: true, motivos: [] };
 }
 
 /* ---------------------------------------------------------- classificação */

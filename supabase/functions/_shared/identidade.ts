@@ -12,6 +12,10 @@
 // auth.getUser a recusa, como deve ser.
 import { contaDaSessao, contaPorAuthUserId, jwtAceitoParaConta, svc } from "./sessao.ts";
 import { planoEfetivo, podeAvancado, roleEfetiva } from "./plano.ts";
+// Identidade única p/ dono de memória/atividade/uso: núcleo puro em
+// identidade-unica.ts (JWT de A + x-session de B nunca misturam; o JWT só
+// acompanha a conta com vínculo comprovado em accounts.auth_user_id).
+export { donoUnicoMemoria, type DonoUnico } from "./identidade-unica.ts";
 
 export type Identidade = {
   /** Id estável para chavear dados do dono (conta, ou uid do Auth). */

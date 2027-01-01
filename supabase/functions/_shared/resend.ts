@@ -13,6 +13,46 @@ export interface EnvioResendResultado {
   retryAfterSegundos?: number;
 }
 
+const EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]{2,}$/;
+
+/** Extrai o e-mail de "Nome <a@b.com>" ou "a@b.com"; null se inválido. */
+function emailDe(valor: unknown): string | null {
+  const s = String(valor ?? "").trim();
+  if (!s) return null;
+  const m = s.match(/<([^<>]+)>\s*$/);
+  const email = (m ? m[1] : s).trim().toLowerCase();
+  return EMAIL_RE.test(email) ? email : null;
+}
+
+/**
+ * Remetente transacional SEM default de domínio de terceiro (P0
+ * 2027-01-01): antes caía para um endereço de domínio
+ * que não é do dono — quando MAIL_FROM/RESEND_FROM faltavam. Sem remetente
+ * configurado e válido, devolve null e o chamador registra erro honesto
+ * (e tenta o próximo provedor), nunca inventa remetente.
+ */
+export function resolverRemetente(env: {
+  MAIL_FROM?: string | null;
+  RESEND_FROM?: string | null;
+}): string | null {
+  for (const bruto of [env.MAIL_FROM, env.RESEND_FROM]) {
+    const s = String(bruto ?? "").trim();
+    if (s && emailDe(s)) return s;
+  }
+  return null;
+}
+
+/**
+ * Destino do suporte SEM default (idem): sem MAIL_SUPPORT válido,
+ * devolve null e a ação responde erro honesto — a mensagem do usuário
+ * (com e-mail e conta) nunca vai para caixa de terceiro por omissão.
+ */
+export function resolverDestinoSuporte(env: {
+  MAIL_SUPPORT?: string | null;
+}): string | null {
+  return emailDe(env.MAIL_SUPPORT);
+}
+
 export async function enviarResend(
   fetchFn: typeof fetch,
   opts: {
