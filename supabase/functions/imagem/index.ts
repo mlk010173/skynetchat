@@ -19,7 +19,6 @@ import {
   validarArtefatoImagem,
 } from "../_shared/midia-geracao.ts";
 import { guardManutencao } from "../_shared/manutencao-guard.ts";
-import { corpoImagemNvidia, dimensoesFlux2, MODELOS_IMAGEM, prepararPrompt } from "../_shared/midia-geracao.ts";
 import { resolverIdentidade } from "../_shared/identidade.ts";
 import { ferramentaBloqueada, registrarAprovacaoLeve } from "../_shared/permissoes.ts";
 
