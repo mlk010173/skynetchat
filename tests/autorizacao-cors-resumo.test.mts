@@ -23,6 +23,69 @@ test("resumo humano: imagem mostra o prompt, nunca JSON", () => {
   assert.equal(resumoHumanoPedido("ferramenta_x", { prompt: "oi" }), "ferramenta_x: oi");
 });
 
+test("resumo honesto: vários campos legíveis por ferramenta (ação/pedido/args)", () => {
+  // devtool escondia a ação e o pedido; mcp escondia pedido e args
+  assert.equal(
+    resumoHumanoPedido("devtool", { acao: "base64", extra: "decodificar", texto: "aGVsbG8=", pedido: "decodifica aGVsbG8=" }),
+    "devtool base64/decodificar: aGVsbG8= · pedido: decodifica aGVsbG8=",
+  );
+  assert.equal(
+    resumoHumanoPedido("mcp", { ferramenta: "skynet_imagem", pedido: "gera lua", args: { prompt: "lua roxa" } }),
+    "MCP skynet_imagem: gera lua · args.prompt: lua roxa",
+  );
+  assert.equal(
+    resumoHumanoPedido("memoria", { acao: "salvar", texto: "prefiro café" }),
+    "memória salvar: prefiro café",
+  );
+  assert.equal(
+    resumoHumanoPedido("arquivo", { nome: "notas.txt", pedido: "cria notas.txt com a lista" }),
+    "arquivo: notas.txt · pedido: cria notas.txt com a lista",
+  );
+  assert.equal(resumoHumanoPedido("moeda", { valor: 100, de: "USD", para: "BRL" }), "moeda: 100 USD → BRL");
+  // sem alvo no payload, não inventa destino de deploy
+  assert.equal(resumoHumanoPedido("deploy", {}), "Publicar/deploy");
+  assert.equal(
+    resumoHumanoPedido("deploy", { alvo: "vercel", branch: "main" }),
+    "deploy em: vercel · branch: main",
+  );
+});
+
+test("resumo honesto: truncamento mostra cabeça e cauda com indicação, no teto gravado", () => {
+  const cmd = `echo ${"a".repeat(300)} && rm -rf /tmp/x`;
+  const r = resumoHumanoPedido("terminal", { cmd });
+  assert.ok(r.startsWith("comando: echo "), r);
+  assert.ok(r.includes("rm -rf /tmp/x"), r); // cauda não some atrás do teto
+  assert.match(r, /…\[\+\d+ caracteres\]…/);
+  // 240 é o corte do resumo gravado em permissoes.ts: nada some em silêncio
+  assert.ok(r.length <= 240, `${r.length}: ${r}`);
+  const dev = resumoHumanoPedido("devtool", {
+    acao: "hash", extra: "sha256", texto: "b".repeat(500), pedido: "hash disso",
+  });
+  assert.ok(dev.includes("devtool hash/sha256:"), dev);
+  assert.ok(dev.includes("pedido: hash disso"), dev);
+  assert.match(dev, /…\[\+\d+ caracteres\]…/);
+  assert.ok(dev.length <= 240, `${dev.length}: ${dev}`);
+});
+
+test("resumo honesto: segredo e campo interno/desconhecido não vazam (allowlist)", () => {
+  const mcp = resumoHumanoPedido("mcp", {
+    ferramenta: "skynet_imagem", pedido: "gera lua",
+    args: { prompt: "lua", token: "nao-vaza", interno: "nao-vaza" },
+    segredoInterno: "nao-vaza",
+  });
+  assert.ok(!mcp.includes("nao-vaza"), mcp);
+  const cmd = resumoHumanoPedido("terminal", {
+    cmd: 'curl -H "Authorization: Bearer abcdefghij" https://x.test && echo ok',
+  });
+  assert.ok(!cmd.includes("abcdefghij"), cmd);
+  assert.ok(cmd.includes("[oculto]") && cmd.includes("echo ok"), cmd);
+  const jwt = resumoHumanoPedido("devtool", {
+    acao: "jwt", texto: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.assinatura123", pedido: "lê esse jwt",
+  });
+  assert.ok(!jwt.includes("eyJhbGciOiJIUzI1NiJ9"), jwt);
+  assert.ok(jwt.includes("[jwt oculto]"), jwt);
+});
+
 test("chat não monta resumo com JSON.stringify do payload", () => {
   const chat = ler("supabase/functions/chat/index.ts");
   assert.ok(chat.includes("resumoHumanoPedido(t.name, t.payload)"));

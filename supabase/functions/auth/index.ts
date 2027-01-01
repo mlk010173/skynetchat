@@ -717,24 +717,32 @@ Deno.serve(async (req) => {
           aviso: "Este e-mail já é o seu e-mail de recuperação verificado.",
         });
       }
-      // Só e-mail já VERIFICADO em outra conta bloqueia o envio, e a
+      // Só e-mail já VERIFICADO em outra conta impede o envio, e a
       // comparação é sem caixa (ilike escapado: _ e % do e-mail não são
       // curingas) — antes, outra conta com o e-mail gravado em caixa
       // mista passava aqui e só quebrava na confirmação. E-mail apenas
       // gravado (não verificado) em outra conta NÃO bloqueia: quem
       // provar a caixa com o código de 8 dígitos fica com ele (a RPC
       // libera a reivindicação não verificada na confirmação).
+      //
+      // Item 3 (enumeração): verificado em outra conta NÃO pode virar
+      // resposta distinta de conflito revelando o cadastro — quem só
+      // digitou o e-mail ainda não provou controle da caixa, então
+      // revelar isso enumera e-mails cadastrados. O
+      // caminho abaixo é o MESMO nos dois casos (pendência gravada,
+      // mesma resposta neutra, rate limit já cobrado acima); a única
+      // diferença é interna: na colisão nenhum código é enviado à
+      // caixa alheia e a pendência gravada é uma isca — código
+      // aleatório que ninguém recebe. Sem a isca, tentar confirmar
+      // qualquer código devolveria not_found e denunciaria que nada
+      // foi enviado; com ela, código errado/expirado/travado responde
+      // igual ao fluxo legítimo, e mesmo um acerto improvável do
+      // código-isca cai na recusa de e-mail-em-uso da RPC (proteção do
+      // e-mail verificado intacta, revelada só após a "prova").
       const padraoEmail = email.replace(/[\\%_]/g, "\\$&");
       const { data: emUso } = await svc.from("accounts").select("id")
         .ilike("recovery_email", padraoEmail).eq("recovery_email_verified", true)
         .neq("id", conta.id).limit(1).maybeSingle();
-      if (emUso) {
-        return json({
-          ok: false,
-          codigo: "email_in_use",
-          error: "Este e-mail já está verificado em outra conta e não pode ser usado aqui. Use outro e-mail ou entre na conta antiga.",
-        }, 409);
-      }
 
       const codigo = novoCodigoVerificacao();
       const codeHash = await hashCodigoVerificacao(conta.id, email, codigo);
@@ -748,21 +756,30 @@ Deno.serve(async (req) => {
       });
       if (insertError) return json({ ok: false, error: "Não foi possível iniciar a verificação." }, 500);
 
-      const envio = await enviarEmail(svc, {
-        accountId: conta.id,
-        to: email,
-        subject: "Verifique seu e-mail de recuperação do SKYNETchat",
-        body: [
-          "Código de verificação do SKYNETchat",
-          "",
-          codigo,
-          "",
-          "Digite este código nas configurações da sua conta.",
-          "Ele expira em 15 minutos e permite no máximo 5 tentativas.",
-          "Se você não solicitou esta verificação, ignore esta mensagem.",
-        ].join("\n"),
-        kind: "recovery_email_verification",
-      });
+      // Na colisão (emUso) nada sai para a caixa alheia. Fora dela o
+      // envio é o de sempre; o resultado (sucesso/falha do provedor)
+      // fica no email_outbox e NÃO entra na resposta — se entrasse,
+      // provedor fora do ar distinguiria e-mail livre ("não saiu") de
+      // e-mail verificado em outra conta ("enviado"), reabrindo a
+      // enumeração. Por isso o aviso é neutro e idêntico nos dois
+      // casos, como no recovery-request.
+      if (!emUso) {
+        await enviarEmail(svc, {
+          accountId: conta.id,
+          to: email,
+          subject: "Verifique seu e-mail de recuperação do SKYNETchat",
+          body: [
+            "Código de verificação do SKYNETchat",
+            "",
+            codigo,
+            "",
+            "Digite este código nas configurações da sua conta.",
+            "Ele expira em 15 minutos e permite no máximo 5 tentativas.",
+            "Se você não solicitou esta verificação, ignore esta mensagem.",
+          ].join("\n"),
+          kind: "recovery_email_verification",
+        });
+      }
       return json({
         ok: true,
         verificationRequired: true,
@@ -770,9 +787,7 @@ Deno.serve(async (req) => {
         currentEmail: conta.recovery_email ?? null,
         currentVerified: conta.recovery_email_verified === true,
         expiresInSeconds: 900,
-        aviso: envio.enviado
-          ? "Código enviado ao e-mail novo. O e-mail atual continua valendo até você confirmar."
-          : `Solicitação registrada, mas o e-mail não saiu (${envio.motivo ?? "provedor indisponível"}). O e-mail atual continua valendo; tente de novo em alguns minutos.`,
+        aviso: "Se este e-mail puder ser usado aqui, o código chega em instantes. O e-mail atual continua valendo até você confirmar.",
       });
     }
 

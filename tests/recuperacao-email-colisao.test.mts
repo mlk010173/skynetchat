@@ -98,14 +98,37 @@ test("auth: verify usa o mapeamento, devolve codigo e nunca o 500 genérico", ()
   assert.doesNotMatch(verificar, /error\.(message|detail|hint)/);
 });
 
-test("auth: envio bloqueia só verificado em outra conta, sem caixa e com ilike escapado", () => {
+test("auth: envio p/ verificado em outra conta é neutro e indistinguível (item 3, sem enumeração)", () => {
   const fn = ler("supabase/functions/auth/index.ts");
   const salvar = fn.slice(fn.indexOf('acao === "recovery-email")'), fn.indexOf('acao === "recovery-email-verify"'));
+  // rate limit cobrado ANTES da consulta: tentativa na colisão conta igual
+  const idxLimite = salvar.indexOf('liberarVerificacaoEstrita(svc, "recovery-email-send:" + conta.id, 3, "hour")');
+  const idxConsulta = salvar.indexOf('.ilike("recovery_email", padraoEmail)');
+  assert.ok(idxLimite > -1 && idxConsulta > idxLimite, "rate limit antes de consultar a colisão");
+  // só verificado em outra conta impede o envio, sem caixa e ilike escapado;
+  // não verificado não bloqueia (RPC libera na prova da caixa)
   assert.match(salvar, /\.ilike\("recovery_email", padraoEmail\)\.eq\("recovery_email_verified", true\)/);
   assert.match(salvar, /replace\(\/\[\\\\\%_\]\/g, "\\\\\$&"\)/);
-  assert.match(salvar, /codigo: "email_in_use"/);
-  // não verificado em outra conta não bloqueia o envio (RPC libera na prova)
   assert.doesNotMatch(salvar, /recovery_email_verified", false/);
+  // antes da prova da caixa, nada revela a colisão: sem 409/email_in_use
+  // no envio (email_in_use só na confirmação, após o código conferir)
+  assert.doesNotMatch(salvar, /email_in_use/);
+  assert.doesNotMatch(salvar, /409/);
+  assert.doesNotMatch(salvar, /já está verificado em outra conta/);
+  // pendência gravada nos dois casos (isca na colisão): nenhum retorno
+  // entre a consulta e o insert, senão confirmar daria not_found e
+  // denunciaria que nenhum código foi enviado
+  const idxInsert = salvar.indexOf('from("recovery_email_verifications").insert');
+  assert.ok(idxInsert > idxConsulta);
+  assert.doesNotMatch(salvar.slice(idxConsulta, idxInsert), /return json/);
+  // código só sai sem colisão: nada é enviado à caixa alheia
+  assert.match(salvar, /if \(!emUso\) \{\s+await enviarEmail\(svc, \{/);
+  // resposta única e neutra: mesmo corpo/aviso com ou sem colisão, e o
+  // resultado do provedor não vaza (provedor fora do ar não distingue
+  // e-mail livre de e-mail verificado em outra conta)
+  assert.match(salvar, /ok: true,\s+verificationRequired: true,\s+pendingEmail: email,/);
+  assert.equal(salvar.split("Se este e-mail puder ser usado aqui, o código chega em instantes.").length - 1, 1);
+  assert.doesNotMatch(salvar, /envio\.(enviado|motivo)/);
 });
 
 test("frontend: input aceita colar com espaços, one-time-code e status terminal limpa a pendência", () => {
@@ -117,4 +140,22 @@ test("frontend: input aceita colar com espaços, one-time-code e status terminal
   assert.match(terminal, /setCode8\(""\)/);
   assert.match(terminal, /setCodigoEnviado\(false\)/);
   assert.match(terminal, /setPendenteEmail\(""\)/);
+});
+
+test("auth-code signup: recovery_email já usado não dá 500 nem vira oráculo (item 4)", () => {
+  const fn = ler("supabase/functions/auth-code/index.ts");
+  const signup = fn.slice(fn.indexOf('if (action === "signup") {', fn.indexOf("turnstile")), fn.indexOf('if (action === "get_code")'));
+  // normaliza antes de gravar (índice é lower(recovery_email))
+  assert.match(signup, /trim\(\)\.toLowerCase\(\)/);
+  // auth_codes nasce sem o e-mail; sincroniza só se accounts aceitar
+  assert.match(signup, /recovery_email: null,\s+\}\);/);
+  // colisão 23505 com e-mail: repete accounts sem vínculo, sem apagar
+  // usuário/código nesse caminho e sem campo/mensagem que revele o uso
+  assert.match(signup, /\(aerr as any\)\.code === "23505"[\s\S]{0,400}?inserirConta\(null\)/);
+  const trechoColisao = signup.slice(signup.indexOf('"23505"'), signup.indexOf("if (aerr) {", signup.indexOf('"23505"')));
+  assert.doesNotMatch(trechoColisao, /deleteUser|delete\(\)|return json|email_in_use|já está/);
+  // resposta de sucesso é a mesma do signup normal
+  assert.match(signup, /return json\(200, \{ ok: true, code, session: mint\.session \}\)/);
+  // log de account_store sem message (detalhe pode conter o e-mail)
+  assert.doesNotMatch(signup, /account_store", \(aerr as any\)\.code \?\? "", aerr\.message/);
 });

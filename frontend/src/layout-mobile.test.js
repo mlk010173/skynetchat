@@ -55,6 +55,17 @@ describe("dropdowns das Configurações alinhados e com largura consistente", ()
     expect(dropdownCss).toContain(".secao-dd-cont { flex: none;");
     expect(dropdownCss).toContain(".secao-dd-seta { flex: none;");
   });
+  it("seção não corta a lista absoluta do dropdown, mas mantém os cantos arredondados", () => {
+    const secao = dropdownCss.match(/^\.secao-dd \{([^}]*)\}/m)?.[1] ?? "";
+    // overflow:hidden na seção cortava a .dd-lista na borda inferior
+    expect(secao).not.toContain("overflow: hidden");
+    expect(secao).toContain("border-radius: 18px");
+    // cantos preservados sem clipping: raio no topo e no corpo da seção
+    expect(dropdownCss).toContain("padding: 12px 16px; border: 0; border-radius: 17px;");
+    expect(dropdownCss).toContain(".secao-dd-corpo { padding: 4px 10px 12px; display: flex; flex-direction: column; gap: 4px; border-radius: 0 0 17px 17px; }");
+    // lista absoluta acima das seções seguintes ao transbordar a seção
+    expect(dropdownCss).toContain("position: absolute; z-index: 90;");
+  });
 });
 
 describe("controle desativado não parece ativo", () => {

@@ -45,10 +45,16 @@
 .dd-opcao-txt small { color: var(--muted, #a1a1aa); font-size: 12.5px; }
 .dd-check { margin-left: auto; color: var(--red, #ff3b30); font-weight: 700; }
 
-.secao-dd { border-radius: 18px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.08); overflow: hidden; }
+/* SEM overflow:hidden: ele cortava a .dd-lista absoluta dos dropdowns
+   internos (Configurações) na borda inferior da seção. Os cantos
+   arredondados ficam no fundo/borda da própria seção (o background já
+   respeita o border-radius) e no raio do topo/corpo abaixo; o conteúdo
+   do corpo é recuado pelo padding, então nada quadrado vaza nos cantos.
+   A lista aberta (z-index:90) pinta acima das seções seguintes. */
+.secao-dd { border-radius: 18px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.08); }
 .secao-dd-topo {
   width: 100%; display: flex; align-items: center; gap: 10px; min-height: 52px;
-  padding: 12px 16px; border: 0; background: transparent; cursor: pointer;
+  padding: 12px 16px; border: 0; border-radius: 17px; background: transparent; cursor: pointer;
   color: var(--text, #f4f4f5); font: inherit; font-size: 15.5px; font-weight: 600; text-align: left;
 }
 .secao-dd-topo:focus-visible { outline: 2px solid var(--red, #ff3b30); outline-offset: -2px; }
@@ -64,7 +70,7 @@
 .secao-dd-topo > .secao-dd-seta:last-child { margin-left: auto; }
 .secao-dd-cont ~ .secao-dd-seta { margin-left: 0; }
 .secao-dd-seta.aberto { transform: rotate(180deg); }
-.secao-dd-corpo { padding: 4px 10px 12px; display: flex; flex-direction: column; gap: 4px; }
+.secao-dd-corpo { padding: 4px 10px 12px; display: flex; flex-direction: column; gap: 4px; border-radius: 0 0 17px 17px; }
 
 @media (prefers-reduced-motion: reduce) {
   .dd-lista { animation: none; }

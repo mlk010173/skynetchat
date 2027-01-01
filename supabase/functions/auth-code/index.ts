@@ -206,7 +206,8 @@ Deno.serve(async (req) => {
   }
 
   if (action === "signup") {
-    const recoveryEmail = typeof body.recovery_email === "string" && /.+@.+\..+/.test(body.recovery_email) ? body.recovery_email : null;
+    const recoveryEmailBruto = typeof body.recovery_email === "string" ? body.recovery_email.trim().toLowerCase() : "";
+    const recoveryEmail = /.+@.+\..+/.test(recoveryEmailBruto) ? recoveryEmailBruto : null;
     for (let attempt = 0; attempt < 3; attempt++) {
       const code = genCode();
       const lookup = await hmacHex(code);
@@ -229,7 +230,10 @@ Deno.serve(async (req) => {
         code_hash: bcrypt.hashSync(code, 10),
         code_lookup: lookup,
         code_enc: await aesEncrypt(code),
-        recovery_email: recoveryEmail,
+        // Só sincroniza depois que accounts aceitar o e-mail: se ele já
+        // estiver em outra conta (índice único), a conta nova nasce sem
+        // vínculo em vez de falhar 500 e virar oráculo de enumeração.
+        recovery_email: null,
       });
       if (ierr) {
         console.error("auth-code signup code_store", ierr.code, ierr.message);
@@ -244,21 +248,42 @@ Deno.serve(async (req) => {
       // recovery_email entra NÃO verificado (verificação é o fluxo de
       // 8 dígitos em functions/auth); ele não libera recuperação sozinho.
       const encConta = await cifrarCodigoConta(code);
-      const { error: aerr } = encConta
-        ? await admin.from("accounts").insert({
-          auth_user_id: created.user.id,
-          tier: "free",
-          code_enc: encConta,
-          code_hint: code.slice(-4),
-          recovery_email: recoveryEmail ? recoveryEmail.toLowerCase() : null,
-          recovery_email_verified: false,
-        })
+      const inserirConta = (emailRecuperacao: string | null) => admin.from("accounts").insert({
+        auth_user_id: created.user.id,
+        tier: "free",
+        code_enc: encConta,
+        code_hint: code.slice(-4),
+        recovery_email: emailRecuperacao,
+        recovery_email_verified: false,
+      });
+      let contaComEmail = !!recoveryEmail;
+      let { error: aerr } = encConta
+        ? await inserirConta(recoveryEmail)
         : { error: new Error("CODE_ENC_KEY ausente") };
+      if (aerr && recoveryEmail && (aerr as any).code === "23505") {
+        // E-mail já presente em outra conta (ou corrida entre signups):
+        // repete sem o vínculo, sem apagar usuário/código e com a mesma
+        // resposta do signup normal — nada revela que o e-mail era usado.
+        contaComEmail = false;
+        ({ error: aerr } = await inserirConta(null));
+      }
       if (aerr) {
-        console.error("auth-code signup account_store", (aerr as any).code ?? "", aerr.message);
+        // Sem aerr.message no log: detalhe de unicidade pode conter o e-mail.
+        console.error("auth-code signup account_store", (aerr as any).code ?? "");
         await admin.from("auth_codes").delete().eq("user_id", created.user.id);
         await admin.auth.admin.deleteUser(created.user.id);
         return json(500, { ok: false, error: "account_store", message: "Não foi possível criar a conta agora. Tente novamente em alguns minutos." });
+      }
+      if (contaComEmail && recoveryEmail) {
+        const { error: serr } = await admin.from("auth_codes")
+          .update({ recovery_email: recoveryEmail }).eq("user_id", created.user.id);
+        if (serr) {
+          // Sincronização falhou: limpa o vínculo em accounts e segue com
+          // a conta criada, em vez de destruir usuário/código por isso.
+          console.error("auth-code signup recovery_sync", serr.code ?? "");
+          await admin.from("accounts").update({ recovery_email: null, recovery_email_verified: false })
+            .eq("auth_user_id", created.user.id);
+        }
       }
       const mint = await mintSession(email);
       if (mint.error) {
