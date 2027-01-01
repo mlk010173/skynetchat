@@ -6,6 +6,24 @@ import ClimaGoogle, { IconeTempo } from "./ClimaGoogle.jsx";
 import { carregarClima, formatarTemperatura, lerPreferenciasClima, tempoDoCodigo } from "./clima-api.js";
 import "./widgets-novos.css";
 import { gravarLocal } from "../consentimento.js";
+import { useColapsavel } from "../colapsavel.js";
+
+/**
+ * Normaliza o retorno do useColapsavel (frente dona do hook) sem presumir o
+ * formato: aceita [colapsado, alternar|setColapsado] ou
+ * { colapsado|fechado|minimizado, alternar|toggle|setColapsado }.
+ * `alternar` chama a função com o próximo valor: um toggle sem argumento
+ * ignora o valor, um setter usa o valor — os dois contratos funcionam.
+ */
+function normalizarColapsavel(bruto) {
+  const colapsado = Array.isArray(bruto)
+    ? Boolean(bruto[0])
+    : Boolean(bruto?.colapsado ?? bruto?.fechado ?? bruto?.minimizado ?? false);
+  const fn = Array.isArray(bruto)
+    ? bruto[1]
+    : bruto?.alternar ?? bruto?.toggle ?? bruto?.setColapsado ?? bruto?.setFechado;
+  return { colapsado, alternar: () => { if (typeof fn === "function") fn(!colapsado); } };
+}
 
 export const CHAVE_CLIMA_HOME = "skynet.widget.clima.home.v1";
 const ESTADOS = ["aberto", "minimizado", "removido"];
@@ -58,10 +76,10 @@ function Pilula({ onAbrir, onRemover }) {
   }, []);
   return (
     <div className="wx-pilula" role="group" aria-label="Clima minimizado">
-      <button type="button" onClick={onAbrir} aria-label="Abrir widget de clima">
+      <button type="button" onClick={onAbrir} aria-expanded="false" aria-label="Abrir widget de clima">
         {resumo ? <IconeTempo nome={resumo.icone} tamanho={24} /> : <span aria-hidden="true">☁</span>}
         <b>{resumo ? resumo.temp : "Clima"}</b>
-        {resumo ? <span>{resumo.nome}</span> : null}
+        {resumo ? <span className="wx-pilula-cidade" title={resumo.nome}>{resumo.nome}</span> : null}
       </button>
       <button type="button" className="wx-pilula-x" onClick={onRemover} aria-label="Remover widget de clima">×</button>
     </div>
@@ -71,9 +89,14 @@ function Pilula({ onAbrir, onRemover }) {
 /** Botão discreto para trazer o clima de volta depois de removido. */
 export function RestaurarClima() {
   const [s, mudar] = useClimaHome();
+  const { colapsado, alternar } = normalizarColapsavel(useColapsavel("clima-home"));
   if (s.estado !== "removido") return null;
   return (
-    <button type="button" className="wx-restaurar" onClick={() => mudar({ estado: "aberto" })}>
+    <button
+      type="button"
+      className="wx-restaurar"
+      onClick={() => { if (colapsado) alternar(); mudar({ estado: "aberto" }); }}
+    >
       Restaurar widget de clima
     </button>
   );
@@ -106,9 +129,23 @@ export default function ClimaHome() {
 function ClimaHomeInterno() {
   const [s, mudar] = useClimaHome();
   const [confirmando, setConfirmando] = useState(false);
+  // minimizar/expandir pelo hook compartilhado; o estado salvo (aberto/
+  // minimizado/removido) continua existindo p/ remover/restaurar e é
+  // sincronizado nos mesmos handlers, p/ as duas fontes não divergirem.
+  const { colapsado, alternar } = normalizarColapsavel(useColapsavel("clima-home"));
   const arraste = useRef(null);
 
   if (s.estado === "removido") return null;
+
+  const minimizado = colapsado || s.estado === "minimizado";
+  const minimizar = () => {
+    if (!colapsado) alternar();
+    mudar({ estado: "minimizado" });
+  };
+  const abrir = () => {
+    if (colapsado) alternar();
+    mudar({ estado: "aberto" });
+  };
 
   const iniciarArraste = (e) => {
     if (e.target.closest("button, a, input")) return; // só arrasta pela borda/fundo
@@ -123,28 +160,46 @@ function ClimaHomeInterno() {
 
   return (
     <div
-      className="wx-home"
+      // wx-home--compacto: gancho p/ o CSS compactar o topo do ClimaGoogle
+      // (cidade sem ellipsis, .wx-acoes agrupadas) sem tocar naquele arquivo
+      className="wx-home wx-home--compacto"
       data-posicao={s.posicao}
+      data-estado={minimizado ? "minimizado" : "aberto"}
       onPointerDown={iniciarArraste}
       onPointerUp={soltarArraste}
       onPointerCancel={() => { arraste.current = null; }}
     >
-      {s.estado === "minimizado" ? (
-        <Pilula onAbrir={() => mudar({ estado: "aberto" })} onRemover={() => setConfirmando(true)} />
+      {minimizado ? (
+        <Pilula onAbrir={abrir} onRemover={() => setConfirmando(true)} />
       ) : (
         <>
-          <ClimaGoogle onMinimizar={() => mudar({ estado: "minimizado" })} onRemover={() => setConfirmando(true)} />
+          <ClimaGoogle onMinimizar={minimizar} onRemover={() => setConfirmando(true)} />
+          {/* um controle só (antes eram Subir+Descer): alterna a posição */}
           <div className="wx-mover" role="group" aria-label="Posição do widget de clima">
-            <button type="button" onClick={() => mudar({ posicao: "antes" })} disabled={s.posicao === "antes"}>Subir</button>
-            <button type="button" onClick={() => mudar({ posicao: "depois" })} disabled={s.posicao === "depois"}>Descer</button>
+            <button
+              type="button"
+              className="wx-mover-btn"
+              aria-label={
+                s.posicao === "antes"
+                  ? "Widget antes dos atalhos. Mover para depois dos atalhos"
+                  : "Widget depois dos atalhos. Mover para antes dos atalhos"
+              }
+              title={s.posicao === "antes" ? "Mover para depois dos atalhos" : "Mover para antes dos atalhos"}
+              onClick={() => mudar({ posicao: s.posicao === "antes" ? "depois" : "antes" })}
+            >
+              <span aria-hidden="true">{s.posicao === "antes" ? "↓" : "↑"}</span>
+              {s.posicao === "antes" ? " depois" : " antes"}
+            </button>
           </div>
         </>
       )}
       {confirmando ? (
         <div className="wx-confirma" role="alertdialog" aria-label="Remover widget de clima">
           <p>Remover o clima da tela inicial? Você pode restaurar depois.</p>
-          <button type="button" onClick={() => { setConfirmando(false); mudar({ estado: "removido" }); }}>Remover</button>
-          <button type="button" onClick={() => setConfirmando(false)}>Cancelar</button>
+          <div className="wx-confirma-acoes">
+            <button type="button" onClick={() => { setConfirmando(false); mudar({ estado: "removido" }); }}>Remover</button>
+            <button type="button" onClick={() => setConfirmando(false)}>Cancelar</button>
+          </div>
         </div>
       ) : null}
     </div>

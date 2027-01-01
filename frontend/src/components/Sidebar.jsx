@@ -7,7 +7,7 @@ import {
   IconSpark, IconWrench, IconClock, IconDatabase,
 } from "./Icons.jsx";
 import { api, contaAuth, getSession } from "../lib.js";
-import { gravarLocal } from "../consentimento.js";
+import { useColapsavel } from "../colapsavel.js";
 import { ITENS_AVANCADOS, estadoAvancado, rotuloAvancado } from "../plano-ui.js";
 import {
   atualizarConversa, excluirConversa, normalizarConversas,
@@ -18,12 +18,12 @@ const AutomationsPanel = lazy(() => import("./AutomationsPanel.jsx"));
 const MemoriaPanel = lazy(() => import("./MemoriaPanel.jsx"));
 
 const GRUPOS = [
-  { titulo: "Conversas", itens: ["Novo chat", "Histórico de conversas", "Prompts", "Arquivo"] },
-  { titulo: "Agente", itens: ["Computador", "Inspecionar", "Codex", "Ferramentas do Agente", "Permissões"] },
-  { titulo: "Criar", itens: ["Imagens", "Widgets", "Devtool"] },
-  { titulo: "Dados e memória", itens: ["Memória", "CRM", "Lembretes"] },
-  { titulo: "Conexões", itens: ["Integrações", "Automações", "E-mail"] },
-  { titulo: "Ajuda", itens: ["Conheça o SKYNETchat", "Atualizações", "Suporte"] },
+  { titulo: "Conversas", chave: "sidebar-conversas", itens: ["Novo chat", "Histórico de conversas", "Prompts", "Arquivo"] },
+  { titulo: "Agente", chave: "sidebar-agente", itens: ["Computador", "Inspecionar", "Codex", "Ferramentas do Agente", "Permissões"] },
+  { titulo: "Criar", chave: "sidebar-criar", itens: ["Imagens", "Widgets", "Devtool"] },
+  { titulo: "Dados e memória", chave: "sidebar-dados-memoria", itens: ["Memória", "CRM", "Lembretes"] },
+  { titulo: "Conexões", chave: "sidebar-conexoes", itens: ["Integrações", "Automações", "E-mail"] },
+  { titulo: "Ajuda", chave: "sidebar-ajuda", itens: ["Conheça o SKYNETchat", "Atualizações", "Suporte"] },
 ];
 
 const items = [
@@ -50,6 +50,89 @@ const items = [
   { label: "Suporte", desc: "Dúvidas e canal de suporte", icon: IconLife },
 ];
 
+/**
+ * Seção recolhível do menu. Componente próprio (não hook dentro de .map):
+ * cada seção persiste aberta/fechada na sua chave via useColapsavel.
+ * No rail compacto o botão do grupo some (CSS) e não haveria como reabrir
+ * uma seção fechada, então `forcarAberto` mostra os itens sem apagar a
+ * preferência salva.
+ */
+function GrupoMenu({ grupo, active, onAbrir, acessoAvancado, logged, onClose, forcarAberto = false }) {
+  const [aberto, alternar] = useColapsavel(grupo.chave, true);
+  const abertoEfetivo = forcarAberto || aberto;
+  const idRegiao = `dl-grupo-${grupo.chave}`;
+  const itensDoGrupo = grupo.itens
+    .map((label) => items.find((i) => i.label === label))
+    .filter(Boolean);
+  if (!itensDoGrupo.length) return null;
+  return (
+    <div className="dl-grupo-bloco">
+      <button
+        type="button"
+        className="dl-grupo dl-grupo-btn"
+        aria-expanded={abertoEfetivo}
+        aria-controls={idRegiao}
+        onClick={() => alternar()}
+      >
+        <span>{grupo.titulo}</span>
+        <span className="dl-seta" aria-hidden="true">▾</span>
+      </button>
+      <div id={idRegiao} role="group" aria-label={grupo.titulo} hidden={!abertoEfetivo}>
+        {abertoEfetivo && itensDoGrupo.map(({ label, desc, tag, icon: Icon }) => {
+          const avancado = ITENS_AVANCADOS.has(label)
+            ? rotuloAvancado(label, acessoAvancado, { logged })
+            : null;
+          const bloqueado = Boolean(avancado?.bloqueado);
+          const tagFinal = avancado ? avancado.tag : tag;
+          // Bloqueado: uma linha só (nome + selo "PRO · bloqueado"). A
+          // explicação completa fica uma vez no link de upgrade abaixo,
+          // no title e no aria-label — sem repetir o mesmo texto 3×.
+          const descFinal = bloqueado ? null : (avancado?.desc ?? desc);
+          return (
+            <button
+              key={label}
+              type="button"
+              className={`drawer-item ${active === label ? "active" : ""}${bloqueado ? " dl-bloqueado dl-bloqueado-compacto" : ""}`}
+              style={bloqueado ? { paddingBlock: 4 } : undefined}
+              aria-label={bloqueado ? `${label} (bloqueado no seu plano)` : label}
+              aria-disabled={bloqueado || undefined}
+              disabled={bloqueado}
+              title={bloqueado ? `${label}: não incluído no plano free (PRO/dev/admin)` : label}
+              data-rotulo={label}
+              onClick={() => onAbrir(label)}
+            >
+              <Icon className="di-icon" />
+              <span className="di-text">
+                <span className="di-title">
+                  {label}
+                  {tagFinal && <em className="tag">{tagFinal}</em>}
+                </span>
+                {descFinal && <small>{descFinal}</small>}
+              </span>
+            </button>
+          );
+        })}
+        {abertoEfetivo && grupo.titulo === "Agente" && acessoAvancado === "bloqueado" && (
+          <Link
+            to={logged ? "/account?tab=assinatura" : "/login"}
+            className="drawer-item dl-upgrade"
+            style={{ paddingBlock: 4 }}
+            aria-label={logged ? "Ver plano PRO" : "Entrar para ver o plano PRO"}
+            data-rotulo="Ver plano PRO"
+            onClick={onClose}
+          >
+            <IconZap className="di-icon" />
+            <span className="di-text">
+              <span className="di-title">Ver plano PRO</span>
+              <small>Computador, Inspecionar e Codex: PRO/dev/admin</small>
+            </span>
+          </Link>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Drawer lateral: interface do site real com backend próprio. */
 export default function Sidebar({ open, onClose, active, onSelect, logged, onLogout, say, onOpenConv, onDeleteConv, draftFill, compacta = false, onAlternarCompacta }) {
   const navigate = useNavigate();
@@ -59,10 +142,6 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   const [supBusy, setSupBusy] = useState(false);
   const [supOk, setSupOk] = useState("");
   const [supErro, setSupErro] = useState("");
-  const [busca, setBusca] = useState("");
-  const [fechados, setFechados] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("skynet-menu-fechados") || "[]"); } catch { return []; }
-  });
   const gaveta = useRef(null);
   // >=1080px a sidebar e rail fixo visivel (sistema.css); tratá-la como
   // drawer fechado deixava o rail visivel porem inert/aria-hidden.
@@ -77,11 +156,6 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
   }, []);
   const modal = open && !desktop;
   const quemAbriu = useRef(null);
-  const alternarGrupo = (t) => setFechados((atual) => {
-    const novo = atual.includes(t) ? atual.filter((x) => x !== t) : [...atual, t];
-    gravarLocal("skynet-menu-fechados", JSON.stringify(novo));
-    return novo;
-  });
 
   // acessibilidade do drawer: Esc fecha, foco entra ao abrir, Tab fica preso, foco volta ao fechar
   useEffect(() => {
@@ -89,7 +163,7 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
     quemAbriu.current = document.activeElement;
     const el = gaveta.current;
     const alvos = () => [...(el?.querySelectorAll('button:not([disabled]), a[href], input, textarea, [tabindex]:not([tabindex="-1"])') ?? [])].filter((n) => n.offsetParent !== null);
-    const t = setTimeout(() => (el?.querySelector(".dl-busca") ?? alvos()[0])?.focus(), 60);
+    const t = setTimeout(() => (el?.querySelector(".dl-cta") ?? alvos()[0])?.focus(), 60);
     const tecla = (e) => {
       if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
       if (e.key !== "Tab") return;
@@ -466,18 +540,6 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
         </div>
 
         {view === "menu" && (
-          <>
-          <div className="dl-busca-wrap">
-            <input
-              className="dl-busca"
-              type="search"
-              value={busca}
-              onChange={(e) => setBusca(e.target.value)}
-              placeholder="Buscar função…"
-              aria-label="Buscar função no menu"
-            />
-          </div>
-
           <nav className="drawer-list">
             <button
               type="button"
@@ -492,82 +554,19 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
               <kbd>N</kbd>
             </button>
 
-            {GRUPOS.map((grupo) => {
-              const buscando = Boolean(busca.trim());
-              const visiveis = grupo.itens
-                .map((label) => items.find((i) => i.label === label))
-                .filter(Boolean)
-                .filter(({ label, desc }) => {
-                  const q = busca.trim().toLowerCase();
-                  if (!q) return true;
-                  return `${label} ${desc || ""}`.toLowerCase().includes(q);
-                });
-              if (!visiveis.length) return null;
-              return (
-                <div className="dl-grupo-bloco" key={grupo.titulo}>
-                  <button
-                    type="button"
-                    className="dl-grupo dl-grupo-btn"
-                    aria-expanded={buscando || !fechados.includes(grupo.titulo)}
-                    onClick={() => alternarGrupo(grupo.titulo)}
-                  >
-                    <span>{grupo.titulo}</span>
-                    <span className="dl-seta" aria-hidden="true">▾</span>
-                  </button>
-                  {(buscando || !fechados.includes(grupo.titulo)) && visiveis.map(({ label, desc, tag, icon: Icon }) => {
-                    const avancado = ITENS_AVANCADOS.has(label)
-                      ? rotuloAvancado(label, acessoAvancado, { logged })
-                      : null;
-                    const bloqueado = Boolean(avancado?.bloqueado);
-                    const tagFinal = avancado ? avancado.tag : tag;
-                    const descFinal = avancado?.desc ?? desc;
-                    return (
-                    <button
-                      key={label}
-                      type="button"
-                      className={`drawer-item ${active === label ? "active" : ""}${bloqueado ? " dl-bloqueado" : ""}`}
-                      aria-label={bloqueado ? `${label} (bloqueado no seu plano)` : label}
-                      aria-disabled={bloqueado || undefined}
-                      disabled={bloqueado}
-                      title={bloqueado ? `${label}: não incluído no plano free (PRO/dev/admin)` : label}
-                      data-rotulo={label}
-                      onClick={() => abrirItem(label)}
-                    >
-                      <Icon className="di-icon" />
-                      <span className="di-text">
-                        <span className="di-title">
-                          {label}
-                          {tagFinal && <em className="tag">{tagFinal}</em>}
-                        </span>
-                        {descFinal && <small>{descFinal}</small>}
-                      </span>
-                    </button>
-                    );
-                  })}
-                  {grupo.titulo === "Agente" && acessoAvancado === "bloqueado" && (buscando || !fechados.includes(grupo.titulo)) && (
-                    <Link
-                      to={logged ? "/account?tab=assinatura" : "/login"}
-                      className="drawer-item dl-upgrade"
-                      aria-label={logged ? "Ver plano PRO" : "Entrar para ver o plano PRO"}
-                      data-rotulo="Ver plano PRO"
-                      onClick={onClose}
-                    >
-                      <IconZap className="di-icon" />
-                      <span className="di-text">
-                        <span className="di-title">Ver plano PRO</span>
-                        <small>Computador, Inspecionar e Codex são PRO/dev/admin — o free não inclui</small>
-                      </span>
-                    </Link>
-                  )}
-                </div>
-              );
-            })}
-
-            {busca.trim() && !items.some(({ label, desc }) => `${label} ${desc || ""}`.toLowerCase().includes(busca.trim().toLowerCase())) && (
-              <p className="dl-vazio">Nada com “{busca.trim()}”. Tente imagem, codex, e-mail…</p>
-            )}
+            {GRUPOS.map((grupo) => (
+              <GrupoMenu
+                key={grupo.chave}
+                grupo={grupo}
+                active={active}
+                onAbrir={abrirItem}
+                acessoAvancado={acessoAvancado}
+                logged={logged}
+                onClose={onClose}
+                forcarAberto={compacta}
+              />
+            ))}
           </nav>
-          </>
         )}
 
                 {view === "memoria" && (
@@ -1135,7 +1134,17 @@ export default function Sidebar({ open, onClose, active, onSelect, logged, onLog
           </div>
         )}
 
-        <div className="drawer-foot">
+        {/* Rodapé fora da área rolável: flexShrink 0 impede o flex do drawer
+            de espremer/cortar os itens (Widgets incluído) em tela baixa, e
+            o safe-area mantém o último item acima da barra do sistema. */}
+        <div
+          className="drawer-foot dl-rodape"
+          style={{
+            flexShrink: 0,
+            boxSizing: "border-box",
+            paddingBottom: "calc(14px + env(safe-area-inset-bottom, 0px))",
+          }}
+        >
           {logged ? (
             <>
               <p className="account-line">Conta ativa · código ou e-mail e senha</p>

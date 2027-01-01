@@ -11,6 +11,7 @@ import {
 import {
   itensFeed, progressoAtividade, rotuloAgente, statusAtual,
 } from "../../agent-activity/atividade.js";
+import { useColapsavel } from "../../colapsavel.js";
 import "./agent-activity.css";
 
 export const ROTULOS_STATUS = {
@@ -307,13 +308,58 @@ export function Toasts({ toasts = [], aoFechar = null }) {
 }
 
 /**
+ * Normaliza o retorno de useColapsavel (hook compartilhado de outra
+ * frente) para { aberto, alternar }: aceita tupla [aberto, definir],
+ * objeto { aberto|expandido, alternar|setAberto } e a forma invertida
+ * { colapsado|recolhido, ... }. Assim o toggle não quebra se a frente
+ * do hook fechar a API em qualquer uma dessas formas. Sem ação
+ * utilizável, aberto cai no padrão (true) e alternar é no-op.
+ */
+function normalizarColapsavel(retorno) {
+  if (Array.isArray(retorno)) {
+    const [aberto, definir] = retorno;
+    return {
+      aberto: aberto !== false,
+      alternar: typeof definir === "function" ? () => definir(aberto === false) : () => {},
+    };
+  }
+  if (retorno && typeof retorno === "object") {
+    const invertido = retorno.colapsado ?? retorno.recolhido;
+    const aberto = retorno.aberto ?? retorno.expandido ??
+      (invertido == null ? true : !invertido);
+    const alternarDireto = retorno.alternar ?? retorno.toggle;
+    if (typeof alternarDireto === "function") {
+      return { aberto: aberto !== false, alternar: () => alternarDireto() };
+    }
+    const definir = retorno.setAberto ?? retorno.setExpandido ?? retorno.definir;
+    if (typeof definir === "function") {
+      return { aberto: aberto !== false, alternar: () => definir(aberto === false) };
+    }
+    const definirInvertido = retorno.setColapsado ?? retorno.setRecolhido;
+    if (typeof definirInvertido === "function") {
+      return { aberto: aberto !== false, alternar: () => definirInvertido(aberto !== false) };
+    }
+    return { aberto: aberto !== false, alternar: () => {} };
+  }
+  return { aberto: retorno !== false, alternar: () => {} };
+}
+
+/**
  * Composição completa: status dinâmico + progresso + feed.
  * Sem eventos não renderiza nada (nada falso na tela).
+ * Minimizável: o toggle recolhe progresso + feed e persiste a
+ * preferência (useColapsavel); o status (processando/concluído/
+ * erro/cancelado) continua visível recolhido — minimizar nunca
+ * esconde o desfecho real da execução.
  */
 // memo: durante o streaming a mensagem muda a cada delta, mas o estado
 // de atividade só muda em evento de atividade — sem isto o feed inteiro
 // era recalculado por delta em todas as mensagens da conversa.
 export const AgentActivityManager = memo(function AgentActivityManager({ estado = null, compacto = false, abertoInicial = false, trabalhoExternoRodando = false }) {
+  // Preferência global persistida da Activity UI (padrão: expandida).
+  // Hook antes de qualquer return condicional, como manda o React.
+  const { aberto, alternar } = normalizarColapsavel(useColapsavel("activity-ui", true));
+  const corpoId = useId();
   // Derivações memoizadas por estado: com replay paginado (milhares de
   // eventos) recalcular feed/status/progresso a cada render da mensagem
   // pesaria; itens já derivados vão prontos para o feed.
@@ -327,10 +373,28 @@ export const AgentActivityManager = memo(function AgentActivityManager({ estado 
   }, [estado, trabalhoExternoRodando]);
   if (!derivado) return null;
   return (
-    <div className={`aa-manager${compacto ? " aa-compacto" : ""}`}>
-      <DynamicStatusText status={derivado.atual} compacto={compacto} />
-      <ProgressIndicator progresso={derivado.progresso} />
-      <ActivityFeed itens={derivado.itens} abertoInicial={abertoInicial} />
+    <div className={`aa-manager${compacto ? " aa-compacto" : ""}${aberto ? " aa-aberto" : " aa-recolhido"}`}>
+      <div className="aa-manager-cabecalho">
+        <DynamicStatusText status={derivado.atual} compacto={compacto} />
+        <button
+          type="button"
+          className="aa-manager-toggle"
+          aria-expanded={aberto}
+          aria-controls={corpoId}
+          aria-label={aberto ? "Minimizar atividade" : "Expandir atividade"}
+          onClick={alternar}
+        >
+          <span className="aa-manager-chevron" aria-hidden="true">
+            <IconChevron width={16} height={16} />
+          </span>
+        </button>
+      </div>
+      {aberto ? (
+        <div className="aa-manager-corpo" id={corpoId}>
+          <ProgressIndicator progresso={derivado.progresso} />
+          <ActivityFeed itens={derivado.itens} abertoInicial={abertoInicial} />
+        </div>
+      ) : null}
     </div>
   );
 });

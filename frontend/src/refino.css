@@ -89,15 +89,17 @@ body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; 
   background: var(--sk-acc); box-shadow: 0 0 0 3px var(--sk-acc-soft);
 }
 
+/* escala fluida única (sem degrau mobile): ~23px em 360px, teto 33px */
 .hero h1 {
   margin: 14px 0 0;
-  font-size: clamp(30px, 3.1vw, 42px);
-  line-height: 1.06;
-  letter-spacing: -0.032em;
+  font-size: clamp(23px, 18.5px + 1.3vw, 33px);
+  line-height: 1.12;
+  letter-spacing: -0.028em;
   text-wrap: balance;
+  overflow-wrap: break-word;
 }
 
-.hero-sub { margin: 12px 0 0; max-width: 58ch; font-size: 15.5px; line-height: 1.55; color: var(--sk-fg-2); }
+.hero-sub { margin: 12px 0 0; max-width: 58ch; font-size: clamp(14px, 13.4px + 0.18vw, 15.5px); line-height: 1.55; color: var(--sk-fg-2); }
 
 .hero-cards { margin-top: 26px; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(248px, 1fr)); }
 
@@ -186,6 +188,24 @@ body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; 
 .motor-modelo { font-size: 12px; color: var(--sk-fg-3); max-width: 24ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dock-contador { font-size: 12px; color: var(--sk-fg-3); }
 
+/* placeholder do composer: input é linha única (não quebra), então o corte
+   vira reticências em vez de corte seco; o textarea expandido quebra. */
+.m-campo input, .m-campo textarea {
+  min-width: 0;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+}
+.m-campo textarea { white-space: pre-wrap; overflow-wrap: break-word; }
+.m-campo input::placeholder, .m-campo textarea::placeholder {
+  font-size: inherit;
+  text-overflow: ellipsis;
+}
+/* vazio, o contador não existe: reserva só o botão expandir (26px + respiro)
+   em vez dos 78px do estado digitando, devolvendo ~40px ao placeholder */
+.m-campo input:placeholder-shown, .m-campo textarea:placeholder-shown {
+  padding-right: 38px;
+}
+
 /* -------------------------------------------------- 7. foco e movimento */
 button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   outline: 2px solid var(--sk-acc); outline-offset: 2px;
@@ -198,8 +218,10 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
 /* ------------------------------------------------------- 8. telas pequenas */
 @media (max-width: 899px) {
   .topbar.m-top { height: 54px; padding: 0 10px; }
-  .hero h1 { font-size: clamp(27px, 7.4vw, 34px); }
-  .hero-sub { font-size: 14.5px; }
+  /* hero já é fluido via clamp() na seção 4; aqui só o campo do composer:
+     >=16px evita o zoom automático do iOS ao focar (layout.css cobre
+     <=640px/coarse; esta regra estende p/ tablet de ponteiro fino) */
+  .m-campo input, .m-campo textarea { font-size: 16px; }
   .hero-cards { margin-top: 20px; gap: 9px; grid-template-columns: 1fr; }
   .hero-card { min-height: 72px; padding: 12px; }
   .hero-card-texto b { font-size: 13.5px; }

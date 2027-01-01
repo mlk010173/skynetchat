@@ -12,6 +12,8 @@ import "./design-ui.css";
 import "./sistema.css";
 import "./refino.css";
 import "./layout.css";
+import "./acessibilidade.css";
+import "./movimento.css";
 
 // Enforcement antes de tudo: apaga chaves de categorias nao liberadas
 // (sem decisao/expirada/desligada). Sentry (analiticos) so inicia com

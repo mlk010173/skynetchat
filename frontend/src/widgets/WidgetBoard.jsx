@@ -1,4 +1,5 @@
-// Painel de widgets: grade redimensionável, atualização automática,
+// Painel de widgets: grade redimensionável, widgets minimizáveis
+// (estado persistido), atualização automática,
 // criação por IA, aprovação de ações críticas e notificações.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { askOnce } from "../lib.js";
@@ -10,6 +11,7 @@ import {
   ClimaBody, GaleriaBody, GithubBody, ImagemBody, IaBody, MetricasBody, MidiaBody, NoticiasBody, StatusBody, TerminalBody, TextoBody, VideoBody,
 } from "./Corpos.jsx";
 import { useAuth } from "../auth.jsx";
+import { useColapsavel } from "../colapsavel.js";
 
 const SUJESTOES = [
   { tipo: "status", rotulo: "Status agora" },
@@ -68,6 +70,145 @@ function CorpoDoWidget({ widget, tick, pedirAprovacao, notificar, atualizarConfi
   }
 }
 
+// Persistência do minimizar vem de outra frente (colapsavel.js), com
+// padrão aberto (true) para preservar o painel como era. O retorno pode
+// ser tupla [aberto, alternar|setAberto] ou objeto { aberto, alternar };
+// normaliza aqui para o card não depender do formato.
+function useAbertoWidget(id) {
+  const colapsavel = useColapsavel(`widget-${id}`, true);
+  const aberto = Array.isArray(colapsavel)
+    ? colapsavel[0] !== false
+    : colapsavel?.aberto ?? colapsavel?.expandido ?? true;
+  const alternar = () => {
+    const fn = Array.isArray(colapsavel)
+      ? colapsavel[1]
+      : colapsavel?.alternar ?? colapsavel?.setAberto ?? colapsavel?.setExpandido;
+    if (typeof fn !== "function") return;
+    // alternar() não recebe argumento; setAberto(v) recebe o novo valor.
+    if (fn.length > 0) fn(!aberto); else fn();
+  };
+  return { aberto: Boolean(aberto), alternar };
+}
+
+// Um widget do painel. Minimizado, ocupa uma linha da grade e mostra só
+// o cabeçalho (ícone, título, expandir e remover).
+function CartaoWidget({
+  w, tick, editando, onEditar, onRemover, onRedimensionar, onConfig,
+  onTitulo, onIntervalo, onAtualizar, pedirAprovacao, notificar,
+}) {
+  const { aberto, alternar } = useAbertoWidget(w.id);
+  const corpoId = `wg-corpo-${w.id}`;
+  return (
+    <article
+      className={`wg-card${TIPOS[w.tipo]?.critico ? " critico" : ""}${aberto ? "" : " minimizado"}`}
+      style={{ gridColumn: `span ${w.cols}`, gridRow: `span ${aberto ? w.linhas : 1}` }}
+    >
+      <header className="wg-card-top">
+        <span className="wg-card-icone">{TIPOS[w.tipo]?.icone}</span>
+        <h2>{w.titulo}</h2>
+        <div className="wg-card-acoes">
+          <button
+            type="button"
+            className="wg-minimizar"
+            aria-expanded={aberto}
+            aria-controls={corpoId}
+            aria-label={aberto ? `Minimizar ${w.titulo}` : `Expandir ${w.titulo}`}
+            title={aberto ? "Minimizar" : "Expandir"}
+            onClick={alternar}
+          >{aberto ? "⌄" : "›"}</button>
+          {aberto && (
+            <>
+              <button type="button" title="Mais estreito" onClick={() => onRedimensionar(w.id, "cols", -1)}>−</button>
+              <button type="button" title="Mais largo" onClick={() => onRedimensionar(w.id, "cols", 1)}>+</button>
+              <button type="button" title="Mais baixo" onClick={() => onRedimensionar(w.id, "linhas", -1)}>▾</button>
+              <button type="button" title="Mais alto" onClick={() => onRedimensionar(w.id, "linhas", 1)}>▴</button>
+              <button type="button" title="Configurar" onClick={() => onEditar(w.id)}>⚙</button>
+            </>
+          )}
+          <button type="button" title="Remover" onClick={() => onRemover(w.id)}>✕</button>
+        </div>
+      </header>
+
+      {aberto && editando && (
+        <div className="wg-config">
+          <label>título<input value={w.titulo} onChange={(e) => onTitulo(w.id, e.target.value)} /></label>
+          {w.tipo === "noticias" && <label>consulta<input value={w.config.consulta || ""} onChange={(e) => onConfig(w.id, { consulta: e.target.value })} /></label>}
+          {w.tipo === "github" && (
+            <>
+              <label>repositório<input value={w.config.repo || ""} onChange={(e) => onConfig(w.id, { repo: e.target.value })} placeholder="dono/repo" /></label>
+              <label>visão
+                <select value={w.config.visao || "repo"} onChange={(e) => onConfig(w.id, { visao: e.target.value })}>
+                  <option value="repo">resumo</option>
+                  <option value="arquivos">arquivos</option>
+                  <option value="commits">commits</option>
+                </select>
+              </label>
+            </>
+          )}
+          {w.tipo === "video" && <label>URL<input value={w.config.url || ""} onChange={(e) => onConfig(w.id, { url: e.target.value })} placeholder="YouTube, Vimeo ou .mp4" /></label>}
+          {w.tipo === "imagem" && (
+            <>
+              <label>texto da imagem<input value={w.config.prompt || ""} onChange={(e) => onConfig(w.id, { prompt: e.target.value })} placeholder="descreva a cena" /></label>
+              <label>estilo
+                <select value={w.config.estilo || "fotorrealista"} onChange={(e) => onConfig(w.id, { estilo: e.target.value })}>
+                  {["fotorrealista", "cinematográfico", "3D", "anime", "minimalista"].map((x) => <option key={x} value={x}>{x}</option>)}
+                </select>
+              </label>
+            </>
+          )}
+          {w.tipo === "midia" && (
+            <>
+              <label>serviço
+                <select value={w.config.provedor || "youtube"} onChange={(e) => onConfig(w.id, { provedor: e.target.value })}>
+                  <option value="youtube">YouTube</option>
+                  <option value="spotify">Spotify</option>
+                  <option value="soundcloud">SoundCloud</option>
+                </select>
+              </label>
+              <label>link (opcional)<input value={w.config.url || ""} onChange={(e) => onConfig(w.id, { url: e.target.value })} placeholder="cole um link ou use o player" /></label>
+            </>
+          )}
+          {w.tipo === "terminal" && (
+            <>
+              <label>comando<input value={w.config.comando || ""} onChange={(e) => onConfig(w.id, { comando: e.target.value })} /></label>
+              <label className="wg-check">
+                <input type="checkbox" checked={w.config.sandbox !== false} onChange={(e) => onConfig(w.id, { sandbox: e.target.checked })} />
+                rodar em sandbox isolado (pasta temporária por execução)
+              </label>
+            </>
+          )}
+          {w.tipo === "ia" && <label>pergunta<input value={w.config.pergunta || ""} onChange={(e) => onConfig(w.id, { pergunta: e.target.value })} /></label>}
+          {w.tipo === "metricas" && <label>rótulo<input value={w.config.rotulo || ""} onChange={(e) => onConfig(w.id, { rotulo: e.target.value })} /></label>}
+          <label>atualizar a cada (s, 0 = manual)
+            <input
+              type="number" min="0" max="3600" value={w.atualizarAgora}
+              onChange={(e) => onIntervalo(w.id, e.target.value)}
+            />
+          </label>
+        </div>
+      )}
+
+      {/* corpo segue montado e oculto: minimizar não perde estado
+          interno (saída do terminal, nota em edição, vídeo) */}
+      <div className="wg-corpo" id={corpoId} hidden={!aberto}>
+        <CorpoDoWidget
+          widget={w} tick={tick} pedirAprovacao={pedirAprovacao}
+          notificar={notificar} atualizarConfig={onConfig}
+        />
+      </div>
+
+      {aberto && (
+        <footer className="wg-card-pe">
+          {w.atualizarAgora > 0 ? <span>auto {w.atualizarAgora}s</span> : <span>manual</span>}
+          {w.tipo !== "terminal" && (
+            <button type="button" onClick={() => onAtualizar(w.id)}>atualizar</button>
+          )}
+        </footer>
+      )}
+    </article>
+  );
+}
+
 export default function WidgetBoard() {
   const { usuario } = useAuth();
   const chave = useMemo(() => chaveStorage(usuario?.id), [usuario?.id]);
@@ -121,6 +262,10 @@ export default function WidgetBoard() {
     const valor = campo === "cols" ? Math.min(4, Math.max(1, w.cols + delta)) : Math.min(8, Math.max(2, w.linhas + delta));
     return { ...w, [campo]: valor };
   }));
+  const renomear = (id, titulo) => setWidgets((lista) => lista.map((w) => (w.id === id ? { ...w, titulo: titulo.slice(0, 60) } : w)));
+  const definirIntervalo = (id, valor) => setWidgets((lista) => lista.map((w) => (w.id === id ? { ...w, atualizarAgora: intervaloValido(valor) } : w)));
+  const alternarEdicao = (id) => setEditando((atual) => (atual === id ? null : id));
+  const forcarAtualizacao = (id) => setTiques((t) => ({ ...t, [id]: (t[id] ?? 0) + 1 }));
 
   async function criarComIA() {
     const pedido = iaTexto.trim();
@@ -204,97 +349,21 @@ export default function WidgetBoard() {
       ) : (
         <section className="wg-grade">
           {widgets.map((w) => (
-            <article
+            <CartaoWidget
               key={w.id}
-              className={`wg-card ${TIPOS[w.tipo]?.critico ? "critico" : ""}`}
-              style={{ gridColumn: `span ${w.cols}`, gridRow: `span ${w.linhas}` }}
-            >
-              <header className="wg-card-top">
-                <span className="wg-card-icone">{TIPOS[w.tipo]?.icone}</span>
-                <h2>{w.titulo}</h2>
-                <div className="wg-card-acoes">
-                  <button type="button" title="Mais estreito" onClick={() => redimensionar(w.id, "cols", -1)}>−</button>
-                  <button type="button" title="Mais largo" onClick={() => redimensionar(w.id, "cols", 1)}>+</button>
-                  <button type="button" title="Mais baixo" onClick={() => redimensionar(w.id, "linhas", -1)}>▾</button>
-                  <button type="button" title="Mais alto" onClick={() => redimensionar(w.id, "linhas", 1)}>▴</button>
-                  <button type="button" title="Configurar" onClick={() => setEditando(editando === w.id ? null : w.id)}>⚙</button>
-                  <button type="button" title="Remover" onClick={() => remover(w.id)}>✕</button>
-                </div>
-              </header>
-
-              {editando === w.id && (
-                <div className="wg-config">
-                  <label>título<input value={w.titulo} onChange={(e) => setWidgets((l) => l.map((x) => (x.id === w.id ? { ...x, titulo: e.target.value.slice(0, 60) } : x)))} /></label>
-                  {w.tipo === "noticias" && <label>consulta<input value={w.config.consulta || ""} onChange={(e) => atualizarConfig(w.id, { consulta: e.target.value })} /></label>}
-                  {w.tipo === "github" && (
-                    <>
-                      <label>repositório<input value={w.config.repo || ""} onChange={(e) => atualizarConfig(w.id, { repo: e.target.value })} placeholder="dono/repo" /></label>
-                      <label>visão
-                        <select value={w.config.visao || "repo"} onChange={(e) => atualizarConfig(w.id, { visao: e.target.value })}>
-                          <option value="repo">resumo</option>
-                          <option value="arquivos">arquivos</option>
-                          <option value="commits">commits</option>
-                        </select>
-                      </label>
-                    </>
-                  )}
-                  {w.tipo === "video" && <label>URL<input value={w.config.url || ""} onChange={(e) => atualizarConfig(w.id, { url: e.target.value })} placeholder="YouTube, Vimeo ou .mp4" /></label>}
-                  {w.tipo === "imagem" && (
-                    <>
-                      <label>texto da imagem<input value={w.config.prompt || ""} onChange={(e) => atualizarConfig(w.id, { prompt: e.target.value })} placeholder="descreva a cena" /></label>
-                      <label>estilo
-                        <select value={w.config.estilo || "fotorrealista"} onChange={(e) => atualizarConfig(w.id, { estilo: e.target.value })}>
-                          {["fotorrealista", "cinematográfico", "3D", "anime", "minimalista"].map((x) => <option key={x} value={x}>{x}</option>)}
-                        </select>
-                      </label>
-                    </>
-                  )}
-                  {w.tipo === "midia" && (
-                    <>
-                      <label>serviço
-                        <select value={w.config.provedor || "youtube"} onChange={(e) => atualizarConfig(w.id, { provedor: e.target.value })}>
-                          <option value="youtube">YouTube</option>
-                          <option value="spotify">Spotify</option>
-                          <option value="soundcloud">SoundCloud</option>
-                        </select>
-                      </label>
-                      <label>link (opcional)<input value={w.config.url || ""} onChange={(e) => atualizarConfig(w.id, { url: e.target.value })} placeholder="cole um link ou use o player" /></label>
-                    </>
-                  )}
-                  {w.tipo === "terminal" && (
-                    <>
-                      <label>comando<input value={w.config.comando || ""} onChange={(e) => atualizarConfig(w.id, { comando: e.target.value })} /></label>
-                      <label className="wg-check">
-                        <input type="checkbox" checked={w.config.sandbox !== false} onChange={(e) => atualizarConfig(w.id, { sandbox: e.target.checked })} />
-                        rodar em sandbox isolado (pasta temporária por execução)
-                      </label>
-                    </>
-                  )}
-                  {w.tipo === "ia" && <label>pergunta<input value={w.config.pergunta || ""} onChange={(e) => atualizarConfig(w.id, { pergunta: e.target.value })} /></label>}
-                  {w.tipo === "metricas" && <label>rótulo<input value={w.config.rotulo || ""} onChange={(e) => atualizarConfig(w.id, { rotulo: e.target.value })} /></label>}
-                  <label>atualizar a cada (s, 0 = manual)
-                    <input
-                      type="number" min="0" max="3600" value={w.atualizarAgora}
-                      onChange={(e) => setWidgets((l) => l.map((x) => (x.id === w.id ? { ...x, atualizarAgora: intervaloValido(e.target.value) } : x)))}
-                    />
-                  </label>
-                </div>
-              )}
-
-              <div className="wg-corpo">
-                <CorpoDoWidget
-                  widget={w} tick={tiques[w.id] ?? 0} pedirAprovacao={pedirAprovacao}
-                  notificar={notificar} atualizarConfig={atualizarConfig}
-                />
-              </div>
-
-              <footer className="wg-card-pe">
-                {w.atualizarAgora > 0 ? <span>auto {w.atualizarAgora}s</span> : <span>manual</span>}
-                {w.tipo !== "terminal" && (
-                  <button type="button" onClick={() => setTiques((t) => ({ ...t, [w.id]: (t[w.id] ?? 0) + 1 }))}>atualizar</button>
-                )}
-              </footer>
-            </article>
+              w={w}
+              tick={tiques[w.id] ?? 0}
+              editando={editando === w.id}
+              onEditar={alternarEdicao}
+              onRemover={remover}
+              onRedimensionar={redimensionar}
+              onConfig={atualizarConfig}
+              onTitulo={renomear}
+              onIntervalo={definirIntervalo}
+              onAtualizar={forcarAtualizacao}
+              pedirAprovacao={pedirAprovacao}
+              notificar={notificar}
+            />
           ))}
         </section>
       )}

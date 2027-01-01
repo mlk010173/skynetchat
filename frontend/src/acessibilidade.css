@@ -1,0 +1,422 @@
+/* ==========================================================================
+   acessibilidade.css - SKYNETchat, camada final (importar POR ULTIMO,
+   depois de layout.css). So acessibilidade: foco visivel, contraste de
+   texto secundario, alvos de toque, estado expandido/pressionado,
+   skip-link, prefers-contrast e forced-colors (Windows HC).
+
+   O que NAO se repete aqui, porque ja existe:
+   - sistema.css: tokens --sk-*, anel de foco por box-shadow, tema claro,
+     prefers-reduced-motion global (com !important, cobre as transicoes
+     de chevron desta camada).
+   - refino.css: outline de foco em button/a/[role="button"].
+   - layout.css: alvos de 40px em <main> e 44/48px nos controles primarios
+     do chat em pointer:coarse, rotacao de .dl-seta, .acao-toque.
+   - consentimento.css: .ck-sr e .ck-pular (skip-link do consentimento,
+     hoje sem uso no JSX), .perm-toggle com knob em ::after.
+   - PainelTelemetria.css / widgets-novos.css: forced-colors e
+     prefers-contrast locais dos seus componentes.
+
+   Sem !important nesta camada: a posicao na cascata (ultimo import) e
+   especificidade igual ou maior resolvem. Regras genericas usam :where()
+   de proposito, para o foco proprio de cada componente continuar vencendo.
+   ========================================================================== */
+
+/* ------------------------------------------------- 1. contraste secundario
+   Medido (WCAG 2.x, razao contra bg/surface/surface-2/surface-3):
+   escuro antes: --sk-fg-3 #767d84 = 4.78/4.50/4.27/3.93 (falha em cards)
+                 --sk-fg-4 #565c62 = 2.94/2.77/2.63/2.42 (falha sempre;
+                 e ele que pinta rotulos de 9.5-11px, placeholder e chevron)
+   claro  antes: --sk-fg-3 #7b838a = 3.59/3.85/3.46/3.19 (falha sempre)
+                 --sk-fg-4 #9aa2a9 = 2.41/2.59/2.33/2.14 (falha sempre)
+   Depois, os dois degraus passam de 4.5:1 nas quatro superficies:
+   escuro fg-3 #8b939b >= 5.26, fg-4 #828a92 >= 4.68
+   claro  fg-2 #4a5158 >= 6.67, fg-3 #565e65 >= 5.46, fg-4 #5f676e >= 4.76
+   (no claro o fg-2 tambem desce um degrau, senao fg-2/fg-3/fg-4 viram
+   o mesmo cinza; a hierarquia passa a ser tamanho/peso/caixa-alta.)
+   --sk-fg e --sk-acc nao mudam: fg ja passa folgado e acc e fundo de
+   botao primario (clarear pioraria o texto branco sobre ele).
+   Se outra frente retunar os tokens em sistema.css, apagar este bloco
+   em vez de empilhar um terceiro valor. */
+:root {
+  --sk-fg-3: #8b939b;
+  --sk-fg-4: #828a92;
+}
+:root[data-theme="white"] {
+  --sk-fg-2: #4a5158;
+  --sk-fg-3: #565e65;
+  --sk-fg-4: #5f676e;
+}
+
+/* placeholder e texto: sem o esmaecimento que o navegador aplica por
+   padrao (opacity < 1 derruba a razao mesmo com a cor certa).
+   A cor continua a de cada componente (agora >= 4.5:1 via token). */
+::placeholder { opacity: 1; }
+
+/* link em texto corrido nao pode depender so de cor (styles.css tira o
+   sublinhado de todo <a>; .rich-link ja sublinhava, o resto nao).
+   :where() mantem especificidade baixa: botao/link de navegacao com
+   regra propria continua sem sublinhado. */
+:where(p, li, td, dd) a {
+  text-decoration-line: underline;
+  text-underline-offset: 3px;
+}
+
+/* ------------------------------------------------------ 2. foco visivel
+   Um indicador so, por outline: sobrevive a forced-colors (box-shadow
+   nao), nao e cortado por overflow do pai como o anel de sistema.css e
+   nao muda o border-radius do elemento (sistema/design-ui forcavam
+   6/8px no foco, deformando pilulas). box-shadow:none aqui tem a mesma
+   especificidade da regra de sistema.css e vence por vir depois; o
+   box-shadow proprio de .sk-input:focus, .dl-busca:focus e afins tem
+   especificidade maior e permanece.
+   Cobre o que faltava: summary, select, [role=switch/tab/button],
+   [contenteditable] e [tabindex] positivo/zero. [tabindex="-1"] fica
+   de fora: e foco programatico (alvo do skip-link, modal), nao teclado.
+   Contraste do outline: --sk-acc contra o fundo = 4.56:1 no escuro e
+   5.11:1 no claro (minimo de indicador nao textual: 3:1). */
+:where(
+  a[href], button, input, textarea, select, summary,
+  [tabindex]:not([tabindex="-1"]),
+  [role="button"], [role="switch"], [role="tab"], [role="menuitem"],
+  [contenteditable]:not([contenteditable="false"])
+):focus-visible {
+  outline: 2px solid var(--sk-acc);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* excecao: campo da paleta de comandos ocupa a largura toda do modal
+   com overflow hidden; outline nele seria cortado nas laterais.
+   O indicador vai para a caixa, como o composer faz com .dock.
+   (.paleta-campo tinha outline:none com a mesma especificidade da
+   regra acima e perderia por esta camada vir depois.) */
+.paleta-campo:focus-visible {
+  outline: none;
+}
+.paleta:focus-within {
+  border-color: var(--sk-acc-line);
+  box-shadow: 0 0 0 3px var(--sk-acc-soft), 0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+/* foco programatico nao desenha anel em volta do container inteiro
+   (sem isto, pular para <main tabindex="-1"> risca a tela toda com o
+   box-shadow de sistema.css, que inclui [tabindex] sem excecao) */
+[tabindex="-1"]:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+/* ------------------------------------------- 3. expandido / pressionado
+   Quase todo [aria-expanded] ja tem chevron proprio (.dl-seta gira em
+   layout.css, .st-seta.girada, .aa-feed-chevron, .traco-seta troca o
+   glifo, .art-pesquisa-seta troca + por -). Um ::after universal
+   duplicaria a seta, entao o indicador generico e outro: aberto ganha
+   borda em --sk-acc-line. Quem nao tem borda nao muda de tamanho
+   (border-color sem border-width nao desenha nada, e o chevron dele
+   ja indica) e quem tem borda transparente (.icon-btn, .motor,
+   .ck-btn) passa a mostra-la, sem deslocar layout. A cor do texto NAO
+   muda no expandido: aberto e o estado de repouso de .dl-grupo-btn e
+   das linhas de etapa, clarear tudo inverteria a hierarquia.
+   Pressionado/selecionado, que e escolha ativa, ganha texto --sk-fg
+   alem da borda. Primarios ficam de fora: texto --sk-fg sobre fundo
+   --sk-acc reprovaria no tema claro. */
+[aria-expanded="true"]:not(.sk-btn--primary, .ck-primario, .botao) {
+  border-color: var(--sk-acc-line);
+}
+[aria-pressed="true"]:not(.sk-btn--primary, .ck-primario, .botao),
+[aria-selected="true"]:not(.sk-btn--primary, .ck-primario, .botao) {
+  color: var(--sk-fg);
+  border-color: var(--sk-acc-line);
+}
+
+/* botao de icone aberto (menu, opcoes): sem chevron nem texto, o
+   estado precisa aparecer no proprio botao */
+.icon-btn[aria-expanded="true"] {
+  color: var(--sk-fg);
+  background: var(--sk-surface-2);
+}
+
+/* os dois chevrons que nao giravam: motor da topbar/composer e cidade
+   do widget de clima. A transicao e anulada pelo reduced-motion de
+   sistema.css, entao nao precisa de media query propria aqui. */
+.motor .chev,
+.wx-cidade i {
+  transition: transform var(--sk-fast);
+}
+[aria-expanded="true"] .chev,
+.wx-cidade[aria-expanded="true"] i {
+  transform: rotate(180deg);
+}
+
+/* ---------------------------------------------------------- 4. skip-link
+   Nao ha skip-link no JSX hoje (.ck-pular existe no CSS do
+   consentimento, sem uso). Esta classe e a generica, pronta para o
+   coordenador ligar; .ck-pular recebe o mesmo reforco (z-index 2 ficava
+   sob topbar/drawer e o fundo translucido sumia sobre o conteudo).
+   Integracao necessaria (fora desta frente): primeiro elemento focavel
+   da Home, ex. <a className="skip-link" href="#conteudo"
+   onClick={focarMain}>Pular para o conteudo</a> e id="conteudo"
+   tabIndex={-1} no <main className="stage">. Atencao ao HashRouter:
+   href="#conteudo" sozinho vira rota; precisa do onClick com
+   preventDefault + focus(), ou apontar para a rota hash atual. */
+.skip-link,
+.ck-pular {
+  position: fixed;
+  left: 12px;
+  top: -80px;
+  z-index: 300;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  padding: 10px 16px;
+  border-radius: var(--sk-r);
+  background: var(--sk-surface);
+  color: var(--sk-fg);
+  border: 1px solid var(--sk-line-3);
+  box-shadow: var(--sk-shadow-sm);
+  font-size: var(--sk-t-sm);
+  font-weight: 600;
+  text-decoration: none;
+  transition: top var(--sk-fast);
+}
+.skip-link:focus-visible,
+.ck-pular:focus-visible {
+  top: calc(12px + env(safe-area-inset-top, 0px));
+}
+
+/* texto so para leitor de tela: .sr-only so existia escopado no
+   ConnectorExplorer; .ck-sr continua valendo onde ja e usado */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ----------------------------------------------------- 5. alvos de toque
+   Piso de 24px em qualquer ponteiro (WCAG 2.5.8 AA): sao os unicos
+   controles abaixo disso no desktop. .wg-galeria-x ja vira 36px em
+   toque (layout.css); aqui so o piso. */
+.wg-galeria-x,
+.wg-card-acoes button,
+.art-acoes button,
+.composer-ativo button {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+@media (pointer: coarse) {
+  /* 40px e o degrau que layout.css ja usa para alvo secundario em
+     toque (primario do chat e 44/48px la, nao se mexe). Aqui entram
+     os que ficaram de fora: painel do motor, abas, votos da mensagem,
+     linhas expandiveis, toggles e botoes de icone secundarios. */
+  button[aria-expanded],
+  button[aria-pressed],
+  [role="tab"],
+  summary,
+  .pm-x,
+  .pm-aba,
+  .pm-pacote,
+  .pm-fixar,
+  .pm-retry,
+  .auth-tabs button,
+  .sk-btn--sm,
+  .st-votos button,
+  .st-codigo > button,
+  .wg-card-acoes button,
+  .art-acoes button,
+  .ga,
+  .gx,
+  .hls-barra button,
+  .wx-mover button,
+  .wx-abas button,
+  .wg-tarefa button,
+  .motor {
+    min-height: 40px;
+  }
+  .pm-x,
+  .st-votos button,
+  .wg-card-acoes button,
+  .art-acoes button,
+  .ga,
+  .gx,
+  .hls-barra button {
+    min-width: 40px;
+  }
+
+  /* busca do drawer e do painel do motor: layout.css ja sobe a fonte
+     para 16px (zoom do iOS), faltava a altura */
+  .dl-busca,
+  .pm-busca {
+    min-height: 40px;
+  }
+
+  /* switch: o trilho visual e 42x24 e o knob mora em ::after; crescer
+     a caixa deformaria o trilho, entao a area de toque cresce por
+     ::before invisivel (24 + 8 + 8 = 40px de altura, 46px de largura),
+     mesmo truque que .dock-expandir ja usa */
+  .perm-toggle::before {
+    content: "";
+    position: absolute;
+    inset: -8px -2px;
+  }
+
+  /* chip do composer: idem, 22px visuais + 9px de cada lado = 40px,
+     sem engordar a pilula (layout.css deixava o botao em 32px) */
+  .composer-ativo button {
+    position: relative;
+  }
+  .composer-ativo button::after {
+    content: "";
+    position: absolute;
+    inset: -9px;
+  }
+
+  /* toggle de checkbox: quem recebe o toque e o rotulo inteiro */
+  .ferr-toggle,
+  .ferr-toggles label {
+    min-height: 40px;
+  }
+  /* :not(:disabled) poupa o checkbox de tarefa do markdown, que e
+     leitura, nao controle */
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled) {
+    width: 22px;
+    height: 22px;
+    flex: none;
+    accent-color: var(--sk-acc);
+  }
+}
+
+/* ---------------------------------------------- 6. contraste forcado do SO
+   prefers-contrast: more (sem forced-colors): texto secundario sobe
+   para o degrau principal, linhas e foco engrossam. Nao duplica o
+   bloco local de widgets-novos.css, que cuida das bordas do widget. */
+@media (prefers-contrast: more) {
+  :root {
+    --sk-fg-2: var(--sk-fg);
+    --sk-fg-3: #c9ced3;
+    --sk-fg-4: #b7bec5;
+    --sk-line: #4a5057;
+    --sk-line-2: #6e767e;
+  }
+  :root[data-theme="white"] {
+    --sk-fg-3: #2e343a;
+    --sk-fg-4: #3d444b;
+    --sk-line: #8a939b;
+    --sk-line-2: #6b7278;
+  }
+  :where(
+    a[href], button, input, textarea, select, summary,
+    [tabindex]:not([tabindex="-1"]),
+    [role="button"], [role="switch"], [role="tab"]
+  ):focus-visible {
+    outline-width: 3px;
+  }
+}
+
+/* ------------------------------------------------- 7. forced-colors (HC)
+   Windows High Contrast: o navegador troca as cores pelas do sistema
+   e apaga box-shadow/background decorativo. O que precisa de ajuda:
+   foco (Highlight, nao a cor da marca), borda de controle que era
+   transparente ou translucida, estado ligado/selecionado (so cor de
+   fundo nao sobrevive), primario distinguivel do secundario, switch
+   e pontos de status que eram so um circulo colorido.
+   Sem forced-color-adjust:none em nada: a paleta e do usuario. */
+@media (forced-colors: active) {
+  :where(
+    a[href], button, input, textarea, select, summary,
+    [tabindex]:not([tabindex="-1"]),
+    [role="button"], [role="switch"], [role="tab"], [role="menuitem"],
+    [contenteditable]:not([contenteditable="false"])
+  ):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  button,
+  input,
+  textarea,
+  select,
+  summary,
+  [role="button"],
+  [role="switch"],
+  [role="tab"] {
+    border: 1px solid ButtonText;
+  }
+  input,
+  textarea,
+  select {
+    border-color: CanvasText;
+  }
+
+  /* estado nao pode ser so fundo translucido da marca */
+  [aria-expanded="true"],
+  [aria-pressed="true"],
+  [aria-selected="true"],
+  [aria-checked="true"] {
+    border-color: Highlight;
+  }
+  [aria-pressed="true"],
+  [aria-selected="true"] {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  /* primario continua primario sem a cor da marca */
+  .sk-btn--primary,
+  .ck-primario,
+  .botao:not(.secundario),
+  .auth-card button[type="submit"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  /* switch: trilho, knob e estado ligado em cores do sistema
+     (o knob de consentimento.css e ::after com fundo --sk-fg-3) */
+  .perm-toggle {
+    border-color: ButtonText;
+    background: Canvas;
+  }
+  .perm-toggle::after {
+    background: ButtonText;
+  }
+  .perm-toggle[aria-checked="true"] {
+    background: Highlight;
+    border-color: Highlight;
+  }
+  .perm-toggle[aria-checked="true"]::after {
+    background: HighlightText;
+  }
+
+  /* pontos de status: circulo colorido vira circulo com contorno
+     (.telem-ponto ja faz isso no CSS proprio) */
+  .motor-selo,
+  .pm-dot,
+  .topbar-estado i,
+  .traco-pulso,
+  .saude-ponto,
+  .aa-thinking i,
+  .aa-badge::before {
+    border: 1px solid CanvasText;
+  }
+
+  .skip-link,
+  .ck-pular {
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+  }
+
+  ::selection {
+    background: Highlight;
+    color: HighlightText;
+  }
+}

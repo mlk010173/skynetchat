@@ -165,6 +165,13 @@ const POR_PREFIXO = [
     validade: "até você apagar",
   },
   {
+    prefixo: "skynet-colapsavel:",
+    categoria: "preferencias",
+    party: "propria",
+    finalidade: "Lembrar quais seções e janelas você deixou abertas ou minimizadas.",
+    validade: "até você apagar",
+  },
+  {
     prefixo: "skynet.clima.",
     categoria: "preferencias",
     party: "propria",

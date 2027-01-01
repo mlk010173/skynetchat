@@ -9,27 +9,35 @@
    ========================================================================== */
 
 /* ------------------------------------------------------------- 1. tokens */
+/* Escala limpa/minimalista: neutros quase sem matiz, degraus de superfície
+   curtos e linhas em alfa (hairline igual sobre qualquer superfície, em vez
+   de cinza sólido que muda de peso conforme o fundo). Nomes preservados —
+   outras frentes consomem estes tokens; só os valores mudam. */
 :root {
   /* superfícies */
-  --sk-bg: #08090a;
-  --sk-bg-soft: #0b0c0e;
-  --sk-surface: #101214;
-  --sk-surface-2: #16181b;
-  --sk-surface-3: #1d2023;
-  --sk-line: #23262a;
-  --sk-line-2: #2f3338;
-  --sk-line-3: #3a3f45;
+  --sk-bg: #0a0a0b;
+  --sk-bg-soft: #0d0d0f;
+  --sk-surface: #121214;
+  --sk-surface-2: #18181b;
+  --sk-surface-3: #202024;
+  --sk-surface-hover: var(--sk-surface-2);
+  --sk-surface-active: var(--sk-surface-3);
+  --sk-line: rgba(255, 255, 255, 0.07);
+  --sk-line-2: rgba(255, 255, 255, 0.11);
+  --sk-line-3: rgba(255, 255, 255, 0.19);
+  --sk-scrim: rgba(4, 5, 6, 0.6);
 
-  /* texto */
-  --sk-fg: #f3f5f6;
-  --sk-fg-2: #a8aeb4;
-  --sk-fg-3: #767d84;
-  --sk-fg-4: #565c62;
+  /* texto — fg-4 é o piso: ≥4.5:1 até sobre surface-3 (AA texto pequeno) */
+  --sk-fg: #f4f4f5;
+  --sk-fg-2: #bdbfc4;
+  --sk-fg-3: #9a9ea6;
+  --sk-fg-4: #858a91;
 
-  /* acento único */
+  /* acento único (cor mantida: já é o equilíbrio texto-sobre-escuro ×
+     branco-sobre-acento; só os fundos/bordas suaves recuam) */
   --sk-acc: #e0383f;
   --sk-acc-hi: #f04a51;
-  --sk-acc-soft: rgba(224, 56, 63, 0.14);
+  --sk-acc-soft: rgba(224, 56, 63, 0.1);
   --sk-acc-line: rgba(224, 56, 63, 0.4);
   --sk-ok: #3dd68c;
   --sk-warn: #f2b03d;
@@ -37,8 +45,8 @@
   /* estados do agente (missao 1/3): vermelho identidade/falha, laranja
      processamento, verde concluido, azul informacao, cinza inativo */
   --sk-process: #ff8a3d;
-  --sk-process-soft: rgba(255, 138, 61, 0.14);
-  --sk-process-line: rgba(255, 138, 61, 0.42);
+  --sk-process-soft: rgba(255, 138, 61, 0.1);
+  --sk-process-line: rgba(255, 138, 61, 0.36);
   --sk-state-idle: var(--sk-fg-3);
   --sk-state-ready: var(--sk-fg-2);
   --sk-state-processing: var(--sk-process);
@@ -60,17 +68,31 @@
   --sk-t-2xl: clamp(26px, 3.2vw, 34px);
   --sk-t-3xl: clamp(30px, 4.4vw, 46px);
 
-  /* espaço, raio, sombra */
+  --sk-leading-tight: 1.25;
+  --sk-leading: 1.6;
+  --sk-leading-relaxed: 1.7;
+
+  /* espaço (grade de 4px), raio, sombra — raios alinhados aos 6/8/12px que
+     os componentes já usam soltos, em vez de 10/14/20 concorrentes */
   --sk-1: 4px; --sk-2: 8px; --sk-3: 12px; --sk-4: 16px;
   --sk-5: 20px; --sk-6: 24px; --sk-7: 32px; --sk-8: 40px; --sk-9: 56px;
-  --sk-r-sm: 6px; --sk-r: 10px; --sk-r-lg: 14px; --sk-r-xl: 20px; --sk-r-pill: 999px;
-  --sk-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 18px 40px rgba(0, 0, 0, 0.45);
-  --sk-shadow-sm: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 6px 18px rgba(0, 0, 0, 0.3);
+  --sk-space-1: var(--sk-1); --sk-space-2: var(--sk-2); --sk-space-3: var(--sk-3);
+  --sk-space-4: var(--sk-4); --sk-space-5: var(--sk-5); --sk-space-6: var(--sk-6);
+  --sk-space-7: var(--sk-7); --sk-space-8: var(--sk-8); --sk-space-9: var(--sk-9);
+  --sk-r-sm: 6px; --sk-r: 8px; --sk-r-lg: 12px; --sk-r-xl: 16px; --sk-r-pill: 999px;
+  --sk-radius-sm: var(--sk-r-sm); --sk-radius: var(--sk-r);
+  --sk-radius-lg: var(--sk-r-lg); --sk-radius-xl: var(--sk-r-xl);
+  --sk-radius-pill: var(--sk-r-pill);
+  --sk-border-width: 1px;
+  --sk-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px rgba(0, 0, 0, 0.38);
+  --sk-shadow-sm: 0 1px 0 rgba(255, 255, 255, 0.02) inset, 0 4px 14px rgba(0, 0, 0, 0.26);
+  --sk-shadow-md: var(--sk-shadow-sm);
+  --sk-shadow-lg: var(--sk-shadow);
   --sk-ring: 0 0 0 2px var(--sk-bg), 0 0 0 4px var(--sk-acc-line);
   --sk-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --sk-fast: 130ms var(--sk-ease);
-  --sk-mid: 220ms var(--sk-ease);
-  --sk-grid-line: rgba(255, 255, 255, 0.028);
+  --sk-fast: 120ms var(--sk-ease);
+  --sk-mid: 200ms var(--sk-ease);
+  --sk-grid-line: rgba(255, 255, 255, 0.018);
   --sk-rail: 272px;
 
   /* compatibilidade com a camada antiga */
@@ -83,12 +105,12 @@
   --red: var(--sk-acc);
   --red-title: var(--sk-acc);
   --sky-accent: var(--sk-acc);
-  --sky-accent-soft: rgba(224, 56, 63, 0.26);
-  --sky-accent-faint: rgba(224, 56, 63, 0.12);
+  --sky-accent-soft: rgba(224, 56, 63, 0.18);
+  --sky-accent-faint: rgba(224, 56, 63, 0.08);
   --sky-accent-2: var(--sk-acc-hi);
   --sky-acento: var(--sk-acc);
-  --sky-surface: rgba(255, 255, 255, 0.03);
-  --sky-surface-2: rgba(255, 255, 255, 0.06);
+  --sky-surface: rgba(255, 255, 255, 0.025);
+  --sky-surface-2: rgba(255, 255, 255, 0.05);
   --sky-hairline: var(--sk-line);
   --sky-hairline-2: var(--sk-line-2);
   --sky-linha: var(--sk-line);
@@ -100,33 +122,38 @@
 }
 
 :root[data-theme="white"] {
-  --sk-bg: #f6f7f8;
-  --sk-bg-soft: #eef0f2;
+  /* mesmos degraus do escuro, espelhados; linhas em alfa sobre o branco */
+  --sk-bg: #f7f7f8;
+  --sk-bg-soft: #f0f0f1;
   --sk-surface: #ffffff;
-  --sk-surface-2: #f1f3f5;
-  --sk-surface-3: #e7eaed;
-  --sk-line: #e2e5e8;
-  --sk-line-2: #d2d7dc;
-  --sk-line-3: #bcc3ca;
-  --sk-fg: #101214;
-  --sk-fg-2: #545b62;
-  --sk-fg-3: #7b838a;
-  --sk-fg-4: #9aa2a9;
+  --sk-surface-2: #f4f4f5;
+  --sk-surface-3: #e9e9eb;
+  --sk-line: rgba(16, 16, 20, 0.08);
+  --sk-line-2: rgba(16, 16, 20, 0.13);
+  --sk-line-3: rgba(16, 16, 20, 0.21);
+  --sk-scrim: rgba(16, 16, 20, 0.45);
+  /* fg-3/fg-4 e semânticas escurecidos até AA (≥4.5:1 sobre bg/surface) */
+  --sk-fg: #17171a;
+  --sk-fg-2: #45454a;
+  --sk-fg-3: #5c5c62;
+  --sk-fg-4: #66666e;
   --sk-acc: #cc2229;
   --sk-acc-hi: #b41c23;
-  --sk-acc-soft: rgba(204, 34, 41, 0.09);
-  --sk-acc-line: rgba(204, 34, 41, 0.32);
-  --sk-ok: #128a5b;
-  --sk-warn: #a06b00;
-  --sk-info: #1f66d0;
-  --sk-process: #b45309;
-  --sk-process-soft: rgba(180, 83, 9, 0.1);
-  --sk-process-line: rgba(180, 83, 9, 0.38);
-  --sk-shadow: 0 1px 2px rgba(16, 18, 20, 0.06), 0 16px 36px rgba(16, 18, 20, 0.08);
-  --sk-shadow-sm: 0 1px 2px rgba(16, 18, 20, 0.06), 0 4px 14px rgba(16, 18, 20, 0.06);
-  --sk-grid-line: rgba(16, 18, 20, 0.035);
-  --sky-surface: rgba(16, 18, 20, 0.03);
-  --sky-surface-2: rgba(16, 18, 20, 0.06);
+  --sk-acc-soft: rgba(204, 34, 41, 0.07);
+  --sk-acc-line: rgba(204, 34, 41, 0.36);
+  --sk-ok: #0f7a50;
+  --sk-warn: #966300;
+  --sk-info: #1e62c8;
+  --sk-process: #a64e08;
+  --sk-process-soft: rgba(166, 78, 8, 0.08);
+  --sk-process-line: rgba(166, 78, 8, 0.34);
+  --sk-shadow: 0 1px 2px rgba(16, 16, 20, 0.05), 0 12px 32px rgba(16, 16, 20, 0.07);
+  --sk-shadow-sm: 0 1px 2px rgba(16, 16, 20, 0.05), 0 4px 14px rgba(16, 16, 20, 0.05);
+  --sk-grid-line: rgba(16, 16, 20, 0.025);
+  --sky-accent-soft: rgba(204, 34, 41, 0.16);
+  --sky-accent-faint: rgba(204, 34, 41, 0.07);
+  --sky-surface: rgba(16, 16, 20, 0.025);
+  --sky-surface-2: rgba(16, 16, 20, 0.05);
   --sky-hairline: var(--sk-line);
   --sky-hairline-2: var(--sk-line-2);
   --sky-grid: var(--sk-grid-line);

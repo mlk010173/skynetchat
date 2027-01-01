@@ -7,31 +7,129 @@ import PortaoManutencao from "./components/TelasManutencao.jsx";
 
 // Fora da Home, cada página vira um chunk próprio: a abertura só baixa o chat.
 // (HashRouter e os caminhos das rotas não mudam.)
-const Login = lazy(() => import("./pages/Login.jsx"));
-const SignUp = lazy(() => import("./pages/SignUp.jsx"));
-const Recovery = lazy(() => import("./pages/Recovery.jsx"));
-const ResetPassword = lazy(() => import("./pages/ResetPassword.jsx"));
-const Dashboard = lazy(() => import("./pages/Dashboard.jsx"));
-const Account = lazy(() => import("./pages/Account.jsx"));
-const Settings = lazy(() => import("./pages/Settings.jsx"));
-const Terms = lazy(() => import("./pages/Terms.jsx"));
-const Integracoes = lazy(() => import("./pages/Integracoes.jsx"));
-const Widgets = lazy(() => import("./pages/Widgets.jsx"));
-const Ferramentas = lazy(() => import("./pages/Ferramentas.jsx"));
-const Permissoes = lazy(() => import("./pages/Permissoes.jsx"));
-const Crm = lazy(() => import("./pages/Crm.jsx"));
-const Sandbox = lazy(() => import("./pages/Sandbox.jsx"));
-const Lembretes = lazy(() => import("./pages/Lembretes.jsx"));
-const Devtool = lazy(() => import("./pages/Devtool.jsx"));
-const Arquivo = lazy(() => import("./pages/Arquivo.jsx"));
-const Privacidade = lazy(() => import("./pages/Privacidade.jsx"));
-const SitePermissions = lazy(() => import("./pages/SitePermissions.jsx"));
-const Computador = lazy(() => import("./pages/Computador.jsx"));
-const Admin = lazy(() => import("./pages/Admin.jsx"));
+// Os importadores têm nome para o MESMO import() servir ao lazy e ao
+// prefetch ao apontar para o link (ver PrecarregarAoApontar): o navegador
+// reaproveita o módulo já baixado e a navegação não espera a rede.
+const importarLogin = () => import("./pages/Login.jsx");
+const importarSignUp = () => import("./pages/SignUp.jsx");
+const importarRecovery = () => import("./pages/Recovery.jsx");
+const importarResetPassword = () => import("./pages/ResetPassword.jsx");
+const importarDashboard = () => import("./pages/Dashboard.jsx");
+const importarAccount = () => import("./pages/Account.jsx");
+const importarSettings = () => import("./pages/Settings.jsx");
+const importarTerms = () => import("./pages/Terms.jsx");
+const importarIntegracoes = () => import("./pages/Integracoes.jsx");
+const importarWidgets = () => import("./pages/Widgets.jsx");
+const importarFerramentas = () => import("./pages/Ferramentas.jsx");
+const importarPermissoes = () => import("./pages/Permissoes.jsx");
+const importarCrm = () => import("./pages/Crm.jsx");
+const importarSandbox = () => import("./pages/Sandbox.jsx");
+const importarLembretes = () => import("./pages/Lembretes.jsx");
+const importarDevtool = () => import("./pages/Devtool.jsx");
+const importarArquivo = () => import("./pages/Arquivo.jsx");
+const importarPrivacidade = () => import("./pages/Privacidade.jsx");
+const importarSitePermissions = () => import("./pages/SitePermissions.jsx");
+const importarComputador = () => import("./pages/Computador.jsx");
+const importarAdmin = () => import("./pages/Admin.jsx");
+const importarBannerCookies = () => import("./components/BannerCookies.jsx");
+
+// Chunk 404 pós-deploy: a aba aberta com o index antigo pede um hash que
+// já não existe no servidor. Recarregar uma vez busca o index novo (o hash
+// da rota se preserva) em vez de cair no cartão de erro da Guarda. Sem
+// gravar nada em storage (consentimento): o anti-loop é o tipo da
+// navegação — se esta carga já veio de um reload, o erro sobe para a
+// Guarda, que oferece o recarregar manual. Erro que não é de carga de
+// chunk (bug de verdade no módulo) nunca recarrega: sobe direto.
+const ERRO_DE_CHUNK = /dynamically imported module|module script failed|unable to preload css/i;
+function lazyComRecuperacao(importar) {
+  return lazy(() =>
+    importar().catch((erro) => {
+      const jaRecarregou =
+        typeof performance !== "undefined" &&
+        performance.getEntriesByType?.("navigation")?.[0]?.type === "reload";
+      if (!jaRecarregou && ERRO_DE_CHUNK.test(String(erro?.message ?? erro)) && typeof window !== "undefined") {
+        window.location.reload();
+        // mantém o Suspense (sem flash de erro) enquanto a página recarrega
+        return new Promise(() => {});
+      }
+      throw erro;
+    }),
+  );
+}
+
+const Login = lazyComRecuperacao(importarLogin);
+const SignUp = lazyComRecuperacao(importarSignUp);
+const Recovery = lazyComRecuperacao(importarRecovery);
+const ResetPassword = lazyComRecuperacao(importarResetPassword);
+const Dashboard = lazyComRecuperacao(importarDashboard);
+const Account = lazyComRecuperacao(importarAccount);
+const Settings = lazyComRecuperacao(importarSettings);
+const Terms = lazyComRecuperacao(importarTerms);
+const Integracoes = lazyComRecuperacao(importarIntegracoes);
+const Widgets = lazyComRecuperacao(importarWidgets);
+const Ferramentas = lazyComRecuperacao(importarFerramentas);
+const Permissoes = lazyComRecuperacao(importarPermissoes);
+const Crm = lazyComRecuperacao(importarCrm);
+const Sandbox = lazyComRecuperacao(importarSandbox);
+const Lembretes = lazyComRecuperacao(importarLembretes);
+const Devtool = lazyComRecuperacao(importarDevtool);
+const Arquivo = lazyComRecuperacao(importarArquivo);
+const Privacidade = lazyComRecuperacao(importarPrivacidade);
+const SitePermissions = lazyComRecuperacao(importarSitePermissions);
+const Computador = lazyComRecuperacao(importarComputador);
+const Admin = lazyComRecuperacao(importarAdmin);
 // Banner/painel de consentimento em TODAS as rotas (nao so na Home):
 // quem entra direto em /login ou /settings tambem decide antes de
 // qualquer gravacao nao essencial.
-const BannerCookies = lazy(() => import("./components/BannerCookies.jsx"));
+const BannerCookies = lazyComRecuperacao(importarBannerCookies);
+
+// Prefetch oportunista: apontar/focar/tocar num link interno começa a
+// baixar o chunk daquela rota antes do clique (chunks de rota medem
+// ~3–34KB no build atual), sem baixar nada de quem não demonstrou
+// intenção — o lazy continua valendo para todo o resto. Respeita
+// economia de dados e conexão 2g; cada rota prefetchada uma vez só.
+const PREFETCH_POR_ROTA = {
+  "/login": importarLogin, "/sign-up": importarSignUp, "/recovery": importarRecovery,
+  "/reset-password": importarResetPassword, "/dashboard": importarDashboard,
+  "/account": importarAccount, "/settings": importarSettings, "/terms": importarTerms,
+  "/integracoes": importarIntegracoes, "/widgets": importarWidgets,
+  "/ferramentas": importarFerramentas, "/permissoes": importarPermissoes,
+  "/crm": importarCrm, "/codex": importarSandbox, "/lembretes": importarLembretes,
+  "/devtool": importarDevtool, "/arquivo": importarArquivo,
+  "/privacidade": importarPrivacidade, "/cookies": importarPrivacidade,
+  "/site-permissions": importarSitePermissions, "/computador": importarComputador,
+  "/inspecionar": importarComputador, "/admin": importarAdmin,
+};
+const jaPrecarregadas = new Set();
+function precarregarRota(caminho) {
+  const importar = PREFETCH_POR_ROTA[caminho];
+  if (!importar || jaPrecarregadas.has(caminho)) return;
+  const conexao = typeof navigator !== "undefined" ? navigator.connection : undefined;
+  if (conexao?.saveData || /2g$/.test(conexao?.effectiveType ?? "")) return;
+  jaPrecarregadas.add(caminho);
+  // Falha de prefetch não quebra nada aqui; se o clique vier, o lazy
+  // tenta e o lazyComRecuperacao trata o chunk quebrado.
+  importar().catch(() => {});
+}
+
+function PrecarregarAoApontar() {
+  useEffect(() => {
+    const aoApontar = (evento) => {
+      const link = evento.target?.closest?.('a[href^="#/"]');
+      if (!link) return;
+      precarregarRota(link.getAttribute("href").slice(1).split(/[?#]/)[0]);
+    };
+    document.addEventListener("pointerover", aoApontar, { passive: true });
+    document.addEventListener("focusin", aoApontar);
+    document.addEventListener("touchstart", aoApontar, { passive: true });
+    return () => {
+      document.removeEventListener("pointerover", aoApontar);
+      document.removeEventListener("focusin", aoApontar);
+      document.removeEventListener("touchstart", aoApontar);
+    };
+  }, []);
+  return null;
+}
 
 function CarregandoPagina() {
   return (
@@ -88,6 +186,7 @@ export default function App() {
     <AuthProvider>
       <BannerOffline />
       <TituloDaRota />
+      <PrecarregarAoApontar />
       <Suspense fallback={null}><BannerCookies /></Suspense>
       <PortaoManutencao>
       <Suspense fallback={<CarregandoPagina />}>
