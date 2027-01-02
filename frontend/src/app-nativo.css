@@ -28,6 +28,63 @@ body {
 }
 #root { height: 100dvh; }
 
+/* Scroll das páginas internas (Pedro 2027-01-01: em Configurações e nas
+   outras abas a última seção/tabela ficava cortando, sem scroll e sem
+   arrastar pra baixo). Causas: body é overflow:hidden (chat) e cada página
+   dependia de entrar numa lista manual de classes p/ rolar — ck-pagina,
+   perm-pagina, doc-page e pro-modal ficaram fora; .auth-page era grid com
+   .auth-main min-height:100dvh (conteúdo mais alto que a tela centrava/
+   estourava a linha do grid e o fim ficava inalcançável); raízes em grid
+   esticavam/comprimiam as linhas. Contrato único, última camada: TODA
+   página interna rola na vertical, com pan-y no toque, fim alcançável
+   acima da barra do navegador (safe-area) e sem vazar p/ a página. */
+.auth-page, .arquivo-pagina, .wg-shell, .tela-permissoes, .sbx, .lem-page,
+.dev-page, .pc-page, .tela-crm, .pagina-ferramentas, .ck-pagina,
+.perm-pagina, .doc-page {
+  height: 100dvh;
+  max-height: 100dvh;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  scroll-padding-bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+}
+/* raízes em grid: linhas pelo conteúdo, nunca comprimidas p/ caber */
+.arquivo-pagina, .sbx, .lem-page, .dev-page, .pc-page, .tela-crm,
+.pagina-ferramentas, .ck-pagina, .perm-pagina {
+  align-content: start;
+  grid-auto-rows: max-content;
+}
+/* AuthShell (Configurações, Conta/painel, Integrações, login…): fora do
+   desktop largo é bloco rolável comum; o main cresce com o conteúdo. */
+@media (max-width: 1179px) {
+  .auth-page { display: block; }
+  .auth-main { min-height: 100%; align-items: flex-start; }
+}
+@media (min-width: 1180px) {
+  .auth-page { overflow: hidden; }
+  .auth-main {
+    min-height: 0; height: 100dvh; align-items: flex-start;
+    overflow-y: auto; overflow-x: hidden;
+    overscroll-behavior: contain; touch-action: pan-y;
+    padding-bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+  }
+}
+/* Conta (modal): o fundo também rola e o cartão nunca fica cortado */
+.pro-modal-wrap {
+  overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+  touch-action: pan-y; align-items: start;
+  padding-top: max(18px, env(safe-area-inset-top, 0px));
+  padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+}
+.pro-modal { margin: auto; overscroll-behavior: contain; touch-action: pan-y; }
+/* filhos de coluna flex não encolhem p/ caber: quem rola é a página */
+.pc-page > *, .config-secoes > * { flex: none; }
+
 /* sem double-tap zoom nem atraso de toque; pinch continua livre */
 button, a, input, textarea, select, label, [role="button"], summary {
   touch-action: manipulation;

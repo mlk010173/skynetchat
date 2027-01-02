@@ -6,6 +6,7 @@ const css = readFileSync(new URL("./app-nativo.css", import.meta.url), "utf8");
 const main = readFileSync(new URL("./main.jsx", import.meta.url), "utf8");
 const index = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 const manifest = JSON.parse(readFileSync(new URL("../public/manifest-v2.json", import.meta.url), "utf8"));
+const dropdown = readFileSync(new URL("./components/Dropdown.css", import.meta.url), "utf8");
 
 describe("app nativo (sem zoom/coisas de site)", () => {
   it("app-nativo.css é a última camada da cascata", () => {
@@ -25,6 +26,23 @@ describe("app nativo (sem zoom/coisas de site)", () => {
     expect(css).toContain("overscroll-behavior: none");
     expect(css).toContain("overscroll-behavior: contain");
     expect(css).toContain("text-size-adjust: 100%");
+  });
+  it("toda página interna rola e o fim é alcançável (última seção não corta)", () => {
+    for (const raiz of [".auth-page", ".arquivo-pagina", ".wg-shell", ".tela-permissoes",
+      ".sbx", ".lem-page", ".dev-page", ".pc-page", ".tela-crm", ".pagina-ferramentas",
+      ".ck-pagina", ".perm-pagina", ".doc-page"]) {
+      expect(css).toContain(raiz);
+    }
+    expect(css).toContain("overflow-y: auto");
+    expect(css).toContain("touch-action: pan-y");
+    expect(css).toContain("grid-auto-rows: max-content");
+    expect(css).toContain(".auth-page { display: block; }");
+    expect(css).toContain(".pro-modal-wrap");
+    expect(css).toContain("safe-area-inset-bottom");
+  });
+  it("dropdown da última linha da seção não é cortado", () => {
+    expect(dropdown).toContain(".secao-dd:has(.dd-lista)");
+    expect(dropdown).not.toMatch(/\.secao-dd \{[^}]*overflow: hidden/);
   });
   it("instalável como app standalone", () => {
     expect(index).toContain('name="mobile-web-app-capable"');

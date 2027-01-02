@@ -45,7 +45,11 @@
 .dd-opcao-txt small { color: var(--muted, #a1a1aa); font-size: 12.5px; }
 .dd-check { margin-left: auto; color: var(--red, #ff3b30); font-weight: 700; }
 
-.secao-dd { border-radius: 18px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.08); overflow: hidden; }
+/* overflow visível: a lista do dropdown da última linha da seção abre
+   abaixo dela e era cortada pelo overflow:hidden (sem scroll que
+   revelasse). O raio continua no topo/corpo. */
+.secao-dd { border-radius: 18px; background: rgba(255,255,255,.035); border: 1px solid rgba(255,255,255,.08); overflow: visible; }
+.secao-dd:has(.dd-lista) { position: relative; z-index: 30; }
 .secao-dd-topo {
   width: 100%; display: flex; align-items: center; gap: 10px; min-height: 52px;
   padding: 12px 16px; border: 0; background: transparent; cursor: pointer;
